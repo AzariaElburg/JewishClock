@@ -12,14 +12,18 @@ Shabbat, Shavuot 5787 on Friday, Shabbat Mevarchim Tevet 5787.
 """
 import json
 import shutil
-import subprocess
 import sys
 import threading
 from pathlib import Path
 
+from clock_facts import jcsim_slides
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
+
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_show_windows")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 KINDS = ("Candles", "Havdala", "Torah", "צום", "סעודה", "מברכים")
 
 # choices on top of the family's settings (0/1/2/3 = Config.h ShowFrom / ShowUntil)
@@ -99,7 +103,7 @@ CASES = [   # (config, moment, slides of the five kinds)
 
 def run_config(name, moments, results):
     fs = WORK / name / "fs"
-    shutil.rmtree(WORK / name, ignore_errors=True)
+    web_files.remove_tree(WORK / name)
     shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     cfg = json.loads((fs / "config.json").read_text(encoding="utf-8"))
@@ -107,10 +111,8 @@ def run_config(name, moments, results):
     (fs / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
     for t in moments:
         out = WORK / name / ("out_" + t.replace(" ", "_").replace(":", ""))
-        subprocess.run([str(EXE), "--fs", str(fs), "--time", t, "--seconds", "120", "--out", str(out)], capture_output=True)
         seen = []
-        p = out / "slides.txt"
-        for line in (p.read_text(encoding="utf-8").splitlines() if p.exists() else []):
+        for line in jcsim_slides(EXE, fs, t, out):
             text = line.split("\t")[-1].replace("[/IMG/", "").replace(".bmp]", "")
             if any(k in text for k in KINDS) and text not in seen:
                 seen.append(text)
@@ -141,6 +143,12 @@ def main():
         print("%s %-22s %s  %s" % ("OK  " if ok else "FAIL", name, t, "  |  ".join(got) or "-"))
         if not ok:
             print("     expected: %s" % ("  |  ".join(want) or "-"))
+            # the evidence, into this test's output (kept per run; the work folder is the next run's):
+            # jcsim's own calendar / download lines of that moment (clock_facts.jcsim_slides keeps its log)
+            log = WORK / name / ("out_" + t.replace(" ", "_").replace(":", "")) / "jcsim.log"
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines() if log.exists() else []
+            for l in [l for l in lines if any(k in l for k in ("Calendar", "HTTP", "Hebcal", "Zmanim", "fetch", "Fetch"))][-25:]:
+                print("       | " + l[:220])
     print("show windows test: " + ("ALL CORRECT" if not bad else "%d of %d WRONG" % (bad, len(cases))))
     sys.exit(1 if bad else 0)
 

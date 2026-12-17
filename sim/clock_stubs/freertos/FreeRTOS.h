@@ -20,5 +20,5 @@ typedef struct { int unused; } portMUX_TYPE;
 #define portMUX_INITIALIZER_UNLOCKED {0}
 void sim_enter_critical();
 void sim_exit_critical();
-#define portENTER_CRITICAL(mux) sim_enter_critical()
-#define portEXIT_CRITICAL(mux) sim_exit_critical()
+#define portENTER_CRITICAL(mux) ((void)(mux), sim_enter_critical())   // the lock named is used, as on the chip
+#define portEXIT_CRITICAL(mux) ((void)(mux), sim_exit_critical())

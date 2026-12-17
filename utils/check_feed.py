@@ -10,8 +10,8 @@ Checks, as a clock would see it (OnlineUpdate.cpp), and a little more:
   2. its latest release: none yet = fine (said); else a tag vA.B.C, not a draft or pre-release,
      exactly one .jcupdate package, completely uploaded, with a size;
   3. the package downloads at exactly that size, is a clock update (JCUPD1 .. JCEND!), says the
-     tag's version, and its signature checks with the public key the firmware carries
-     (include/UpdateKey.h).
+     tag's version, its firmware carries that version, and its signature checks with the public key
+     the firmware carries (include/UpdateKey.h) - package_checks(), also used before a release.
 Exit 0 = all right; 1 = a problem (each said). Read only: it changes nothing anywhere.
 """
 import argparse
@@ -97,19 +97,36 @@ def main():
     if not say(st == 200, "the package downloads (answer %s)" % st):
         return finish()
     say(len(data) == size, "... exactly its size (%d of %d bytes)" % (len(data), size))
-    if not say(data.startswith(b"JCUPD1") and b"JCEND!" in data, "... a clock update (JCUPD1 .. JCEND!)"):
-        return finish()
+    for ok, what in package_checks(data, tag[1:]):
+        if not say(ok, "... " + what):
+            break
+    return finish()
+
+
+FIRMWARE_VERSION = re.compile(rb"JCVER=([0-9A-Za-z.+\-]{1,40});")   # the firmware's own marker (scripts/gen_version.py)
+
+
+def package_checks(data, version):
+    """A package's content checked as THE package of `version` - [(ok, what)], in order, stopping at the
+    first that makes the rest unreadable. One check for the daily monitor and for github_release.py
+    before it publishes (the user, 2026-12-13: by its content, never by its file name)."""
+    out = [(data.startswith(b"JCUPD1") and b"JCEND!" in data, "a clock update (JCUPD1 .. JCEND!)")]
+    if not out[-1][0]:
+        return out
     n = data[6]
-    version = data[7:7 + n].decode("ascii", "replace")
-    say("v" + version == tag, "... says version %s, as its tag" % version)
+    said = data[7:7 + n].decode("ascii", "replace")
+    out.append((said == version, "says version %s, as asked (%s)" % (said, version)))
+    inside = sorted({m.group(1).decode("ascii", "replace") for m in FIRMWARE_VERSION.finditer(data)})
+    out.append((inside == [version], "its firmware is version %s (found: %s)" % (version, ", ".join(inside) or "no version mark")))
     cut = data.rfind(b"JCSIG1")
-    if not say(cut > 0, "... signed (JCSIG1 after the package)"):
-        return finish()
+    out.append((cut > 0, "signed (JCSIG1 after the package)"))
+    if cut <= 0:
+        return out
     slen = int.from_bytes(data[cut + 6:cut + 8], "little")
     sig = data[cut + 8:cut + 8 + slen]
     pub = update_key.header_public_der()
-    say(update_key.verify(data[:cut], sig, pub), "... its signature checks with the clocks' key (id %s)" % update_key.key_id(pub))
-    return finish()
+    out.append((update_key.verify(data[:cut], sig, pub), "its signature checks with the clocks' key (id %s)" % update_key.key_id(pub)))
+    return out
 
 
 def finish():

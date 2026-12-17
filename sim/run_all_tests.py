@@ -33,11 +33,14 @@ import subprocess
 import sys
 import threading
 import time
+import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "sim"))
 from sim_ports import ports  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 PY = "C:/pio3/jc_clean/venv/Scripts/python"
 OUT = Path("C:/pio3/jc_clean/sim/all_tests")
 PIO = [str(Path.home() / ".pioarduino/venv/Scripts/pio.exe"), "run", "-c", "pioarduino.ini"]
@@ -58,13 +61,18 @@ PART_ARGS = {
     "resilience": lambda parts: ["--only"] + parts,
     "web-ui": lambda parts: ["--only", ",".join(parts)],
 }
-GROUPS = {"build": ["build-firmware", "package", "build-jcsim", "build-clock"],
-          "display": ["prayer", "brightness", "own-calculations-vs-hebcal", "show-windows", "show-combos", "retry", "status-slide", "screen-edges", "dates", "random-moments", "midnight"],
+GROUPS = {"build": ["build-firmware", "package", "build-jcsim", "build-clock", "build-tests"],
+          "display": ["prayer", "brightness", "own-calculations-vs-hebcal", "show-windows", "show-combos", "retry", "status-slide", "screen-edges", "moved-dates", "local-customs", "dates", "random-moments", "midnight", "secret-guards", "psram-stand-in", "fs-stand-in", "usb-rescue"],
           "web-ui": ["web-ui"], "resilience": ["resilience"], "simulator-validity": ["simulator-validity"]}
 STEPS = [s for g in GROUPS.values() for s in g]
 GROUP_OF = {s: g for g, ss in GROUPS.items() for s in ss}
 
 
+# --esp-load: the share of one PC core that makes a simulated clock as quick as the ESP32 (2026-11-30, the user:
+# load the simulated chip, not the laptop). Measured: the family's clock answered /api/events/list in 59-83 ms,
+# /api/config 54-80, /api/images/room 485 (reference/visit-2026-11-27 page.har, ~15 ms of it Wi-Fi); the
+# simulator at full speed 4.5 / 3 / 16 ms - about 20x quicker.
+ESP_CPU_PERCENT = 5.0
 UPTIME_STARTS = {"half": 2 ** 31 - 5 * 60 * 1000, "wrap": 2 ** 32 - 5 * 60 * 1000,
                  "1000y": 1000 * 365 * 86400 * 1000}
 
@@ -97,14 +105,130 @@ def counting_build_as_version():
 KEEP_RUNS = 10   # each group's newest run folders kept; the older ones removed at the start of a run
 
 
+MAX_AGE_DAYS = 14   # anything the tests leave, older than this, removed (the safety net below)
+
+# Logs outlive their run folders (the user, 2026-12-10: a 3-day loop's failures could be looked into only in its
+# last 10 runs). Before anything below is removed, its log-like files go into one zip per day per folder in
+# ARCHIVE (pictures, page files, programs, packages: made again by any build - left out). ~1 MB per run zipped.
+ARCHIVE = Path("C:/pio3/jc_clean/archive")
+ARCHIVE_DAYS = 90   # an archive day older than this is removed
+LOG_KINDS = {".log", ".txt", ".json", ".out", ".csv", ".hdr", ".md", ".html", ".xlsx"}
+
+
+def archive_logs(entry):
+    """entry's log-like files (entry: a run folder or a file) added to ARCHIVE/<its folder>/<its day>.zip, under
+    their path from that folder. Already there: not again (a folder Windows didn't let go of is met again)."""
+    try:
+        files = [entry] if entry.is_file() else [p for p in entry.rglob("*") if p.is_file()]
+        files = [p for p in files if p.suffix.lower() in LOG_KINDS]
+        if not files:
+            return
+        day = time.strftime("%Y%m%d", time.localtime(entry.stat().st_mtime))
+        zpath = ARCHIVE / entry.parent.name / (day + ".zip")
+        zpath.parent.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zpath, "a", zipfile.ZIP_DEFLATED) as z:
+            have = set(z.namelist())
+            for p in files:
+                name = p.relative_to(entry.parent).as_posix()
+                if name not in have:
+                    z.write(p, name)
+    except OSError as e:   # a log not kept is no reason to stop a run - said, and the entry stays for next time
+        print("archive: %s not archived (%s) - left in place" % (entry, e), flush=True)
+        raise
+
+
+KEPT = Path("C:/pio3/jc_clean/kept")   # a failure's evidence (night_loop.py keep_failure, 2026-12-14): never pruned, never archived away
+
+
+def remove_after_archive(entry):
+    if KEPT in entry.parents or entry == KEPT:   # 2026-12-14: removed only after 10 days or with the user's approval
+        return
+    try:
+        archive_logs(entry)
+    except OSError:
+        return
+    if entry.is_dir():
+        shutil.rmtree(entry, ignore_errors=True)
+    else:
+        entry.unlink(missing_ok=True)
+
+
+def prune_archive():
+    limit = time.time() - ARCHIVE_DAYS * 86400
+    for z in ARCHIVE.glob("*/*.zip"):
+        if z.stat().st_mtime < limit:
+            z.unlink(missing_ok=True)
+
+
 def prune_old_runs():
     """The groups' old run folders (2026-11-21: 600 of them, 19 GB, filled the PC's disk mid-run). Kept: the
-    newest KEEP_RUNS of each - their durations.json orders the next run's drills."""
+    newest KEEP_RUNS of each - their durations.json orders the next run's drills.
+    Then a safety net by age (2026-12-01: the disk at 99%; all_tests - a package per run - and night/ were never
+    cleaned, back to 2026-11-06): every entry of the folders the tests write into, older than MAX_AGE_DAYS, goes -
+    whatever any other rule kept - except the newest KEEP_RUNS of each folder. Also cov's coverage runs. Never:
+    sim/versions (releases' builds), dist (the packages, sources and build kits of releases), reference/ (can't be
+    made again), sim/work (it may hold captures of the real clock - moments.py - that can't be made again)."""
     for d in (Path("C:/pio3/jc_clean/sim/resilience"), Path("C:/pio3/jc_clean/sim/web_ui")):
         if not d.is_dir():
             continue
         for old in sorted((x for x in d.iterdir() if x.is_dir()), reverse=True)[KEEP_RUNS:]:
-            shutil.rmtree(old, ignore_errors=True)
+            remove_after_archive(old)
+    limit = time.time() - MAX_AGE_DAYS * 86400
+
+    def touched_since(p):
+        """Anything in p written after `limit` (a folder's own date changes only when an entry right in it does -
+        a test writing deeper keeps an old-dated folder in use). Stops at the first one."""
+        if p.stat().st_mtime >= limit:
+            return True
+        if p.is_dir():
+            for root, dirs, files in os.walk(p):
+                for n in dirs + files:
+                    try:
+                        if os.stat(os.path.join(root, n)).st_mtime >= limit:
+                            return True
+                    except OSError:
+                        pass
+        return False
+
+    for d in (Path("C:/pio3/jc_clean/sim/all_tests"), Path("C:/pio3/jc_clean/sim/resilience"), Path("C:/pio3/jc_clean/sim/web_ui"),
+              Path("C:/pio3/jc_clean/night"), Path("C:/pio3/jc_clean/cov")):
+        if not d.is_dir():
+            continue
+        entries = sorted(d.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in entries[KEEP_RUNS:]:
+            if not touched_since(old):
+                remove_after_archive(old)
+    prune_archive()
+
+
+def firmware_failure_notes(run_name, out):
+    """A firmware build that fails leaves what it needs to be diagnosed (2026-12-13: a GFX header warning failed one
+    build; the repeat passed with the same inputs, so the cause was not in the log). Written beside the run's log:
+    the checksums of the headers the failing error names, the build-related programs running at the time (another
+    build or test beside it would show as a clash), and the dependency record of the file that failed."""
+    import hashlib
+    import re
+    from local_dirs import FIRMWARE_BUILD
+    notes = []
+    # the headers the compiler named ("path.h:line:col"; a path may hold spaces, as the screen library's does)
+    for path in sorted({str(Path(p)) for p in re.findall(r"([A-Za-z]:[/\\][^\r\n]*?\.(?:h|hpp))(?=:\d+)", out)}):
+        p = Path(path)
+        try:
+            notes.append("%s  %s" % (hashlib.sha256(p.read_bytes()).hexdigest()[:16], path))
+        except OSError as e:
+            notes.append("unreadable %s: %s" % (path, e))
+    try:
+        listing = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=60).stdout
+        names = {"python.exe", "pio.exe", "xtensa-esp32s3-elf-g++.exe", "cc1plus.exe", "jcsim.exe", "jcclock.exe"}
+        notes.append("running: " + ", ".join(sorted({l.split(",")[0].strip('"') for l in listing.splitlines()
+                                                     if l.split(",")[0].strip('"') in names})))
+    except (OSError, subprocess.SubprocessError) as e:
+        notes.append("running: not listed (%s)" % e)
+    failed = re.findall(r"([A-Za-z0-9_]+\.cpp)\.o\]", out)   # the source file(s) the build named as failing
+    for dep in [p for name in failed for p in (FIRMWARE_BUILD / "esp32s3" / "src").glob(name + ".*")]:
+        notes.append("dep record %s: %d bytes, written %s" % (dep.name, dep.stat().st_size,
+                                                            time.strftime("%H:%M:%S", time.localtime(dep.stat().st_mtime))))
+    (OUT / (run_name + "_build-firmware_notes.txt")).write_text("\n".join(notes) + "\n", encoding="utf-8")
 
 
 def main():
@@ -116,12 +240,18 @@ def main():
     ap.add_argument("--from", dest="frm", required=True, help="the family's version (web-ui's from_family starts there), e.g. 2.1.2")
     ap.add_argument("--package", help="the package from_family installs (default: one made from this run's build)")
     ap.add_argument("--port-offset", type=int, default=0)
-    ap.add_argument("--skip", nargs="*", default=[])
+    ap.add_argument("--skip", nargs="*", default=[], action="extend")   # given twice: both lists (the night loop adds "display")
+    ap.add_argument("--no-extreme", action="store_true",
+                    help="leave out what mainly tests cases the family's clock won't meet (PSRAM all but full, a 300-event "
+                         "import): resilience low_memory / events_many, the PSRAM stand-in check (the user, 2026-11-30)")
     ap.add_argument("--coverage", metavar="DIR", help="code coverage (2026-11-16): the simulators built with --coverage first "
                     "(sim/build.py, build_clock.py), the builds skipped; each test's counts in DIR/<test>/ - sim/coverage_report.py")
     ap.add_argument("--only", nargs="*", help="GROUP, STEP or STEP:PART (e.g. display resilience:light web-ui:chains.24_hour); "
                                               "the builds always run (--skip them if they're done)")
     ap.add_argument("--stress", action="store_true", help="6 web-ui lanes and 10 drills side by side - a loaded machine")
+    ap.add_argument("--esp-load", nargs="?", const=ESP_CPU_PERCENT, type=float, metavar="PERCENT",
+                    help="every simulated clock at an ESP32's speed: at most PERCENT of one PC core (default %(const)s) - "
+                         "load on the simulated chip, not on this PC; the usual number side by side")
     ap.add_argument("--one-by-one", action="store_true", help="the groups one after another (as before 2026-11-11)")
     ap.add_argument("--uptime-start", choices=sorted(UPTIME_STARTS),
                     help="every simulated clock starts as if already up that long (2026-11-14): half = 5 min before "
@@ -134,18 +264,39 @@ def main():
     prune_old_runs()
     seed = a.seed if a.seed is not None else int(time.time() * 1000) % 1000000
     os.environ["JC_TEST_SEED"] = str(seed)   # inherited by every test process (sim/clock_facts.py test_random())
+    # One version for the whole run, worked out now (2026-11-30): every build in it - firmware, simulators, a drill's
+    # own (resilience ap_own_password) - takes this one (scripts/gen_version.py, sim/build_clock.py), so a commit
+    # while it runs changes nothing in it (it did: firmware.bin "older than Version.cpp", no package to offer).
+    # Already set (sim/night_loop / a words or numbers run's own build first): kept.
+    if not os.environ.get("JC_VERSION"):
+        sys.path.insert(0, str(ROOT / "sim"))
+        import build_clock
+        os.environ["JC_VERSION"] = build_clock.version()
+    print("version %s (for every build of this run)" % os.environ["JC_VERSION"], flush=True)
     print("seed %d (again: --seed %d)" % (seed, seed), flush=True)
     # How many side by side: around the measured best, by the seed - the load changes, and with it
     # which timings meet (2026-11-20, the night cycles). Same seed, same choice.
     global UI_JOBS, DRILL_JOBS
     import random
     rnd = random.Random("%d/jobs" % seed)
-    UI_JOBS, DRILL_JOBS = rnd.choice((3, 4, 5)), rnd.choice((5, 6, 7))
+    # 2026-11-30 (faster testing, step 2): web-ui lanes 4-6 (each its own browser - memory-bound), drills 8-10
+    # (a simulated clock ~8 MB, no browser); measured: the PC's free memory, the run's failures
+    UI_JOBS, DRILL_JOBS = rnd.choice((4, 5, 6)), rnd.choice((8, 9, 10))
     if a.stress:   # well past the measured best: timings that only hold on a quiet machine show (2026-11-21)
         UI_JOBS, DRILL_JOBS = 6, 10
     print("side by side: %d web-ui lanes, %d drills" % (UI_JOBS, DRILL_JOBS), flush=True)
     if a.uptime_start:
         os.environ["JC_UPTIME_START_MS"] = str(UPTIME_STARTS[a.uptime_start])   # sim_platform.cpp; inherited by every clock started
+    # --skip GROUP: all its steps (e.g. --skip display - the loop leaves the screen tests out of two of the three
+    # uptime passes, which jcsim never sees; 2026-11-30)
+    a.skip = [st for n in a.skip for st in (GROUPS[n] if n in GROUPS else [n])]
+    if a.no_extreme:
+        os.environ["JC_NO_EXTREME"] = "1"   # resilience.py EXTREME_DRILLS
+        a.skip = list(a.skip) + ["psram-stand-in"]
+        print("left out: the extreme cases (low_memory, events_many, psram-stand-in)", flush=True)
+    if a.esp_load:   # sim_clock_main.cpp espCpuLimit(); inherited by every clock started
+        os.environ["JC_ESP_CPU_PERCENT"] = str(a.esp_load)
+        print("every simulated clock at most %s%% of one core (an ESP32's speed)" % a.esp_load, flush=True)
     parts = {}
     for item in a.only or []:
         step_name, _, part = item.partition(":")
@@ -163,32 +314,59 @@ def main():
         if part:
             lst.append(part)
     OUT.mkdir(parents=True, exist_ok=True)
-    summary = OUT / (time.strftime("%Y%m%d_%H%M") + ".txt")
+    # + seconds and the process, as resilience/web_ui (2026-12-03: two runs side by side - real timers and quick
+    # timers - started in one minute would share this summary and their package folder)
+    summary = OUT / (time.strftime("%Y%m%d_%H%M%S") + "_%d.txt" % os.getpid())
     off = a.port_offset
     lines, lock = {}, threading.Lock()
 
     def wanted(name):
         return name not in a.skip and (not a.only or name in parts or GROUP_OF[name] == "build")
 
+    def record(name, ok, t0, text):
+        line = "%s %-18s %-18s %5.0f s  %s" % ("PASS" if ok else "FAIL", GROUP_OF[name], name, time.time() - t0, text[:120])
+        with lock:
+            lines[name] = line
+            print(line, flush=True)
+            summary.write_text("\n".join(lines[n] for n in STEPS if n in lines) + "\n", encoding="utf-8")
+
     def step(name, cmd, ok_text=None, timeout=3 * 3600, low=False):
+        # A step that can't run or doesn't finish is a FAIL line too (2026-11-28 sweep: a timeout or
+        # an OSError ended its thread with no line, and the summary said "0 failed")
         if not wanted(name):
             return True
-        cmd = cmd + (PART_ARGS[name](parts[name]) if parts.get(name) else [])
         t0 = time.time()
+        try:
+            return run_step(name, cmd, ok_text, timeout, low, t0)
+        except Exception as e:
+            # 2026-12-14: a step's whole output is kept in <run>_<step>.log (run_step) - but a timeout lost what the step
+            # had printed; it is in the exception (stdout/stderr as bytes or text)
+            part = "".join((x.decode("utf-8", "replace") if isinstance(x, bytes) else x or "")
+                           for x in (getattr(e, "stdout", None), getattr(e, "stderr", None)))
+            try:
+                (OUT / (summary.stem + "_" + name + ".log")).write_text(
+                    "did not run to the end: %s: %s\n%s" % (type(e).__name__, e, part), encoding="utf-8")
+            except OSError:
+                pass
+            record(name, False, t0, "did not run to the end: %s: %s" % (type(e).__name__, e))
+            return False
+
+    def run_step(name, cmd, ok_text, timeout, low, t0):
+        cmd = cmd + (PART_ARGS[name](parts[name]) if parts.get(name) else [])
         # code coverage: this step's counts in its own folder (resilience and web-ui split theirs
         # further) - its own environment: the steps run side by side
         env = dict(os.environ, JC_COV_DIR=a.coverage, LLVM_PROFILE_FILE=a.coverage + "/" + name + "/%p.profraw") if a.coverage else None
         r = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
                            creationflags=LOW if low else 0, env=env)
         out = (r.stdout or "") + (r.stderr or "")
+        # every step's WHOLE output (stdout+stderr), failed or not, in the run's folder - the night loop copies a failed
+        # step's file into C:/pio3/jc_clean/kept/ (2026-12-14), where pruning never reaches it
         (OUT / (summary.stem + "_" + name + ".log")).write_text(out, encoding="utf-8")
         last = [l for l in out.splitlines() if l.strip()][-1:] or [""]
         ok = r.returncode == 0 and (ok_text is None or ok_text in out)
-        line = "%s %-18s %-18s %5.0f s  %s" % ("PASS" if ok else "FAIL", GROUP_OF[name], name, time.time() - t0, last[0][:120])
-        with lock:
-            lines[name] = line
-            print(line, flush=True)
-            summary.write_text("\n".join(lines[n] for n in STEPS if n in lines) + "\n", encoding="utf-8")
+        if not ok and name == "build-firmware":
+            firmware_failure_notes(summary.stem, out)
+        record(name, ok, t0, last[0])
         return ok
 
     # This run's own firmware and update package (2026-11-08: the newest package in
@@ -197,7 +375,29 @@ def main():
     # folder, never next to the ones that get emailed; --package tests a given one instead.
     t_all = time.time()
     os.environ["PLATFORMIO_CORE_DIR"] = "C:/pio3"
-    step("build-firmware", PIO, "[SUCCESS]")
+    # The firmware is built only when what it is made from changed (2026-11-30, the same fingerprint as the
+    # simulators' builds, sim/build.py): the code, the libraries' folder, the build scripts and settings, the
+    # pinned version. Reused: firmware.bin of exactly that (its secret scan ran when it was built).
+    sys.path.insert(0, str(ROOT / "sim"))
+    import build as simbuild
+    from local_dirs import FIRMWARE_BUILD
+    fw = FIRMWARE_BUILD / "esp32s3" / "firmware.bin"
+    # pio builds where this run looks (2026-12-13): JC_FIRMWARE_BUILD alone moved only where the run LOOKED - the night
+    # loop's real-timer build went to pioarduino.ini's folder (7 min, a new version name) and the package found nothing
+    os.environ["PLATFORMIO_BUILD_DIR"] = str(FIRMWARE_BUILD)
+    fw_inputs = lambda: simbuild.fingerprint(PIO, [ROOT / "src", ROOT / "include", ROOT / "lib", *sorted((ROOT / "scripts").glob("*.py")),
+                                                   ROOT / "pioarduino.ini", ROOT / "partitions_forClock.csv"],
+                                             extra=os.environ.get("JC_VERSION", ""))
+    if wanted("build-firmware") and simbuild.up_to_date(fw, fw_inputs()):
+        record("build-firmware", True, time.time(), "unchanged since its last build - reused")
+    else:
+        if fw.with_suffix(".inputs").exists():
+            fw.with_suffix(".inputs").unlink()
+        # only a build that ran says what it was built from: step() answers True for a skipped step too, and a run with
+        # --skip build-firmware marked the old firmware as built from today's sources - the next run reused it
+        # (2026-12-06: "unchanged since its last build" after an edit of OnlineUpdate.cpp)
+        if wanted("build-firmware") and step("build-firmware", PIO, "[SUCCESS]"):
+            simbuild.built(fw, fw_inputs())   # after it: the build itself writes src/Version.cpp (the pinned version)
     pkg_dir = OUT / (summary.stem + "_package")
     if a.package:
         pkg = a.package
@@ -205,15 +405,35 @@ def main():
         step("package", [PY, "utils/make_update_package.py", "--out", str(pkg_dir)], "->")
         found = sorted(pkg_dir.glob("*.jcupdate"))
         if not found and not wanted("package"):
-            # Builds skipped: the last run's package (it goes with the build being reused). Never
+            # Builds skipped: the last run's package OF THIS VERSION (it goes with the build being reused). Never
             # nothing - the tests then fell back to dist's newest, an old unsigned release
-            # (2026-11-16: update_bad_files failed 7 runs in a row on it).
-            found = sorted(OUT.glob("*_package/*.jcupdate"), key=lambda p: p.stat().st_mtime)
+            # (2026-11-16: update_bad_files failed 7 runs in a row on it); never another version's - the newest
+            # was a quick build's, the family's clock got an older page than today's (2026-12-06, from_family).
+            # None of this version: the run stops below, saying so.
+            found = sorted(OUT.glob("*_package/JewishClock-update-%s.jcupdate" % os.environ["JC_VERSION"]),
+                           key=lambda p: p.stat().st_mtime)
         pkg = str(found[-1]) if found else ""
         if not pkg:
-            sys.exit("no update package for this run - build one (don't skip 'package') or give --package")
-    step("build-jcsim", [PY, "sim/build.py"], "OK:")
-    step("build-clock", [PY, "sim/build_clock.py"], "OK:")
+            sys.exit("no update package of version %s for this run - build one (don't skip 'package') or give --package"
+                     % os.environ["JC_VERSION"])
+    built = [lines.get(n, "").startswith("FAIL") for n in ("build-firmware", "package")]
+    # the two simulators side by side (2026-11-30): separate programs, no shared files - the version file
+    # (src/Version.cpp) was written by the firmware build above and stays as it is (the pinned version)
+    sim_ok = {}
+    sim_builds = [threading.Thread(target=lambda n=n, c=c: sim_ok.__setitem__(n, step(n, c, "OK:")))
+                  for n, c in (("build-jcsim", [PY, "sim/build.py"]), ("build-clock", [PY, "sim/build_clock.py"]),
+                               ("build-tests", [PY, "sim/build_test_programs.py"]))]   # every test's own program (2026-12-06)
+    for th in sim_builds:
+        th.start()
+    for th in sim_builds:
+        th.join()
+    built += [not sim_ok.get(n, True) for n in ("build-jcsim", "build-clock", "build-tests")]
+    if any(built):   # 2026-11-28 sweep: the tests ran anyway, on the last run's programs - a stale pass among the FAILs
+        for n in STEPS:
+            if wanted(n) and n not in lines:
+                record(n, False, time.time(), "not run: a build failed")
+        print("== a build failed - nothing tested ==")
+        sys.exit(1)
 
     def display_lane():   # the screen simulator (simulated time)
         # Three streams side by side (2026-11-15: ~9.5 min one after another), balanced by the
@@ -226,10 +446,16 @@ def main():
              ("midnight", [PY, "sim/test_midnight.py"], "midnight test: ALL CORRECT")],             # 2026-11-21
             [("dates", [PY, "sim/replay_moments.py", "--expect-changed", "#"], ", 0 MISMATCH"),   # 150 s
              ("status-slide", [PY, "sim/test_status_slide.py"], "ALL CORRECT"),                   # 69 s
-             ("screen-edges", [PY, "sim/test_screen_edges.py"], "screen edges test: ALL CORRECT")],   # 40 s
+             ("screen-edges", [PY, "sim/test_screen_edges.py"], "screen edges test: ALL CORRECT"),   # 40 s
+             ("moved-dates", [PY, "sim/test_moved_dates.py"], "moved dates test: ALL CORRECT"),   # 15 s - 29 Feb, 30 Adar... and their note (2026-12-12)
+             ("secret-guards", [PY, "sim/test_secret_guards.py"], "PASSED - 0 failed"),   # 2 s - sim-only passwords never in firmware/public (2026-11-28)
+             ("psram-stand-in", [PY, "sim/test_psram_stand_in.py"], "ALL CORRECT"),   # 3 s - the PSRAM stand-in keeps ESP-IDF's promises (2026-11-30)
+             ("fs-stand-in", [PY, "sim/test_fs_stand_in.py"], "ALL CORRECT")],   # 2 s - the flash stand-in keeps LittleFS's promises (2026-12-02)
             [("show-windows", [PY, "sim/test_show_windows.py"], "ALL CORRECT"),                    # 83 s
              ("prayer", [PY, "sim/test_prayer.py"], "ALL CORRECT"),                                # 72 s
-             ("random-moments", [PY, "sim/test_random_moments.py"], "random moments test: ALL CORRECT")],   # ~15 s, 3 random moments
+             ("random-moments", [PY, "sim/test_random_moments.py"], "random moments test: ALL CORRECT"),   # ~15 s, 3 random moments
+             ("local-customs", [PY, "sim/test_local_customs.py"], "local customs test: ALL CORRECT"),   # 7 s - candle minutes by city (2026-12-12)
+             ("usb-rescue", [PY, "sim/test_usb_rescue.py"], "usb rescue test: 0 failed")],   # the rescue tool, the family's version and this one (2026-12-03)
         ]
         ths = [threading.Thread(target=lambda s=s: [step(n, c, ok, low=True) for n, c, ok in s]) for s in streams]
         for th in ths:
@@ -261,7 +487,7 @@ def main():
             if (ROOT / "Data" / sub).is_dir():
                 shutil.copytree(ROOT / "Data" / sub, d / "fs" / sub, dirs_exist_ok=True)
         (d / "state").mkdir(parents=True, exist_ok=True)
-        shutil.copy2("C:/pio3/jc_clean/sim/build/jcclock.exe", d / "jcclock.exe")   # its own copy: a running clock locks it
+        shutil.copy2(str(CLOCK_EXE), d / "jcclock.exe")   # its own copy: a running clock locks it
         home, ap_port, ctl_port = ports("simulator_validity", off)
         log = open(d / "run.log", "wb")
         p = subprocess.Popen([str(d / "jcclock.exe"), "--fs", str(d / "fs"), "--state", str(d / "state"), "--verbose",
@@ -269,6 +495,7 @@ def main():
                              stdout=log, stderr=subprocess.STDOUT, cwd=str(d), env=dict(os.environ, JC_TITLE="Test (simulator-validity)",
                                      **({"LLVM_PROFILE_FILE": a.coverage + "/simulator-validity/%p.profraw"} if a.coverage else {})))
         try:
+            t0 = time.time()
             for _ in range(90):   # until its time sync "/" is the "initializing" page (WebUI.cpp)
                 try:
                     if json.loads(urllib.request.urlopen("http://127.0.0.1:%d/api/status" % home, timeout=3).read()).get("synced"):
@@ -276,7 +503,24 @@ def main():
                 except Exception:
                     pass
                 time.sleep(2)
-            time.sleep(5)   # the calendar's first download after the sync
+            else:
+                record("simulator-validity", False, t0, "its clock never synced its time - see %s" % (d / "run.log"))
+                return
+            # the calendar's first download after the sync - by its own sign (today's Daf Yomi comes only from the
+            # download, as web_ui.py calendar_settled()), never a fixed wait (5 s until 2026-12-13)
+            base = "http://127.0.0.1:%d" % home
+            for _ in range(240):
+                try:
+                    cal = json.loads(urllib.request.urlopen(base + "/api/calendar", timeout=3).read())
+                    st = json.loads(urllib.request.urlopen(base + "/api/status", timeout=3).read())
+                    if cal.get("dafYomi") and cal.get("hebrewDate") == st.get("hebrewDate"):
+                        break
+                except Exception:
+                    pass
+                time.sleep(0.5)
+            else:
+                record("simulator-validity", False, t0, "its clock never had its calendar downloaded - see %s" % (d / "run.log"))
+                return
             step("simulator-validity", [PY, "sim/compare_web.py", "--sim", "http://127.0.0.1:%d" % home,
                                         "--staged-fs", str(d / "fs")], "0 different")
         finally:
@@ -299,6 +543,9 @@ def main():
     finally:
         if swapped:
             swapped()
+    for n in STEPS:   # every wanted step said something - a lane that died midway leaves its steps silent
+        if wanted(n) and n not in lines and not (n == "package" and a.package):
+            record(n, False, time.time(), "no result (its lane stopped before it)")
     out = [lines[n] for n in STEPS if n in lines]
     bad = [l for l in out if l.startswith("FAIL")]
     out.append("== %d steps, %d failed, %.0f min, seed %d (%d lanes, %d drills) ==" % (len(out), len(bad), (time.time() - t_all) / 60, seed, UI_JOBS, DRILL_JOBS))

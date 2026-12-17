@@ -61,6 +61,10 @@ struct DayInfo {
     // Purim), a Yom Tov first, otherwise in Hebcal's order. "" = none.
     char holidayHebrew[80];
     char holidayHebrew2[80];
+    // Each one Rosh Chodesh? Hebcal's own category for it ("roshchodesh"), kept with the name (2026-12-13): the
+    // slide said which day of a two-day Rosh Chodesh by the name's first letters.
+    bool holidayIsRoshChodesh;
+    bool holiday2IsRoshChodesh;
     char mevarchimHebrew[80]; // "מברכים חודש חשוון" or "" - only set on the Shabbat Mevarchim itself
     char sunset[10];          // "HH:MM:SS"
     char tzeit[10];           // "HH:MM:SS"
@@ -139,7 +143,14 @@ public:
     static void update(AppConfig& cfg, const EventList& events);
 
     // State Accessors (Pure Getters)
+    // Main loop only: the live one, changed by the main loop as it goes.
     static const DayInfo&  getToday();
+    // Any other task (the web server's): a copy of the last finished one, taken under its own lock
+    // (2026-12-11, a code review: the web task read the live one while the main loop rewrote it).
+    static DayInfo         todayCopy();
+    // The place that day's calendar was downloaded for (its stamp: lat,lon,israel|abroad,candle minutes,zone;
+    // "" = not known), published with it - which place the shown calendar IS for, not which was asked (2026-12-13).
+    static String          placeCopy();
     // Candle lighting and Havdalah specifically: keyed to the plain civil
     // (Gregorian, local-midnight-to-midnight) date, NOT the sunset/tzeit
     // rollover getToday() uses for the Hebrew date/holiday/parasha/etc. Those
@@ -180,18 +191,32 @@ public:
     static RainRequestNotice getRainRequest(int windowDays, Nusach nusach, bool inIsrael, long civilTodayAbs);
 
     // Side Effects
-    static void clearCacheAndRefresh();
-    static void forceRefresh();
-    static void timeJumped();   // the debug time changed: fetch at once if the new date isn't in the saved calendar
+    // All three return the number of this ask: downloadResult() answers it once its ask reaches that number (2026-12-12:
+    // the page shows "Refreshing..." until the clock says done or why not - never a guess or a timer). Any task.
+    static uint32_t forceRefresh();
+    static uint32_t clearCacheAndRefresh();   // its ask answered only by a download after the clear
+    static uint32_t timeJumped();   // the debug time changed: fetch at once if the new date isn't in the saved calendar
+    // The last answered ask: ask = its number (0: none yet); ok = downloaded, or already in the saved calendar; why =
+    // why not (the clock's words; a download not possible now is still done later by itself).
+    struct DownloadResult { uint32_t ask = 0; bool ok = false; String why; };
+    static DownloadResult downloadResult();
     // One location lookup (ip-api, background) for network `slot` - the one
     // the clock is on; the answer goes to Location::applyLookup(). Started by
-    // update() as soon as no other download runs. Any task.
-    static void requestLookup(int slot);
+    // update() as soon as no other download runs. Any task. Returns the number this ask
+    // got (0: none - no such network): its result is lookupResult()'s once that one's
+    // number reaches it (2026-12-06: Detect pressed during the clock's own lookup was
+    // answered by nothing - a page must never take an earlier lookup's result for its own).
+    static uint32_t requestLookup(int slot);
+    // The last finished lookup. ask: the number of the newest ask it answered (0: none
+    // yet); ok, or why not and when the clock tries again (retryInMs, 0: now or not).
+    struct LookupResult { uint32_t ask = 0; int slot = -1; bool ok = false; String why; int64_t retryInMs = 0; };
+    static LookupResult lookupResult();
     static String formatUserHebrewDate(const char* fullDate);
 
     // Timezone helper derived from configured location
 
 private:
+    static void          publishToday();   // s_today, finished, for todayCopy()
     static DayInfo       s_today;
     static DayInfo       s_civilToday;
     static std::vector<DayInfo> s_manifest;

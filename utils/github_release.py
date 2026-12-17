@@ -2,7 +2,8 @@
 A release onto GitHub (2026-11-09), after the tag, the package, the documents,
 the source bundle and the clean snapshot are made (CLAUDE.md "Every release"):
 
-    C:/pio3/jc_clean/venv/Scripts/python utils/github_release.py 2.1.2
+    python utils/github_release.py 2.3.0
+    python utils/github_release.py 2.2.2 --bridge     (that one release only - CLAUDE.md "One public repository")
 
 1. This project (remote origin): main moves to tag v<version> (main = released
    versions only, ai-assisted = work in progress); main, ai-assisted and the tag
@@ -10,10 +11,12 @@ the source bundle and the clean snapshot are made (CLAUDE.md "Every release"):
 2. The clean copy (the folder next to this one, ending in _clean): its main and
    its tag v<version> are pushed - it must already have that tag (snapshot.py --tag).
 3. A release page on each, for the tag:
-   - this project: what the family gets (C:/pio3/jc_clean/dist/<version>/: the update
+   - this project: what the family gets (<dist>/<version>/: the update
      package and the PDFs);
-   - the clean copy: the source bundle and build kit
-     (C:/pio3/jc_clean/dist/sources/<version>/ - the zips and the BUILD-KIT text).
+   - the clean copy - the public page and, since 2.2.2, the update feed the clocks ask: the
+     source bundle and build kit (<dist>/sources/<version>/), the simulator, the USB rescue
+     tool, the update package and its whats-new.txt;
+   - --bridge: the package and whats-new.txt on the old feed too, for clocks up to 2.2.1.
    A file already there with the same size is skipped, so a broken run can be
    repeated.
 
@@ -34,7 +37,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CLEAN = ROOT.parent / (ROOT.name.rsplit("_", 1)[0] + "_clean")
-DIST = Path("C:/pio3/jc_clean/dist")
+sys.path.insert(0, str(ROOT / "utils"))
+from local_dirs import DIST  # noqa: E402
+# The update feed clocks up to 2.2.1 ask (until then a repository of its own). --bridge: 2.2.2 put there too, so
+# they reach it; it asks the clean copy. Remove this (and --bridge) once the old feed is deleted (CLAUDE.md).
+OLD_FEED_REPO = "AzariaElburg/JewishClock-Updates"
 
 FAMILY_TEXT = """The version for the family.
 
@@ -60,6 +67,7 @@ CLEAN_TEXT = """Jewish Clock {v}.
 - `build-kit-{v}-*.zip` - compiler, ESP-IDF libraries, platform and Python packages, to rebuild this version offline
 - `BUILD-KIT-{v}.txt` - how to use the kit
 - `JewishClock-Simulator-{v}.zip` - the clock on a Windows PC, no hardware: unpack, double-click Start.cmd
+- `JewishClock-USB-rescue-{v}.exe` - when a clock's page can't be reached: connect the clock to a Windows PC by USB and run it; it copies everything off the clock (read only) and makes the Excel backup. For clocks of version 2.2.2 up to {v}.
 
 Licence of this software: © Azaria Elburg, all rights reserved. The licence is yet to be decided; until then nobody may use, copy, change or redistribute it without written permission from Azaria.
 
@@ -177,10 +185,49 @@ def release(folder, tag, title, text, files, tok, where=None):
         print("published:", rel["html_url"])
 
 
+def feed_part(v, tag, package):
+    """What the update feed needs on the page: the package and its What's new - (files, key id, key hex). Checked
+    before anything is pushed: no compiled-in Wi-Fi password, the feed is the clean copy, Code.gs asks it first,
+    and Data/whats_new.html at the tag has this version on top."""
+    sys.path.insert(0, str(ROOT / "utils"))
+    import update_key
+    from check_feed import feed_repo, package_checks
+    import web_files
+    # the package by its content: this version, its firmware this version, signed with the clocks' key -
+    # never by its file name (the daily monitor's same check, before clocks could see it)
+    bad = [what for ok, what in package_checks(Path(package).read_bytes(), v) if not ok]
+    if bad:
+        sys.exit("%s is not this version's package: %s" % (package, "; ".join(bad)))
+    cfg_h = git(ROOT, "show", tag + ":include/Config.h")
+    if re.search(r'#define AP_PASSWORD_DEFAULT\s+"[^"]+"', cfg_h):
+        sys.exit("this firmware still has a compiled-in Wi-Fi password (AP_PASSWORD_DEFAULT) - never on a public page")
+    if feed_repo() != "/".join(owner_repo(CLEAN)):
+        sys.exit("Config.h UPDATE_FEED_REPO (%s) is not the clean copy %s" % (feed_repo(), "/".join(owner_repo(CLEAN))))
+    gs = (ROOT / "utils" / "mail_script" / "Code.gs").read_text(encoding="utf-8")
+    m = re.search(r"const FEED_REPOS = \[([^\]]*)\]", gs)
+    repos = re.findall(r"'([^']+)'", m.group(1)) if m else []
+    if not repos or repos[0] != feed_repo():
+        sys.exit("utils/mail_script/Code.gs FEED_REPOS does not start with the feed %s (Config.h UPDATE_FEED_REPO)" % feed_repo())
+    if "--bridge" in sys.argv and OLD_FEED_REPO not in repos:
+        sys.exit("utils/mail_script/Code.gs FEED_REPOS lacks the old feed %s - 2.2.2's What's new is only there" % OLD_FEED_REPO)
+    # The update emails' What's new (Code.gs whatsNew_() reads this file of the release - the clock sends
+    # none, 2026-11-28): the tag's own Data/whats_new.html, its newest section - which must be this version's
+    wn = web_files.whats_new_text(git(ROOT, "show", tag + ":Data/whats_new.html"))
+    first = wn.splitlines()[0] if wn else ""
+    if first != v:
+        sys.exit("Data/whats_new.html at %s: its newest section is %r, not %s - not on the feed" % (tag, first, v))
+    wn_file = DIST / v / "whats-new.txt"
+    wn_file.write_bytes(wn.encode("utf-8"))
+    pub = update_key.header_public_der()
+    return [package, wn_file], update_key.key_id(pub), pub.hex()
+
+
 def main():
-    if len(sys.argv) != 2 or not re.fullmatch(r"\d+\.\d+\.\d+", sys.argv[1]):
+    args = [a for a in sys.argv[1:] if a != "--bridge"]
+    if len(args) != 1 or not re.fullmatch(r"\d+\.\d+\.\d+", args[0]):
         sys.exit(__doc__)
-    v = sys.argv[1]
+    v = args[0]
+    bridge = "--bridge" in sys.argv
     tag = "v" + v
     family = [DIST / v / n for n in ("JewishClock-update-%s.jcupdate" % v, "JewishClock-install-guide-%s.pdf" % v,
                                      "JewishClock-%s-whats-new.pdf" % v, "JewishClock-manual-%s.pdf" % v)]
@@ -202,6 +249,11 @@ def main():
     if not sim_zip.is_file():
         sys.exit("no %s - the simulator download names another version (is the clean copy exactly at %s?)" % (sim_zip, tag))
     sources.append(sim_zip)
+    rescue = DIST / ("JewishClock-USB-rescue-%s.exe" % v)   # utils/rescue/make_rescue_tool.py, at the tag
+    if not rescue.is_file():
+        sys.exit("no %s - at the tag: python sim/build_clock.py --rescue, then python utils/rescue/make_rescue_tool.py" % rescue)
+    sources.append(rescue)
+    feed_files, key_id, key_hex = feed_part(v, tag, family[0])
     tok = token()
 
     git(ROOT, "branch", "-f", "main", tag)
@@ -210,21 +262,14 @@ def main():
     git(CLEAN, "push", "origin", "main", tag)
     print("clean copy pushed: main,", tag)
     release(ROOT, tag, v, FAMILY_TEXT.format(v=v), family, tok)
-    release(CLEAN, tag, v, CLEAN_TEXT.format(v=v), sources, tok)
-    # The public update feed the clocks ask (OnlineUpdate.h, Config.h UPDATE_FEED_URL): the
-    # package only - and never while the firmware still has a compiled-in Wi-Fi password
-    # (the family's, until their clock has copied it into its settings: CLAUDE.md).
-    cfg_h = (ROOT / "include" / "Config.h").read_text(encoding="utf-8")
-    if re.search(r'#define AP_PASSWORD_DEFAULT\s+"[^"]+"', cfg_h):
-        print("NOT on the public update feed: this firmware still has a compiled-in Wi-Fi password "
-              "(AP_PASSWORD_DEFAULT) - send this one by email; set it to \"\" once the family's clock has it in its settings")
-    else:
-        sys.path.insert(0, str(ROOT / "utils"))
-        import update_key
-        from check_feed import feed_repo
-        pub = update_key.header_public_der()
-        release(None, tag, v, UPDATES_TEXT.format(v=v, key_id=update_key.key_id(pub), key_hex=pub.hex()), family[:1], tok,
-                where=tuple(feed_repo().split("/")))
+    # The clean copy's page is also the update feed the clocks ask (Config.h UPDATE_FEED_REPO, since 2.2.2 -
+    # the user, 2026-12-03: one public repository): sources, kit, simulator, rescue tool, and the package
+    # with its What's new - published only once all is up and the package read back (release()).
+    release(CLEAN, tag, v, CLEAN_TEXT.format(v=v) + "\n" + UPDATES_TEXT.format(v=v, key_id=key_id, key_hex=key_hex),
+            sources + feed_files, tok)
+    if bridge:   # 2.2.2 only: clocks up to 2.2.1 ask the old feed - this version (asking the clean copy) put there too
+        release(None, tag, v, UPDATES_TEXT.format(v=v, key_id=key_id, key_hex=key_hex), feed_files, tok,
+                where=tuple(OLD_FEED_REPO.split("/")))
     print("OK")
 
 

@@ -9,10 +9,14 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <esp_system.h>
+#include <esp_mac.h>
 #include <soc/spi_struct.h>
 #include <freertos/task.h>
 #include <Arduino_GFX_Library.h>
 #include "sim_platform.h"
+
+// === TUNABLES ===
+static const uint64_t LOCAL_NET_CHECK_ANSWER_MS = 40;   // the internet check answered locally: about a near server's round trip
 #include "Tunables.h"
 TUNABLE_SHARED_AS(HTTPCLIENT_DEFAULT_TCP_TIMEOUT, HTTPCLIENT_DEFAULT_TCP_TIMEOUT)   // the stand-in's connect timeout (tests)
 
@@ -25,11 +29,13 @@ TUNABLE_SHARED_AS(HTTPCLIENT_DEFAULT_TCP_TIMEOUT, HTTPCLIENT_DEFAULT_TCP_TIMEOUT
 #include <string>
 #include <atomic>
 #include <map>
+#include <random>
 
 namespace stdfs = std::filesystem;
 
 std::string simWhoHolds(const std::string& path);   // sim_win.cpp
 int simRun(const std::string& cmd);                  // sim_win.cpp: a helper program, without the clock's open files
+bool simRenameReplace(const std::string& from, const std::string& to, std::string& err);   // sim_win.cpp
 
 // ── Simulated time ────────────────────────────────────────────────────────────
 // Simulated time since start, 64-bit - like the ESP32's esp_timer, which the
@@ -136,13 +142,14 @@ void Sim::pinTiming(const std::string& name, unsigned long ms) { g_pinned[name] 
 unsigned long Sim::drawTiming(const Range& r, const std::string& kind) { return draw(r, kind); }
 bool (*Sim::internetUp)() = nullptr;
 bool (*Sim::urlBlocked)(const std::string&) = nullptr;
+bool (*Sim::urlIsNetCheck)(const std::string&) = nullptr;
 bool (*Sim::urlFake)(const std::string&, std::string&) = nullptr;
 int  (*Sim::urlFakeStatus)(const std::string&) = nullptr;
 bool (*Sim::urlFakeHdr)(const std::string&, const std::string&, std::string&) = nullptr;
 bool Sim::liveNetwork = false;
-bool Sim::fsFull = false;   // the full simulator: writes fail when the partition is full, as on the clock
 float Sim::roomLux = 120.0f;
 bool Sim::lightSensorPresent = true;
+bool Sim::lightSensorFails = false;
 void Sim::startTiming(uint32_t seed) {
     g_seed = seed;
     setupMs   = draw(setupTime, "setup");
@@ -159,9 +166,24 @@ static unsigned long latencyFor(const std::string& url) {
 HardwareSerial Serial;
 EspClass ESP;
 WiFiClass WiFi;     // the screen simulator's (stubs/WiFi.h) or the full one's (clock_stubs/WiFi.h, sim_wifi.cpp)
-LittleFSFS LittleFS;
 spi_dev_t GPSPI2, GPSPI3;
 bool Sim::quiet = true;
+bool Sim::realTiming = false;   // jcclock turns it on (sim_clock_main.cpp)
+void Sim::espDelay(double typicalMs, double ceilingMs, double rareMin, double rareMax) {
+    if (!realTiming || typicalMs <= 0) return;
+    // one generator per thread (the clock's tasks run side by side), seeded from the run's seed and the thread
+    thread_local std::mt19937 rng([] {
+        const char* s = getenv("JC_TEST_SEED");
+        return (uint32_t)((s ? strtoul(s, nullptr, 10) : 1u) * 2654435761u
+                          ^ (uint32_t)std::hash<std::thread::id>()(std::this_thread::get_id()));
+    }());
+    std::uniform_real_distribution<double> u(0.0, 1.0);
+    double f = 0.7 + 0.6 * u(rng);                       // the usual spread
+    if (u(rng) < 0.02) f = rareMin + (rareMax - rareMin) * u(rng);   // now and then: a few times longer
+    double ms = typicalMs * f;
+    if (ms > ceilingMs) ms = ceilingMs;
+    std::this_thread::sleep_for(std::chrono::microseconds((long long)(ms * 1000)));
+}
 
 size_t HardwareSerial::write(uint8_t c) { if (!Sim::quiet) fputc(c, stderr); return 1; }
 size_t HardwareSerial::write(const uint8_t* buf, size_t n) { if (!Sim::quiet) fwrite(buf, 1, n, stderr); return n; }
@@ -199,129 +221,88 @@ void Arduino_GFX::drawLine(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint1
     }
 }
 
-// ── Files: "/path" on the clock = <fsRoot>/path here ──────────────────────────
-std::string Sim::fsRoot = "sim_fs";
-static std::string pcPath(const char* clockPath) {
-    std::string p = clockPath ? clockPath : "/";
-    if (p.empty() || p[0] != '/') p = "/" + p;
-    return Sim::fsRoot + p;
+
+// ── The chip's factory address (esp_mac.h): one per simulated clock, the same across its restarts ──
+// (its flash folder is the clock), locally administered and unicast (first byte's two low bits 10).
+esp_err_t esp_efuse_mac_get_default(uint8_t* mac) {
+    std::error_code ec;
+    std::string root = stdfs::absolute(Sim::fsRoot, ec).string();
+    uint64_t h = 1469598103934665603ULL;   // FNV-1a of the folder
+    for (unsigned char c : root) { h ^= c; h *= 1099511628211ULL; }
+    for (int i = 0; i < 6; i++) mac[i] = (uint8_t)(h >> (8 * i));
+    mac[0] = (uint8_t)((mac[0] & 0xFC) | 0x02);
+    return 0;
 }
 
-namespace fs {
-File::File(FILE* fp, const std::string& clockPath, const std::string& pc)
-    : fp_(fp, [](FILE* f) { if (f) fclose(f); }), clockPath_(clockPath), pcPath_(pc) {}
-File::File(const std::string& clockPath, const std::string& pc) : isDir_(true), clockPath_(clockPath), pcPath_(pc) {
-    entries_ = std::make_shared<std::vector<std::string>>();
-    nextEntry_ = std::make_shared<size_t>(0);
+// The client's roots (WiFiClientSecure::setCACert) as a file for curl: only a chain up to them is
+// believed, as on the clock (Windows' curl, Schannel, checks against only that file - tried 2026-11-28).
+std::string HTTPClient::caArg() {
+    if (!ca_ || strncmp(url_.c_str(), "https://", 8) != 0) return std::string();
+    uint64_t h = 1469598103934665603ULL;
+    for (const char* c = ca_; *c; c++) { h ^= (unsigned char)*c; h *= 1099511628211ULL; }
     std::error_code ec;
-    for (auto& e : stdfs::directory_iterator(pc, ec)) entries_->push_back(e.path().filename().string());
-    std::sort(entries_->begin(), entries_->end());
-}
-File::~File() {}
-// LittleFS's space, as it counts it (lfs_fs_size() x block size): whole 4 KB
-// blocks; a file of up to 512 bytes lives in its folder's own block (inline);
-// every folder takes a metadata pair (2 blocks), the file system 2 more.
-// Copy-on-write and metadata compaction need a little more than this - the
-// clock's boot log ("LittleFS mounted. Free: N bytes") calibrates it.
-static const size_t LFS_BLOCK = 4096, LFS_INLINE_MAX = 512;
-static size_t lfsBlocksFor(size_t bytes) { return bytes <= LFS_INLINE_MAX ? 0 : (bytes + LFS_BLOCK - 1) / LFS_BLOCK; }
-static bool roomFor(const std::string& pcPath, size_t newSize) {
-    if (!Sim::fsFull) return true;
-    std::error_code ec;
-    size_t now = stdfs::exists(pcPath, ec) ? (size_t)stdfs::file_size(pcPath, ec) : 0;
-    size_t extra = lfsBlocksFor(newSize) > lfsBlocksFor(now) ? (lfsBlocksFor(newSize) - lfsBlocksFor(now)) * LFS_BLOCK : 0;
-    return !extra || LittleFS.usedBytes() + extra <= LittleFS.totalBytes();
-}
-size_t File::write(uint8_t c) { return write(&c, 1); }
-size_t File::write(const uint8_t* buf, size_t n) {
-    if (!fp_) return 0;
-    // Space is looked at only when the write reaches into a new block - the
-    // events file is written a character at a time (2000 events timed out
-    // when every character walked the whole file system).
-    size_t pos = (size_t)ftell(fp_.get());
-    if (Sim::fsFull && lfsBlocksFor(pos + n) > lfsBlocksFor(pos)) {
-        fflush(fp_.get());
-        if (!roomFor(pcPath_, pos + n)) return 0;   // no room: LFS_ERR_NOSPC, as the clock's write returns
+    stdfs::create_directories(Sim::httpCacheDir, ec);
+    std::string path = Sim::httpCacheDir + "/ca_" + std::to_string(h) + ".pem";
+    if (!stdfs::exists(path, ec)) {
+        std::string tmp = path + "." + std::to_string(_getpid());
+        if (FILE* f = fopen(tmp.c_str(), "wb")) { fputs(ca_, f); fclose(f); }
+        std::string err;
+        if (!simRenameReplace(tmp, path, err)) stdfs::remove(tmp, ec);   // refused: another one's same roots are there
     }
-    return fwrite(buf, 1, n, fp_.get());
-}
-int File::available() { if (!fp_) return 0; long here = ftell(fp_.get()); return (int)((long)size() - here); }
-int File::read() { if (!fp_) return -1; int c = fgetc(fp_.get()); return c == EOF ? -1 : c; }
-int File::peek() { if (!fp_) return -1; int c = fgetc(fp_.get()); if (c != EOF) ungetc(c, fp_.get()); return c == EOF ? -1 : c; }
-size_t File::read(uint8_t* buf, size_t n) { return fp_ ? fread(buf, 1, n, fp_.get()) : 0; }
-bool File::seek(uint32_t pos) { return fp_ && fseek(fp_.get(), (long)pos, SEEK_SET) == 0; }
-size_t File::position() const { return fp_ ? (size_t)ftell(fp_.get()) : 0; }
-size_t File::size() const {
-    if (!fp_) return 0;
-    fflush(fp_.get());
-    std::error_code ec; auto s = stdfs::file_size(pcPath_, ec);
-    return ec ? 0 : (size_t)s;
-}
-void File::close() { fp_.reset(); isDir_ = false; }
-time_t File::getLastWrite() {
-    std::error_code ec;
-    auto t = stdfs::last_write_time(pcPath_, ec);
-    if (ec) return 0;
-    // file_time_type's clock to seconds since 1970 (C++17: no clock_cast yet).
-    auto sys = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        t - stdfs::file_time_type::clock::now() + std::chrono::system_clock::now());
-    return (time_t)std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
-}
-void File::flush() { if (fp_) fflush(fp_.get()); }
-const char* File::name() const {
-    size_t slash = clockPath_.find_last_of('/');
-    return slash == std::string::npos ? clockPath_.c_str() : clockPath_.c_str() + slash + 1;
-}
-File File::openNextFile(const char* mode) {
-    if (!isDir_ || !entries_ || *nextEntry_ >= entries_->size()) return File();
-    std::string child = clockPath_ + (clockPath_.size() > 1 ? "/" : "") + (*entries_)[(*nextEntry_)++];
-    return LittleFS.open(child.c_str(), mode);
+    return "--cacert \"" + path + "\" ";
 }
 
-File FS::open(const char* path, const char* mode, bool create) {
-    std::string pc = pcPath(path);
-    std::error_code ec;
-    if (stdfs::is_directory(pc, ec)) return File(path, pc);
-    bool writing = mode && (mode[0] == 'w' || mode[0] == 'a');
-    if (writing) stdfs::create_directories(stdfs::path(pc).parent_path(), ec);
-    std::string m = std::string(mode ? mode : "r") + "b";
-    FILE* fp = fopen(pc.c_str(), m.c_str());
-    if (!fp) return File();
-    return File(fp, path, pc);
-}
-bool FS::exists(const char* path) { std::error_code ec; return stdfs::exists(pcPath(path), ec); }
-bool FS::remove(const char* path) {
-    std::error_code ec;
-    bool ok = stdfs::remove(pcPath(path), ec);
-    if (ec && stdfs::exists(pcPath(path)))   // there, but not removable: who holds it (see FS::rename)
-        fprintf(stderr, "[sim] FS remove %s FAILED (%d: %s); held by: %s\n", path, ec.value(), ec.message().c_str(),
-                simWhoHolds(pcPath(path)).c_str());
-    return ok;
-}
-bool FS::rename(const char* from, const char* to) {
-    // One try, as the flash: a closed file's rename doesn't fail by itself there. What made it
-    // fail here (2026-11-14/15) was the simulator's own curl holding the clock's open files -
-    // fixed at its start (sim_win.cpp simRun()); retries had only hidden it. A failure says
-    // who holds the file.
-    std::error_code ec;
-    stdfs::rename(pcPath(from), pcPath(to), ec);
-    if (ec && stdfs::exists(pcPath(from)))
-        fprintf(stderr, "[sim] FS rename %s -> %s FAILED (%d: %s); held by: %s\n", from, to, ec.value(), ec.message().c_str(),
-                simWhoHolds(pcPath(from)).c_str());
-    return !ec;
-}
-bool FS::mkdir(const char* path) { std::error_code ec; stdfs::create_directories(pcPath(path), ec); return !ec; }
-bool FS::rmdir(const char* path) { std::error_code ec; return stdfs::remove(pcPath(path), ec); }
-size_t FS::usedBytes() {
-    size_t blocks = 2 + 2;   // superblock pair + the root folder's pair
-    std::error_code ec;
-    for (auto& e : stdfs::recursive_directory_iterator(Sim::fsRoot, ec)) {
-        if (e.is_directory(ec)) blocks += 2;
-        else if (e.is_regular_file(ec)) blocks += lfsBlocksFor((size_t)e.file_size(ec));
+// ── POST (the update emails' service): as GET's live path below, with a body; curl -L follows a
+// 302/303 as GET without it, as the core's HTTPClient does. Only jcclock talks to services.
+static void simSleepUntil(uint64_t targetMs);   // below, with the task (Sim::uptimeMs())
+int HTTPClient::POST(const String& payload) {
+    body_ = String();
+    raw_.clear();
+    got_.clear();
+    std::string url = url_.c_str();
+    if (url.empty() || !Sim::liveNetwork) return -1;
+    if (Sim::internetUp && !Sim::internetUp()) return -1;
+    if (Sim::urlBlocked && Sim::urlBlocked(url)) {
+        simSleepUntil(Sim::uptimeMs() + HTTPCLIENT_DEFAULT_TCP_TIMEOUT);
+        return -1;
     }
-    return blocks * LFS_BLOCK;
+    std::error_code ec;
+    stdfs::create_directories(Sim::httpCacheDir, ec);
+    std::string base = Sim::httpCacheDir + "/post_" + std::to_string(_getpid()) + "_" + std::to_string((uintptr_t)this);
+    std::string in = base + ".in", out = base + ".out", hdr = base + ".hdr";
+    if (FILE* f = fopen(in.c_str(), "wb")) { fwrite(payload.c_str(), 1, payload.length(), f); fclose(f); }
+    std::string cmd = "curl.exe -s -m 60 " + std::string(follow_ ? "-L " : "") + caArg();
+    if (!ua_.empty()) cmd += "-A \"" + ua_ + "\" ";
+    for (const std::string& h : headers_) cmd += "-H \"" + h + "\" ";
+    cmd += "--data-binary \"@" + in + "\" -D \"" + hdr + "\" -o \"" + out + "\" \"" + url + "\"";
+    int rc = simRun(cmd);
+    int status = -1;
+    if (FILE* hf = rc == 0 ? fopen(hdr.c_str(), "rb") : nullptr) {
+        char line[512];
+        while (fgets(line, sizeof(line), hf)) {   // the last status line: the answer after any redirect
+            int c;
+            if (!strncmp(line, "HTTP/", 5) && sscanf(strchr(line, ' ') ? strchr(line, ' ') : line, "%d", &c) == 1) { status = c; got_.clear(); }
+            else if (const char* colon = strchr(line, ':')) {   // a header of that answer - kept if asked for (collectHeaders)
+                std::string name(line, colon - line), value(colon + 1);
+                while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ')) value.pop_back();
+                while (!value.empty() && value.front() == ' ') value.erase(0, 1);
+                for (const std::string& w : want_) if (_stricmp(w.c_str(), name.c_str()) == 0) got_.emplace_back(name, value);
+            }
+        }
+        fclose(hf);
+    }
+    std::string data;
+    if (FILE* fp = status > 0 ? fopen(out.c_str(), "rb") : nullptr) {
+        char buf[8192]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) data.append(buf, n);
+        fclose(fp);
+    }
+    stdfs::remove(in, ec); stdfs::remove(out, ec); stdfs::remove(hdr, ec);
+    if (status <= 0) return -1;
+    raw_ = data;
+    body_ = String(data.c_str());
+    return status;
 }
-} // namespace fs
 
 // ── Downloads: curl.exe, cached on disk by URL ────────────────────────────────
 std::string Sim::httpCacheDir = "sim_http_cache";
@@ -352,6 +333,38 @@ int HTTPClient::GET() {
             }
             return sc;
         }
+        // Test clocks (JC_NET_CHECK_LOCAL, set with the time relay - sim/time_relay.py): the internet check is
+        // answered here from the simulated world - there unless the world says otherwise (the lines above:
+        // no internet, the service blocked) - not by Google through this PC's own connection (2026-12-05: a real
+        // miss under a full pass's load made a time-server drill meet an outage it had not set up).
+        static const bool localNetCheck = getenv("JC_NET_CHECK_LOCAL") != nullptr;
+        if (localNetCheck && Sim::urlIsNetCheck && Sim::urlIsNetCheck(url)) {
+            done.at = startMs + LOCAL_NET_CHECK_ANSWER_MS;
+            return 204;   // generate_204's answer: no body
+        }
+        // Test clocks (JC_PLACE_STAND_IN, set with the time relay): the place lookup (ip-api.com) and the city search
+        // (open-meteo's geocoding) answered by the run's stand-in on the PC (sim/place_stand_in.py: real answers
+        // recorded once, a made-up place for "this PC") - not the real services (2026-12-06: ip-api silent for a few
+        // minutes stopped a QA loop). The world's blocks and fake answers (above) still come first.
+        // Hebcal (JC_HEBCAL_STAND_IN, 2026-12-10) the same way: sim/hebcal_stand_in.py - Hebcal's own answers, each
+        // question asked of it once and kept (2026-12-07: a few minutes of Hebcal refusing failed a QA loop).
+        static const char* placeStandIn = getenv("JC_PLACE_STAND_IN");
+        static const char* hebcalStandIn = getenv("JC_HEBCAL_STAND_IN");
+        const struct { const char* host; const char* port; } standIns[] = {
+            { "ip-api.com", placeStandIn }, { "geocoding-api.open-meteo.com", placeStandIn }, { "www.hebcal.com", hebcalStandIn },
+        };
+        {
+            size_t scheme = url.find("://");
+            std::string rest = scheme == std::string::npos ? url : url.substr(scheme + 3);
+            for (const auto& s : standIns) {
+                if (!s.port || !*s.port) continue;
+                size_t n = strlen(s.host);
+                if (rest.compare(0, n, s.host) == 0 && (rest.size() == n || rest[n] == '/' || rest[n] == '?')) {
+                    url = "http://127.0.0.1:" + std::string(s.port) + "/" + rest;
+                    break;
+                }
+            }
+        }
         std::error_code ec;
         stdfs::create_directories(Sim::httpCacheDir, ec);
         // The process id too: several clocks share this folder (drills side by side, 2026-11-11),
@@ -364,7 +377,7 @@ int HTTPClient::GET() {
         // only when no answer came (2026-11-15: with curl -f every error answer read as "no
         // connection" - the clock's messages for a feed's 500 / a download's 404 never showed).
         std::string hdr = file + ".hdr";
-        std::string cmd = "curl.exe -s -m 300 " + std::string(follow_ ? "-L " : "");
+        std::string cmd = "curl.exe -s -m 300 " + std::string(follow_ ? "-L " : "") + caArg();
         if (!ua_.empty()) cmd += "-A \"" + ua_ + "\" ";
         for (const std::string& h : headers_) cmd += "-H \"" + h + "\" ";
         cmd += "-D \"" + hdr + "\" -o \"" + file + "\" \"" + url + "\"";
@@ -395,6 +408,12 @@ int HTTPClient::GET() {
         body_ = String(data);
         return status;
     }
+    // jcsim: the internet check (NetHealth - a failed download asks it since 2026-12-06) answered by the simulated
+    // world, never through this PC's internet: there, as the internet always is in jcsim (--down blocks a service)
+    if (Sim::urlIsNetCheck && Sim::urlIsNetCheck(url)) {
+        done.at = startMs + LOCAL_NET_CHECK_ANSWER_MS;
+        return 204;   // generate_204's answer: no body
+    }
     // jcsim --down: the service out of reach for a while - the same connect timeout as jcclock's.
     if (Sim::urlBlocked && Sim::urlBlocked(url)) {
         done.at = startMs + HTTPCLIENT_DEFAULT_TCP_TIMEOUT;
@@ -415,8 +434,8 @@ int HTTPClient::GET() {
         std::string tmp = file + "." + std::to_string(_getpid()) + ".part";
         std::string cmd = "curl.exe -s -f -m 30 -o \"" + tmp + "\" \"" + url + "\"";
         if (simRun(cmd) != 0) { stdfs::remove(tmp, ec); return -1; }
-        stdfs::rename(tmp, file, ec);   // replaces; if another got there first, same content
-        if (ec) stdfs::remove(tmp, ec);
+        std::string err;
+        if (!simRenameReplace(tmp, file, err)) stdfs::remove(tmp, ec);   // refused: another got there first, same content
         FILE* idx = fopen((Sim::httpCacheDir + "/index.txt").c_str(), "ab");
         if (idx) { fprintf(idx, "%s %s\n", name, url.c_str()); fclose(idx); }
     }
@@ -466,9 +485,10 @@ void Sim::advanceMillis(unsigned long ms) {
     // The full simulator: the task runs alongside the main loop, as on the clock.
     if (!Sim::liveNetwork) g_task.cv.wait(lk, [] { return taskSettled(); });   // a woken download finishes first
 }
-BaseType_t xTaskCreatePinnedToCore(TaskFunction_t fn, const char*, uint32_t, void* param, UBaseType_t, TaskHandle_t* handle, BaseType_t) {
+void simSetThreadName(const char* name);   // sim_win.cpp: named in a crash report
+BaseType_t xTaskCreatePinnedToCore(TaskFunction_t fn, const char* name, uint32_t, void* param, UBaseType_t, TaskHandle_t* handle, BaseType_t) {
     if (handle) *handle = &g_task;
-    std::thread([fn, param] { t_isTask = true; fn(param); }).detach();
+    std::thread([fn, param, name] { t_isTask = true; simSetThreadName(name ? name : "task"); fn(param); }).detach();
     return pdPASS;
 }
 uint32_t ulTaskNotifyTake(BaseType_t, TickType_t) {

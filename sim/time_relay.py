@@ -13,7 +13,7 @@ import os
 import socket
 import struct
 import threading
-import time
+from pc_time import now as pc_now   # precise - time.time() ticks 15.6 ms on Windows (pc_time.py)
 
 NTP_EPOCH = 2208988800
 
@@ -29,23 +29,26 @@ def _serve(sock):
             q, addr = sock.recvfrom(512)
         except OSError:
             return
-        t_in = time.time()
+        t_in = pc_now()
         if len(q) < 48 or (q[0] & 7) != 3:   # a client's question only
             continue
         poll = q[2]
         head = struct.pack(">BBbb", (0 << 6) | (4 << 3) | 4, 2, poll, -20)   # LI 0, v4, server; stratum 2, 1 us steps
         root = struct.pack(">II", 0, int(0.001 * 65536))                    # root delay 0, dispersion 1 ms
         ref_id = socket.inet_aton("127.0.0.1")
-        reply = head + root + ref_id + _ts(t_in - 16) + q[40:48] + _ts(t_in) + _ts(time.time())
+        reply = head + root + ref_id + _ts(t_in - 16) + q[40:48] + _ts(t_in) + _ts(pc_now())
         try:
             sock.sendto(reply, addr)
         except OSError:
             pass
 
 
-def ensure_relay():
+def ensure_relay(stand_ins=True):
     """The relay of this run: started once (a thread of this process) unless one is already named by
-    JC_NTP_RELAY (a parent process's - the lanes and drills inherit it). Returns its port."""
+    JC_NTP_RELAY (a parent process's - the lanes and drills inherit it). Returns its port.
+    stand_ins=False: the PC's time only - the USB rescue tool (utils/rescue/usb_rescue.py) runs on the
+    family's laptop, its clock cut off from every download; the test stand-ins below ask the internet and
+    keep caches in this PC's folders (make_rescue_tool.py leaves them out of the tool)."""
     if os.environ.get("JC_NTP_RELAY"):
         return int(os.environ["JC_NTP_RELAY"])
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -53,4 +56,18 @@ def ensure_relay():
     port = s.getsockname()[1]
     threading.Thread(target=_serve, args=(s,), daemon=True).start()
     os.environ["JC_NTP_RELAY"] = str(port)
+    # ... and the internet check answered by the simulator from its world, not by Google (sim_platform.cpp
+    # HTTPClient::GET; 2026-12-05) - the test clocks depend on no outside server for either
+    os.environ["JC_NET_CHECK_LOCAL"] = "1"
+    if not stand_ins:
+        return port
+    # ... and the place lookup and city search answered by the run's stand-in (sim/place_stand_in.py, 2026-12-06)
+    from place_stand_in import ensure_place_stand_in
+    ensure_place_stand_in()
+    # ... and Hebcal by the run's stand-in: Hebcal's own answers, each asked once and kept (sim/hebcal_stand_in.py, 2026-12-10)
+    from hebcal_stand_in import ensure_hebcal_stand_in
+    ensure_hebcal_stand_in()
+    # ... and the time servers' names by the run's stand-in: looked up once, kept (sim/name_stand_in.py, 2026-12-14)
+    from name_stand_in import ensure_name_stand_in
+    ensure_name_stand_in()
     return port

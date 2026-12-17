@@ -35,3 +35,17 @@ bool operator!=(const PsramAllocator<T>&, const PsramAllocator<U>&) { return fal
 
 template <typename T>
 using PsramVector = std::vector<T, PsramAllocator<T>>;
+
+// One more element, unless PSRAM can't hold the longer list: false then, and the list as it was
+// (std::vector's strong guarantee). Every growth of a PsramVector that isn't inside a
+// try/catch(std::bad_alloc) block goes through here (2026-11-30): an uncaught bad_alloc is an
+// abort - a restart of the clock, with the events lock still held.
+template <typename T>
+bool psramPushBack(PsramVector<T>& v, const T& x) {
+    try {
+        v.push_back(x);
+        return true;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+}

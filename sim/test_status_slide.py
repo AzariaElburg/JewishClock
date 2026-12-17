@@ -19,10 +19,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clock_facts import ClockWords, jcsim_texts, jcsim_tunables, screen_text  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_status_slide")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 MOMENT = "2026-11-17 12:00"   # a plain Tuesday
 fails = []
 
@@ -35,7 +38,7 @@ def check(what, ok, detail=""):
 
 def run(name, extra, seconds, cfg_extra=None, files=None):
     fs = WORK / name / "fs"
-    shutil.rmtree(WORK / name, ignore_errors=True)
+    web_files.remove_tree(WORK / name)
     shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     for rel, text in (files or {}).items():
@@ -88,14 +91,14 @@ def main():
     EVERY_N = T["OFFLINE_NOTICE_EVERY_N_ROUNDS"]
     TX = jcsim_texts(EXE)   # the screen's own words (Texts.h)
     say = lambda name, *fill: screen_text(TX, name, *fill, missing=lambda n: check("the clock lists a screen text %r (--texts)" % n, False))
-    WIFI_LINE, NTP_LINE = say("clockWifi"), say("noNtp")   # each up to its first variable part
+    WIFI_LINE, NTP_LINE = say("screenClocksOwnWifiNameAndPassword"), say("screenNoTimeServerForDays")   # each up to its first variable part
     long_s = STARTUP_S + 240
     print("1. after a start: the clock's Wi-Fi, every round for %.0f s, then not" % STARTUP_S)
     rows = run("start", [], long_s)
     t0 = rows[0][0] if rows else None
     wifi = [(t - t0).total_seconds() for t, s in rows if s.startswith(WIFI_LINE)]
     check("shown in the startup minutes, in English, with its name and password",
-          any(x < STARTUP_S - 30 for x in wifi) and all(ClockWords(TX).has("clockWifi", s) for t, s in rows if s.startswith(WIFI_LINE)), wifi[:5])
+          any(x < STARTUP_S - 30 for x in wifi) and all(ClockWords(TX).has("screenClocksOwnWifiNameAndPassword", s) for t, s in rows if s.startswith(WIFI_LINE)), wifi[:5])
     check("not after them", not any(x > STARTUP_S + 20 for x in wifi), wifi)
     gold = {COLOURS.get(("start", s_)) for t_, s_ in rows if s_.startswith(WIFI_LINE)}
     check("... in gold (no problem: only the Wi-Fi)", gold == {"gold"}, gold)
@@ -108,7 +111,7 @@ def main():
     ntp = [s for t, s in rows if NTP_LINE in s]
     check("'%s...' shown (every %dth round)" % (NTP_LINE, EVERY_N), bool(ntp), [s for t, s in rows][:12])
     later = [s for t, s in rows if NTP_LINE in s and (t - rows[0][0]).total_seconds() > STARTUP_S + 20]
-    want = say("noNtp", days)
+    want = say("screenNoTimeServerForDays", days)
     check("... after the startup minutes alone on its slide, the default window's wording: '%s' (fits, no scrolling)" % want,
           bool(later) and all(s == want for s in later), later[:4])
     check("... in red (a problem)", COLOURS.get(("ntp_silent", want)) == "red", COLOURS.get(("ntp_silent", want)))
@@ -116,14 +119,14 @@ def main():
     print("2b. 40 days without a time server: the count goes on")
     rows = run("ntp_long", ["--ntp-silent-hours", str(40 * 24 + 2)], STARTUP_S + 420)
     later = [s for t, s in rows if NTP_LINE in s and (t - rows[0][0]).total_seconds() > STARTUP_S + 20]
-    check("'%s'" % say("noNtp", 40), bool(later) and all(s == say("noNtp", 40) for s in later), later[:3])
+    check("'%s'" % say("screenNoTimeServerForDays", 40), bool(later) and all(s == say("screenNoTimeServerForDays", 40) for s in later), later[:3])
 
     print("3. the last sync 2 hours short of it: nothing yet")
     rows = run("ntp_recent", ["--ntp-silent-hours", str(int(NTP_H - 2))], long_s)
     check("no '%s' line" % NTP_LINE, not any(NTP_LINE in s for t, s in rows), [s for t, s in rows if "NTP" in s][:2])
 
     print("4. a text too long in the clock's own settings file (the user, 2026-11-15)")
-    TOO_LONG = say("errorSeeSettings")
+    TOO_LONG = say("screenErrorSeeSettings")
     long_sep = {"separator": "שלום" * 5}   # longer than its limit: kept as far as it fits, noted
     rows = run("texts_long", [], long_s, long_sep)
     said = [s for t, s in rows if TOO_LONG in s]

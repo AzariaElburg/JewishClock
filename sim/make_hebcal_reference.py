@@ -20,7 +20,7 @@ import json
 import os
 import sys
 import time
-import urllib.request
+from outside_reference import get_json, ReferenceUnreachable   # (this script's own folder: first on sys.path)
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent / "hebcal_reference.json"
@@ -44,15 +44,10 @@ EXTRA_DAYS = ["03-20", "03-21", "03-26", "03-28", "06-20", "06-21", "06-22", "09
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "clock-reference-check"})
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.load(r)
-        except Exception as e:
-            print("  retry:", e)
-            time.sleep(3)
-    sys.exit("no answer: " + url)
+    try:
+        return get_json(url, "clock-reference-check")   # sim/outside_reference.py: dropped connections tried again
+    except ReferenceUnreachable as e:
+        sys.exit("no answer: %s" % e)
 
 
 def hebrew_years():

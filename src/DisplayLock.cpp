@@ -1,20 +1,11 @@
 #include "DisplayLock.h"
 
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
+#include "TimedLock.h"
 
 namespace {
-SemaphoreHandle_t s_mutex = nullptr;
+TimedLock s_lock("Display");   // a long wait or hold is logged, naming both sides (TimedLock.h)
 }
 
-void DisplayLock::begin() {
-    s_mutex = xSemaphoreCreateMutex();
-}
-
-void DisplayLock::take() {
-    if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
-}
-
-void DisplayLock::give() {
-    if (s_mutex) xSemaphoreGive(s_mutex);
-}
+void DisplayLock::begin() { s_lock.begin(); }
+void DisplayLock::take(const char* site, int line) { s_lock.take(site, line); }
+void DisplayLock::give() { s_lock.give(); }

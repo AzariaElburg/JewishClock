@@ -13,7 +13,8 @@ letters and a space - by shifting each letter one on (a->b, z->a, keeping case),
 so screen texts still fit their window. Kept as they are: printf specifiers (%d, %+lld, %s ...),
 the {} the clock fills in, escapes (\\n, \\"), web addresses, file paths, Hebrew and every other
 non-ASCII letter, #include lines - and the literals in sim/scramble_keep.txt: texts the clock
-compares with data from outside (a Hebcal title, a header), each with its reason.
+compares with data from outside (a Hebcal title, a header), each with its reason - and src/lang.cpp, the
+language table (every language's event and date words, hand-checked by the screen tests like the Hebrew ones).
 The copy lives in C:/pio3/jc_clean/scrambled/ (never the project folder); the sim/ stand-ins are not
 changed (their "[sim]" lines are the simulator's, not the clock's).
 """
@@ -132,7 +133,10 @@ def main():
                 continue
             dest = TREE / sub / p.relative_to(ROOT / sub)
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if p.suffix in (".cpp", ".h"):
+            # lang.cpp, the language table: every display language's words for events and dates, checked by the
+            # screen tests by hand in each language (CLAUDE.md: left in place) - only its English ones were ASCII and so
+            # scrambled, its Hebrew never (2026-12-12: test_moved_dates' "(instead of ...)" failed for that alone)
+            if p.suffix in (".cpp", ".h") and p.name != "lang.cpp":
                 dest.write_text(scramble_file(p.read_text(encoding="utf-8"), keep, changed), encoding="utf-8", newline="")
             else:
                 shutil.copy2(p, dest)
@@ -140,6 +144,9 @@ def main():
     if show:
         for s in changed:
             print("  %r -> %r" % (s, shift(s)))
+        return 0
+    if "--no-build" in sys.argv:   # the tree only: nudged_build.py --src takes it on (quick_build.py --variant both)
+        print("OK: scrambled tree", TREE)
         return 0
     # jcclock from the scrambled tree, put where the tests take it; jcsim the same
     r = subprocess.run([PY, str(ROOT / "sim" / "build_clock.py"), "--tree", str(TREE), "--scrambled"])

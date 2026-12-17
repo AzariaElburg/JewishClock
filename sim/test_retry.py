@@ -15,10 +15,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clock_facts import jcsim_tunables  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_retry")
-EXE = Path(sys.argv[sys.argv.index("--exe") + 1] if "--exe" in sys.argv else "C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = Path(sys.argv[sys.argv.index("--exe") + 1] if "--exe" in sys.argv else str(SIM_EXE))
 SEED = "1"              # the same start-up timing every run (sim/README.md "--seed")
 # A fixed moment, far from midnight UTC: the clock rightly fetches the next day's
 # calendar when the UTC date changes - run on real time near midnight UTC, that
@@ -41,7 +44,7 @@ def check(label, ok, detail=""):
 def run(name, down, seconds):
     """jcsim from power-on with no saved calendar; its downloads: [(seconds, kind, ok)]."""
     fs = WORK / name / "fs"
-    shutil.rmtree(WORK / name, ignore_errors=True)
+    web_files.remove_tree(WORK / name)
     shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     p = subprocess.run([str(EXE), "--fs", str(fs), "--seed", SEED, "--time", START, "--seconds", str(seconds), "--down", down,

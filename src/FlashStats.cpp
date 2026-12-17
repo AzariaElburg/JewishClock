@@ -38,6 +38,10 @@ extern "C" {
 esp_err_t __real_esp_partition_read(const esp_partition_t* p, size_t off, void* dst, size_t n);
 esp_err_t __real_esp_partition_write(const esp_partition_t* p, size_t off, const void* src, size_t n);
 esp_err_t __real_esp_partition_erase_range(const esp_partition_t* p, size_t off, size_t n);
+// The linker's --wrap calls these by name (pioarduino.ini); declared here because no header does.
+esp_err_t __wrap_esp_partition_read(const esp_partition_t* p, size_t off, void* dst, size_t n);
+esp_err_t __wrap_esp_partition_write(const esp_partition_t* p, size_t off, const void* src, size_t n);
+esp_err_t __wrap_esp_partition_erase_range(const esp_partition_t* p, size_t off, size_t n);
 
 esp_err_t __wrap_esp_partition_read(const esp_partition_t* p, size_t off, void* dst, size_t n) {
     int64_t t = Uptime::us();

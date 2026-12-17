@@ -4,6 +4,9 @@
 Fast begins  # Hebcal's title_orig the clock matches (Calendar.cpp)
 Fast ends  # Hebcal's title_orig the clock matches (Calendar.cpp)
 Yom HaAtzma  # Hebcal's title_orig the clock matches (Calendar.cpp)
+Shushan Purim  # Hebcal's title_orig the clock matches (Calendar.cpp, Jerusalem's Purim)
+Purim Meshulash  # Hebcal's title_orig the clock matches (Calendar.cpp, Jerusalem's Purim)
 application/json; charset=utf-8  # the content type the browser must understand
 text/plain; charset=utf-8  # the content type the browser must understand
 max-age=31536000, immutable  # a cache header the browser must understand
+; Path=/; HttpOnly; SameSite=Strict; Max-Age=  # the login cookie's attributes the browser must understand (Access.cpp setCookie)

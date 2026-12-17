@@ -78,7 +78,21 @@ struct DisplayStrings {
     // ותן טל ומטר starts at Maariv: index 0..2 = this evening .. the evening
     // after tomorrow.
     const char* const* prayerSwitchEvening;
+
+    // An event shown on a moved date (29 February in a common year, 30 Adar A ...) says its real
+    // date (the user, 2026-12-12), the longest form that fits the slide (MessageAggregator.cpp
+    // movedNote()): "(instead of 29 February)", else "(for 29 Feb)".
+    const char* movedInsteadOf;     // "instead of" / "במקום" / "in plaats van"
+    const char* movedFor;           // "for" / "במקום" / "i.p.v."
+    // Short Gregorian months for the short form, index 0 = January; nullptr = the date in digits
+    // ("29.2" - Hebrew). A Gregorian day is always in digits, never in Hebrew letters (the user).
+    const char* const* gregorianMonthsShort;
+    // Hebrew months in Latin letters (1 = Tishrei ... 13 = Adar II, 0 unused, then HEBREW_MONTH_LATIN_ADAR_A)
+    // for a moved Hebrew date on a clock not in Hebrew; nullptr = in Hebrew letters, as the Hebrew date slide.
+    const char* const* hebrewMonthsLatin;
 };
+// hebrewMonthsLatin's entry for a leap year's first Adar ("Adar I")
+constexpr int HEBREW_MONTH_LATIN_ADAR_A = 14;
 
 // ─── String tables ────────────────────────────────────────────────────────────
 

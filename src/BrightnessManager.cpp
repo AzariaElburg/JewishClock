@@ -31,16 +31,19 @@
 //  (CLAUDE.md "Writing flash pauses everything"), unseen on a still frame.
 
 #include "BrightnessManager.h"
+#include "Texts.h"
 #include "AmbientLight.h"
 #include "Display.h"
 #include "Storage.h"
 #include "DiagnosticLog.h"
 #include "Uptime.h"
 #include "Tunables.h"
+#include "Problems.h"
 #include <math.h>
 #include <atomic>
 
 // === TUNABLES ===  (rule: see Config.h header)
+static const float BRIGHTNESS_SETTLED_DIFFERENCE_PERCENT = 0.05f;   // closer than this to the target: snap to it
 // Room light scale: 0% = this many lux or darker, +20% per x10 (100% = 10000
 // lux; the sensor's top, ~7400 lux in its sensitive mode, is ~97%).
 static const float LIGHT_PCT_ZERO_LUX   = 0.1f;
@@ -107,8 +110,10 @@ float BrightnessManager::autoLevelPct(float roomPct, const AppConfig& cfg) {
 }
 
 void BrightnessManager::preview(float pct) {
-    s_previewTenths = (int)lroundf(pct * 10);
+    // Its end first, then the level: the loop reads the level, then the end - seeing a new level with the old
+    // end, it ended the new preview at once (2026-12-11, a code review)
     s_previewUntilMs = Uptime::ms() + BRIGHTNESS_PREVIEW_MS;
+    s_previewTenths = (int)lroundf(pct * 10);
 }
 
 void BrightnessManager::edgesChangedByUser() { s_learnReset = true; }
@@ -118,8 +123,8 @@ uint32_t BrightnessManager::currentDuty() { return s_duty; }
 
 // One minute's average room light: widen the edges at once, track the window.
 static void learnMinute(AppConfig& cfg, float avg, int64_t now) {
-    if (avg < cfg.roomDarkPct)  { cfg.roomDarkPct  = avg; s_dirty = true; }
-    if (avg > cfg.roomLightPct) { cfg.roomLightPct = avg; s_dirty = true; }
+    if (avg < cfg.roomDarkPct)  { SettingsLock::Guard g; cfg.roomDarkPct  = avg; s_dirty = true; }
+    if (avg > cfg.roomLightPct) { SettingsLock::Guard g; cfg.roomLightPct = avg; s_dirty = true; }
     if (!s_winAny || avg < s_winMin) s_winMin = avg;
     if (!s_winAny || avg > s_winMax) s_winMax = avg;
     s_winAny = true;
@@ -143,24 +148,55 @@ static void learnMinute(AppConfig& cfg, float avg, int64_t now) {
         }
     }
     if (dark != cfg.roomDarkPct || light != cfg.roomLightPct) {
-        DiagnosticLog::record("LIGHT", "learned room edges moved in: dark %.1f -> %.1f%%, light %.1f -> %.1f%% (%u days: %.1f..%.1f%%)",
+        DiagnosticLog::record("LIGHT", Texts::logLearnedRoomBrightnessEdgesMovedIn,
                               cfg.roomDarkPct, dark, cfg.roomLightPct, light,
                               (unsigned)LEARN_WINDOW_DAYS, s_winMin, s_winMax);
-        cfg.roomDarkPct = dark;
-        cfg.roomLightPct = light;
+        { SettingsLock::Guard g; cfg.roomDarkPct = dark; cfg.roomLightPct = light; }
         s_dirty = true;
     }
     s_winAny = false;
     s_winStartMs = now;
 }
 
-static void learn(AppConfig& cfg, int64_t now) {
-    if (s_learnReset.exchange(false) || !cfg.learnRoomLight || !AmbientLight::isSensorAvailable()) {
+// Automatic brightness wanted (the user's setting) but the readings can't be believed (AmbientLight::fault()):
+// held at the fixed level, nothing learned, and back to automatic by itself once they can (the user, 2026-12-13:
+// "fixed because we decided to move away from the auto state the user actually wanted" - the setting untouched).
+static bool s_heldFixed = false;
+static String sensorProblem(AmbientLight::Fault f) {
+    using F = AmbientLight::Fault;
+    if (f == F::NotFound) return Texts::answerLightSensorNotFound;
+    if (f == F::NotAnswering) return Texts::answerLightSensorNotAnswering;
+    if (f == F::Stuck) {
+        char lux[16]; snprintf(lux, sizeof(lux), "%.1f", AmbientLight::stuckLux());
+        return Texts::fill(Texts::answerLightSensorStuck, lux, String(AmbientLight::stuckAfterMinutes()));
+    }
+    return String();
+}
+// True while the readings can't be used. NoReadingYet (the first half second) holds silently.
+static bool sensorHeld(const AppConfig& cfg) {
+    AmbientLight::Fault f = AmbientLight::fault();
+    bool faulty = f != AmbientLight::Fault::None && f != AmbientLight::Fault::NoReadingYet;
+    if (cfg.useLightSensor && faulty) {
+        String why = sensorProblem(f);
+        if (!s_heldFixed || why != Problems::reason(Problems::Kind::Light))
+            DiagnosticLog::record("LIGHT", Texts::logLightSensorFaultyFixedLevel, why.c_str());
+        s_heldFixed = true;
+        Problems::present(Problems::Kind::Light, why);   // the same again: the same occurrence
+    } else if (s_heldFixed) {
+        s_heldFixed = false;
+        if (!faulty) DiagnosticLog::record("LIGHT", Texts::logLightSensorWorksAgainAutomatic);
+        Problems::gone(Problems::Kind::Light);   // put right - or automatic brightness switched off: nothing to hold
+    }
+    return f != AmbientLight::Fault::None;
+}
+
+static void learn(AppConfig& cfg, int64_t now, bool held) {
+    if (s_learnReset.exchange(false) || !cfg.learnRoomLight || held) {
         s_avgSum = 0; s_avgN = 0; s_avgStartMs = now;
         s_winAny = false; s_winStartMs = now;
         if (!cfg.learnRoomLight) return;
     }
-    if (!AmbientLight::isSensorAvailable()) return;
+    if (held) return;
     s_avgSum += BrightnessManager::lightPct(AmbientLight::readLux());
     s_avgN++;
     if (now - s_avgStartMs >= LEARN_AVG_MS) {
@@ -181,13 +217,15 @@ void BrightnessManager::loop(AppConfig& cfg) {
     float dt = s_sinceLastLoop.elapsedMs(now) / 1000.0f;   // 0 the first time
     s_sinceLastLoop.startAt(now);
 
-    learn(cfg, now);
+    bool held = sensorHeld(cfg);
+    learn(cfg, now, held);
 
-    float target = cfg.useLightSensor ? autoLevelPct(lightPct(AmbientLight::readLux()), cfg) : cfg.brightPct;
+    bool automatic = cfg.useLightSensor && !held;
+    float target = automatic ? autoLevelPct(lightPct(AmbientLight::readLux()), cfg) : cfg.brightPct;
     int prev = s_previewTenths;
     if (prev >= 0) {
         if (now < s_previewUntilMs) { s_levelPct = prev / 10.0f; target = s_levelPct; }
-        else s_previewTenths = -1;   // over: fade back from the previewed level
+        else s_previewTenths.compare_exchange_strong(prev, -1);   // over: fade back - unless a newer preview came meanwhile
     }
 
     if (s_levelPct < 0 || !cfg.useLightSensor) {
@@ -195,7 +233,7 @@ void BrightnessManager::loop(AppConfig& cfg) {
     } else if (dt > 0) {
         float tau = (target > s_levelPct) ? FADE_UP_SEC : FADE_DOWN_SEC;
         s_levelPct += (target - s_levelPct) * (1.0f - expf(-dt / tau));
-        if (fabsf(target - s_levelPct) < 0.05f) s_levelPct = target;
+        if (fabsf(target - s_levelPct) < BRIGHTNESS_SETTLED_DIFFERENCE_PERCENT) s_levelPct = target;
     }
 
     // Starts at 0 = what DisplayManager::begin() left on the PWM.

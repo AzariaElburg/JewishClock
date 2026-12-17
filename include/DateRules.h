@@ -14,8 +14,8 @@
 //     years have. Without a year: accepted (a birthday may have no year). With
 //     a year: only if that year has the day.
 //   - An event on such a day, in a year without it, is shown (and its
-//     "days before") on the day the rules map it to: 29 Feb -> 1 Mar
-//     (resolveGregorian(); as gregorianToAbsolute() always did); the Hebrew
+//     "days before") on the day the rules map it to: 29 Feb -> 28 Feb
+//     (resolveGregorian(); 1 Mar until 2026-12-12); the Hebrew
 //     ones -> JewishDateEngine::resolveBirthdayOrAnniversary() / resolveYahrzeit().
 // ─────────────────────────────────────────────────────────────────────────────
 #include <Arduino.h>
@@ -60,29 +60,35 @@ inline String gregorianProblem(int y, int m, int d, const char** fields = nullpt
                                         "August", "September", "October", "November", "December"};
     const char* f = "";
     String t;
-    if (m < 1 || m > 12) { f = "m"; t = Texts::fill(Texts::gMonthRange, String(m)); }
+    if (m < 1 || m > 12) { f = "m"; t = Texts::fill(Texts::answerGregorianMonthOutOfRange, String(m)); }
     else if (d < 1 || d > gregorianMonthDays(0, m))
-        { f = "d"; t = Texts::fill(Texts::noDay, names[m], String(d), m == 2 ? String(Texts::febDays) : Texts::fill(Texts::nDays, String(gregorianMonthDays(0, m)))); }
-    else if (!validGregorian(y, m, d)) { f = "d y"; t = Texts::fill(Texts::febNot29, String(y), String(y)); }
+        { f = "d"; t = Texts::fill(Texts::answerMonthHasNoSuchDay, names[m], String(d), m == 2 ? String(Texts::answerFebruaryDaysDescription) : Texts::fill(Texts::answerDaysCount, String(gregorianMonthDays(0, m)))); }
+    else if (!validGregorian(y, m, d)) { f = "d y"; t = Texts::fill(Texts::answerFebruaryNoTwentyNinthNotLeapYear, String(y), String(y)); }
     if (fields) *fields = f;
     return t;
 }
-inline String hebrewProblem(int y, int m, int d, const char** fields = nullptr) {
+// adarA: the month was given as Adar I by name (the page's "Adar A", Excel's "אדר א") - only a leap year has
+// one (2026-12-12: without a year it says which Adar; with a common year it is no date, like Adar II).
+inline bool adarAProblem(int y, int m, bool adarA) {
+    return adarA && m == HebrewMonths::ADAR && y > 0 && !JewishDateEngine::isHebrewLeapYear(y);
+}
+inline String hebrewProblem(int y, int m, int d, const char** fields = nullptr, bool adarA = false) {
     String t;
     const char* f = "";
     if (fields) *fields = "";
-    if (m < 1 || m > 13) { if (fields) *fields = "m"; return Texts::fill(Texts::hMonthRange, String(m)); }
+    if (m < 1 || m > 13) { if (fields) *fields = "m"; return Texts::fill(Texts::answerHebrewMonthOutOfRange, String(m)); }
+    if (adarAProblem(y, m, adarA)) { if (fields) *fields = "m y"; return Texts::fill(Texts::answerNoAdarOneNotLeapYear, String(y)); }
     static const char* const names[] = {"", "Tishrei", "Cheshvan", "Kislev", "Tevet", "Shevat", "Adar", "Nisan",
                                         "Iyar", "Sivan", "Tammuz", "Av", "Elul", "Adar II"};
     const char* name = names[m];
     if (d < 1 || d > hebrewMonthDays(0, m)) {
         f = "d";
         const bool varies = m == HebrewMonths::CHESHVAN || m == HebrewMonths::KISLEV || m == HebrewMonths::ADAR;
-        t = Texts::fill(Texts::noDay, name, String(d), varies ? String(Texts::hDaysVary) : Texts::fill(Texts::nDays, String(hebrewMonthDays(0, m))));
+        t = Texts::fill(Texts::answerMonthHasNoSuchDay, name, String(d), varies ? String(Texts::answerHebrewMonthDaysVary) : Texts::fill(Texts::answerDaysCount, String(hebrewMonthDays(0, m))));
     }
     else if (validHebrew(y, m, d)) return "";
-    else if (m == HebrewMonths::ADAR_II) { f = "m y"; t = Texts::fill(Texts::noAdarII, String(y)); }
-    else { f = "d y"; t = Texts::fill(Texts::hYearDays, { name, String(y), String(hebrewMonthDays(y, m)), String(d) }); }
+    else if (m == HebrewMonths::ADAR_II) { f = "m y"; t = Texts::fill(Texts::answerNoAdarTwoNotLeapYear, String(y)); }
+    else { f = "d y"; t = Texts::fill(Texts::answerHebrewMonthHasNoSuchDay, { name, String(y), String(hebrewMonthDays(y, m)), String(d) }); }
     if (fields) *fields = f;
     return t;
 }
@@ -106,12 +112,13 @@ inline bool parseTime(const char* s, int& h, int& mi, int& sec) {
 }
 
 // The day (absolute, JewishDateEngine's count) an event on month/day falls on
-// in `year`: 29 February in a year without it -> 1 March. Checks its own input
-// (no counting on the caller): a month/day no year has -> RESOLVE_NONE.
+// in `year`: 29 February in a year without it -> 28 February (the user, 2026-12-12:
+// "like most of the world" - Outlook does the same; 1 March until then). Checks its own
+// input (no counting on the caller): a month/day no year has -> RESOLVE_NONE.
 static constexpr long RESOLVE_NONE = -1;
 inline long resolveGregorian(int year, int m, int d) {
     if (year < 1 || !validGregorian(0, m, d)) return RESOLVE_NONE;
-    if (m == 2 && d == 29 && !gregorianLeap(year)) { m = 3; d = 1; }
+    if (m == 2 && d == 29 && !gregorianLeap(year)) d = 28;
     return JewishDateEngine::gregorianToAbsolute(year, m, d);
 }
 

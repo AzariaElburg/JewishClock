@@ -23,7 +23,7 @@ import moments as M
 
 STAMP = re.compile(r"^\[(\d\d):(\d\d):(\d\d)\.(\d\d\d)\]")
 STARTS = {"geo": "Syncing TZ rules in background", "main": "Fetch conditions met. Requesting", "zmanim": "Requesting Zmanim URL"}   # copy-ok: reads the real clock's log, older versions too
-ENDS = {"geo": "[Geo] Sync Complete", "main": "HTTP GET completed", "zmanim": "Zmanim gap-fill complete"}
+ENDS = {"geo": "[Geo] Sync Complete", "main": "HTTP GET completed", "zmanim": "Zmanim gap-fill complete"}  # copy-ok: a tool for the real clock's serial log, older versions included
 
 
 def stamp_s(text):
@@ -51,7 +51,7 @@ def one_restart(clock, port, when, seconds=45):
             if "reconnected #1" in text and "ap" not in row:   # which access point it joined, at what signal - copy-ok: reads the real clock's log, older versions too
                 m = re.search(r"rssi=(-?\d+) ap=([0-9A-Fa-f:]+)", text)
                 if m: row["ap"] = "%s(%s)" % (m.group(2)[-5:], m.group(1))
-            if "Manifest cache loaded" in text and "setup" not in row:
+            if "Manifest cache loaded" in text and "setup" not in row:  # copy-ok: a tool for the real clock's serial log, older versions included
                 row["setup"] = stamp_s(text)         # uptime: end of the clock's setup()
             if "Got IP" in text and "wifi" not in row:
                 row["wifi"] = stamp_s(text)          # before the first sync the stamp is the uptime

@@ -13,19 +13,21 @@ ANY moment is checked:
     C:/pio3/jc_clean/venv/Scripts/python sim/test_random_moments.py [--n 3]      (after sim/build.py)
 """
 import datetime
-import json
 import shutil
 import subprocess
 import sys
-import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clock_facts import test_random  # noqa: E402
+from outside_reference import get_json  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_random_moments")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 fails = []
 
 
@@ -40,8 +42,7 @@ def hebcal_years(d):
     out = set()
     for gs in ("off", "on"):
         url = "https://www.hebcal.com/converter?cfg=json&gy=%d&gm=%d&gd=%d&g2h=1&gs=%s" % (d.year, d.month, d.day, gs)
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "JewishClock-tests"}), timeout=30) as r:
-            heb = json.loads(r.read())["hebrew"]
+        heb = get_json(url, "JewishClock-tests")["hebrew"]   # the PC's request: a dropped connection tried again
         out.add(letters(heb.split()[-1]))
     return out
 
@@ -53,7 +54,7 @@ def letters(s):
 
 def run(name, when):
     fs = WORK / name / "fs"
-    shutil.rmtree(WORK / name, ignore_errors=True)
+    web_files.remove_tree(WORK / name)
     shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     out = WORK / name / "out"

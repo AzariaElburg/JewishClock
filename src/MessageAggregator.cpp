@@ -6,12 +6,15 @@
 #include "NTPManager.h"
 #include "Storage.h"
 #include "OnlineUpdate.h"
+#include "UpdateMail.h"
 #include "DiagnosticLog.h"
 #include "Updater.h"
 #include "JewishDateEngine.h"
 #include "Calendar.h"
 #include "lang.h"
 #include "WiFiManager.h"
+#include "NetHealth.h"
+#include "Problems.h"
 #include "StringTools.h"
 #include "Font.h"
 #include "OnScreenElement.h"
@@ -21,9 +24,14 @@
 #include <WiFi.h>
 #include <limits.h>
 #include <vector>
+#include <utility>
 #include <atomic>
+#include <algorithm>
 
 // === TUNABLES ===  (rule: see Config.h header)
+static const int    CANDLES_FRAME_DELAY_MS = 90;       // the flames' cadence, as Candles.bmp
+static const size_t SAID_KEYS_LIMIT_COUNT  = 64;       // how many things said once are remembered
+static const int    OMER_FIT_SAMPLE_DAY_NUMBER = 23;   // sample value: the Omer day used to measure which wording fits
 // A long status line (setup info, "Connecting to ...") starts over this long
 // after it has been scrolled to its end - see loop().
 static const uint32_t STATUS_LINE_REPEAT_AFTER_MS = 2000;
@@ -111,7 +119,7 @@ static std::vector<std::vector<OnScreenElement>> s_demoSlides;
 static std::vector<std::vector<OnScreenElement>> buildDemoSlides(const AppConfig& cfg, const DisplayStrings& strings);
 
 static const EventList* s_events = nullptr;
-static bool s_forceRefresh = false;
+static std::atomic<bool> s_forceRefresh{false};   // forceRefresh() may come from the web task (an icon replaced)
 static bool s_startupMinutes = false;   // loop()'s showOverlay: the minutes after a start
 static void _nextMessageId() {
     // Increment and wrap, ensuring the ID is always between 1 and MAX_MESSAGE_ID.
@@ -123,17 +131,9 @@ static void _nextMessageId() {
 static int _measureString(const char* utf8text) {
     if (!utf8text) return 0;
 
-    auto decodeUTF8 = [](const uint8_t** ptr) -> uint32_t {
-        uint8_t b = **ptr; (*ptr)++;
-        if (b < 0x80) return b;
-        if ((b & 0xE0) == 0xC0) { uint32_t cp = (b & 0x1F) << 6; b = **ptr; (*ptr)++; return cp | (b & 0x3F); }
-        if ((b & 0xF0) == 0xE0) { uint32_t cp = (b & 0x0F) << 12; b = **ptr; (*ptr)++; cp |= (b & 0x3F) << 6; b = **ptr; (*ptr)++; cp |= (b & 0x3F); return cp; }
-        return 0xFFFD;
-    };
-
     const uint8_t* p = (const uint8_t*)utf8text;
     int width = 0;
-    while (*p) { width += fontGetAdvanceForCodepoint(decodeUTF8(&p)); }
+    while (*p) { width += fontGetAdvanceForCodepoint(StringTools::nextCodepoint(p)); }   // the screen's own decoder
     return width;
 }
 
@@ -141,8 +141,14 @@ static int _measureString(const char* utf8text) {
 // with its saved calendar when the home Wi-Fi is gone (router down, renamed),
 // but says so - every round in the startup minutes, then every 4th, until a
 // network is back. A slot of its own in the slides (ContentType::COUNT).
+// No internet: no known network joined, or joined but the internet checks find nothing (NetHealth -
+// 2026-12-06, the router outage: Wi-Fi stayed up, the internet was gone 8 minutes, the screen said nothing).
+static int64_t internetGoneForMs() {
+    int64_t wifi = WiFiManager::offlineForMs(), net = NetHealth::downForMs();
+    return wifi > net ? wifi : net;
+}
 static bool offlineNoticeDue(uint32_t roundCounter) {
-    if (WiFiManager::offlineForMs() < OFFLINE_NOTICE_AFTER_MS) return false;
+    if (internetGoneForMs() < OFFLINE_NOTICE_AFTER_MS) return false;
     return s_startupMinutes || roundCounter % OFFLINE_NOTICE_EVERY_N_ROUNDS == 0;
 }
 // The status slide - system messages, English in every display language (the user,
@@ -158,43 +164,70 @@ static bool offlineNoticeDue(uint32_t roundCounter) {
 //    password and can't reach the clock over the home network unplugs it and reads it
 //    off the screen). The name is the Wi-Fi up now: the clock's, or "...-Setup".
 static bool ntpNoticeDue() {
-    return WiFiManager::offlineForMs() < OFFLINE_NOTICE_AFTER_MS && NTPManager::isSynced()
+    return internetGoneForMs() < OFFLINE_NOTICE_AFTER_MS && NTPManager::isSynced()
         && NTPManager::msSinceSync() >= NTP_NOTICE_AFTER_MS;
 }
 // An update that went back by itself (Updater::failedUpdateOnScreen()): "Update to 2.3.0
 // failed" - so the family knows to call (the user, 2026-11-14): at most 3 days, or until
 // "OK, seen" in Settings. Asked once a round (a small file).
 static String s_failedUpdate;
-// "Error - see Settings" (the user, 2026-11-15) - whatever the clock found wrong by itself,
-// Settings saying what: texts too long in its own files (Storage::textNotesOnScreen(): for 3 days),
-// the update feed not there (OnlineUpdate::feedMissingOnScreen(): after 3 days, until it is back).
+// "Error - see Settings" (the user, 2026-11-15) - whatever the clock found wrong by itself, Settings saying
+// what (Problems.h): until "OK, seen", each by its module's own rule while it lasts - texts too long in its own
+// files for 3 days (Storage::textNotesOnScreen()), the update feed not there after 3 days
+// (OnlineUpdate::feedMissingOnScreen()), every other one at once - and one put right after it was on the screen
+// stays there until seen (2026-12-06).
 static bool s_textsTooLong = false;
+// Which problems want the screen (statusNoticeDue()): marked as shown only when the status slide saying so goes to
+// the screen (offlineNotice(), shown) - asking for it was counting as shown (2026-12-13, the proxy audit: a preview
+// - the tests' /state?rounds=N, the round plan - or a round without the status slide marked a problem "was on the
+// screen", and one put right before it ever was stayed listed until "OK, seen").
+static bool s_problemWants[(int)Problems::Kind::Count] = {};
 static bool statusNoticeDue(uint32_t roundCounter) {
     s_failedUpdate = Updater::failedUpdateOnScreen();
     time_t local = NTPManager::getLocalEpoch();
-    s_textsTooLong = Storage::textNotesOnScreen(local > 0 ? (long)(local / 86400) : 0) || OnlineUpdate::feedMissingOnScreen();
+    using K = Problems::Kind;
+    const std::pair<K, bool> rules[] = {
+        { K::Texts, Storage::textNotesOnScreen(local > 0 ? (long)(local / 86400) : 0) },
+        { K::Feed, OnlineUpdate::feedMissingOnScreen() },
+        { K::Install, true }, { K::Mail, true }, { K::Name, true }, { K::Save, true }, { K::Lost, true }, { K::Unreadable, true },
+        { K::Calendar, true },   // already CALENDAR_LATE_WARN_DAYS late when it is listed (Calendar.cpp)
+        { K::Light, true },      // listed only while automatic brightness is on (BrightnessManager.cpp)
+    };
+    s_textsTooLong = false;
+    for (const auto& r : rules) {
+        s_problemWants[(int)r.first] = r.second;
+        s_textsTooLong |= Problems::onScreen(r.first, r.second);   // asked only: shown is noted by offlineNotice()
+    }
     return s_startupMinutes || offlineNoticeDue(roundCounter)
         || ((ntpNoticeDue() || NTPManager::hasRefusedServer() || s_failedUpdate.length() || s_textsTooLong) && roundCounter % OFFLINE_NOTICE_EVERY_N_ROUNDS == 0);
 }
 static String ntpNotice() {
-    return Texts::fill(Texts::noNtp, String((long)(NTPManager::msSinceSync() / (24LL * 3600 * 1000))));
+    return Texts::fill(Texts::screenNoTimeServerForDays, String((long)(NTPManager::msSinceSync() / (24LL * 3600 * 1000))));
 }
-static std::vector<OnScreenElement> offlineNotice(const DisplayStrings& strings) {
+// shown: this slide goes to the screen now (not a preview) - its problems are noted as shown.
+// wrong: set to whether it says something is wrong (its colour) - from what was put in it, not a second list.
+static std::vector<OnScreenElement> offlineNotice(const DisplayStrings& strings, bool shown, bool* wrong) {
     (void)strings;
-    bool offline = WiFiManager::offlineForMs() >= OFFLINE_NOTICE_AFTER_MS;
+    bool bad = false;
+    bool offline = WiFiManager::offlineForMs() >= OFFLINE_NOTICE_AFTER_MS;   // no network: its own Wi-Fi shown too
     String t;
-    auto add = [&t](const String& part) { t += (t.length() ? String(Texts::partsJoin) : String()) + part; };
-    if (offline) add(Texts::noInternet);
-    else if (NTPManager::hasRefusedServer()) add(Texts::ntpServerRefused);
-    else if (ntpNoticeDue()) add(ntpNotice());
-    if (s_failedUpdate.length()) add(Texts::fill(Texts::updateFailed, s_failedUpdate));
+    auto add = [&t](const String& part) { t += (t.length() ? String(Texts::screenSeparatorBetweenParts) : String()) + part; };
+    if (internetGoneForMs() >= OFFLINE_NOTICE_AFTER_MS) { add(Texts::screenNoInternet); bad = true; }
+    else if (NTPManager::hasRefusedServer()) { add(Texts::screenTimeServerRefusedSeeSettings); bad = true; }
+    else if (ntpNoticeDue()) { add(ntpNotice()); bad = true; }
+    if (s_failedUpdate.length()) { add(Texts::fill(Texts::screenUpdateToVersionFailed, s_failedUpdate)); bad = true; }
     // One wording for whatever Settings lists as wrong (the user, 2026-11-15: "something wrong, see
     // Settings", fitting the window): measured 467 px in the default 475 px window - alone on its slide
     // it doesn't scroll. Today: texts too long in the clock's own files.
-    if (s_textsTooLong) add(Texts::errorSeeSettings);
+    if (s_textsTooLong) {
+        add(Texts::screenErrorSeeSettings);
+        bad = true;
+        if (shown) for (int k = 0; k < (int)Problems::Kind::Count; k++) if (s_problemWants[k]) Problems::shownOnScreen((Problems::Kind)k);
+    }
+    if (wrong) *wrong = bad;
     String name = WiFiManager::ownWifiName();
     if ((offline || s_startupMinutes) && name.length())
-        add(Texts::fill(Texts::clockWifi, name, WiFiManager::apPassword()));
+        add(Texts::fill(Texts::screenClocksOwnWifiNameAndPassword, name, WiFiManager::apPassword()));
     if (!t.length()) return {};
     return { OnScreenElement(OnScreenElementType::TEXT, t, _measureString(t.c_str())) };
 }
@@ -205,7 +238,20 @@ static long getTodayAbsolute() {
     return JewishDateEngine::gregorianToAbsolute(dt.year, dt.month, dt.day);
 }
 
-static bool nextOccurrence(const PersonalEvent& ev, bool hebrew, long todayAbs, long& outAbs, int& outAge);
+// An event shown on a day its date was moved to - 29 February in a common year (-> 28 Feb), 30 Adar A
+// (-> 1 Nisan / 30 Shevat), 30 Cheshvan / 30 Kislev in a short month ... - says its real date on the slide
+// (the user, 2026-12-12). Not "moved": an Adar date in the other Adar (Adar B in a common year is Adar) -
+// the same day, the rule for that month.
+struct MovedFrom {
+    bool moved = false;
+    bool hebrew = false;
+    int  month = 0, day = 0;
+    bool adarA = false;   // month 6 is a leap year's first Adar (30 Adar is always Adar A; or given as Adar A)
+};
+enum class NoteForm { Full, Short };   // "(instead of 29 February)" / "(for 29 Feb)"
+
+static bool nextOccurrence(const PersonalEvent& ev, bool hebrew, long todayAbs, long& outAbs, int& outAge,
+                           AdarYahrzeit adarYahrzeit, MovedFrom* moved = nullptr);
 
 // Days until an event's next date (0 = today), the age then (-1 = no year)
 // and whether that date is its Hebrew one. An event with both dates counts
@@ -216,25 +262,30 @@ static bool nextOccurrence(const PersonalEvent& ev, bool hebrew, long todayAbs, 
 // shows it (changes at the rollover, צאת הכוכבים), or the civil day
 // (EventDayChange::Midnight, or Hebrew date unknown: 0). Gregorian dates
 // always count from the civil day.
-static int getEventOffsetDays(const PersonalEvent& event, long hebrewTodayAbs, int& age, bool& hebrewDate) {
+static int getEventOffsetDays(const PersonalEvent& event, long hebrewTodayAbs, AdarYahrzeit adarYahrzeit, int& age,
+                              bool& hebrewDate, MovedFrom* moved = nullptr) {
     age = -1;
     hebrewDate = false;
+    if (moved) *moved = MovedFrom{};
     long todayAbs = getTodayAbsolute();
     if (todayAbs <= 0) return INT_MAX;
     long hebToday = hebrewTodayAbs > 0 ? hebrewTodayAbs : todayAbs;
 
     int best = INT_MAX;
     long abs; int a;
-    if (event.hasGregorian && nextOccurrence(event, false, todayAbs, abs, a)) {
+    MovedFrom m;
+    if (event.hasGregorian && nextOccurrence(event, false, todayAbs, abs, a, adarYahrzeit, &m)) {
         best = (int)(abs - todayAbs);
         age = a;
+        if (moved) *moved = m;
     }
     // Yahrzeits and birthdays/other resolve the Cheshvan/Kislev-30 and
     // Adar-I/II questions differently - see nextOccurrence().
-    if (event.hasJewish && nextOccurrence(event, true, hebToday, abs, a) && (int)(abs - hebToday) < best) {
+    if (event.hasJewish && nextOccurrence(event, true, hebToday, abs, a, adarYahrzeit, &m) && (int)(abs - hebToday) < best) {
         best = (int)(abs - hebToday);
         age = a;
         hebrewDate = true;
+        if (moved) *moved = m;
     }
     return best;
 }
@@ -248,11 +299,14 @@ void MessageAggregator::begin(const AppConfig& cfg, const EventList& events) {
 
 void MessageAggregator::loop(const AppConfig& cfg, bool showOverlay) {
     s_loopCfg = &cfg;
+    // Every pass, before the gate below (2026-11-30): set only once a second, upcomingRounds() read a flag up
+    // to a second old - in the second the startup minutes ended it planned the clock's Wi-Fi slide the round
+    // then rightly left out (the night loop's preview check, twice).
+    s_startupMinutes = showOverlay;
     // Performance Gate: Only rebuild the message list once per second.
     static int64_t lastUpdate = 0;
     if (Uptime::ms() - lastUpdate < 1000) return;
     lastUpdate = Uptime::ms();
-    s_startupMinutes = showOverlay;
 
     // CLOCK_LOG("Aggregator", "Loop Start. RotationMode: %d", (int)cfg.rotationMode);
 
@@ -274,10 +328,10 @@ void MessageAggregator::loop(const AppConfig& cfg, bool showOverlay) {
         DisplayManager::consumeSingleScrollLapCompleted();   // a lap of the previous ticker doesn't count
         s_demoStartRound = s_roundCounter;
         s_demoOnScreen = false;   // single scroll: its lap counts from when its ticker is built (buildElements)
-        CLOCK_LOG("Aggregator", "Demo started: %u slides", (unsigned)s_demoSlides.size());
+        CLOCK_LOGF("Aggregator", Texts::logDemoStartedSlides, (unsigned)s_demoSlides.size());
     } else if (req == 2 && s_demoActive) {
         s_demoActive = false;
-        CLOCK_LOG("Aggregator", "Demo stopped");
+        CLOCK_LOGF("Aggregator", Texts::answerDemoStopped);
     }
     if (!s_demoActive && !s_demoSlides.empty()) {   // ended (stopped or played through): back to the normal rotation
         s_demoSlides.clear();
@@ -330,7 +384,7 @@ void MessageAggregator::loop(const AppConfig& cfg, bool showOverlay) {
                 if (s_haveAvoid) s_avoidFirst = s_currentBatch[s_batchIndex];
                 s_currentBatch.clear();
                 s_orderChanged = false;
-                CLOCK_LOG("Aggregator", "Calendar Content order/frequency changed - new batch from the next slide");
+                CLOCK_LOGF("Aggregator", Texts::logCalendarContentOrderOrFrequencyChangedNewBatch);
             }
             s_batchIndex++; // buildElements() starts a fresh batch once this runs off the end.
             s_lastDwellTime = Uptime::ms();
@@ -382,11 +436,11 @@ void MessageAggregator::loop(const AppConfig& cfg, bool showOverlay) {
                 // While choosing among several known networks, no name yet.
                 // Joined but the time servers don't answer: say that, not
                 // "Connecting" (2026-11-10, drill ntp_blocked_at_start).
-                String msg = WiFi.status() == WL_CONNECTED ? String(Texts::waitingForTime)
-                           : joining.length() ? Texts::fill(Texts::connecting, joining) : String(Texts::lookingForWifi);
+                String msg = WiFi.status() == WL_CONNECTED ? String(Texts::screenWaitingForTime)
+                           : joining.length() ? Texts::fill(Texts::screenConnectingToNetwork, joining) : String(Texts::screenLookingForWifi);
                 g_elements.emplace_back(OnScreenElementType::TEXT, msg, _measureString(msg.c_str()));
             } else {
-                String msg = Texts::noWifiConfigured;
+                String msg = Texts::screenNoWifiConfiguredStartingOwnWifi;
                 g_elements.emplace_back(OnScreenElementType::TEXT, msg, _measureString(msg.c_str()));
             }
             g_currentColor = COLOR_GOLD;
@@ -435,9 +489,9 @@ void MessageAggregator::forceRefresh() {
 // Hebcal names both days of a two-day Rosh Chodesh alike; the clock says
 // which day: "א׳ דראש חודש חשוון" (the 30th) / "ב׳ דראש חודש חשוון" (the 1st
 // after a 30-day month). A one-day Rosh Chodesh stays as it is.
-static String withRoshChodeshDay(const char* name, long dayAbs) {
-    static const char RC[] = "ראש חודש";
-    if (strncmp(name, RC, sizeof(RC) - 1) != 0 || dayAbs <= 0) return name;
+// roshChodesh: Hebcal's category for it (DayInfo holidayIsRoshChodesh) - never guessed from the name.
+static String withRoshChodeshDay(const char* name, long dayAbs, bool roshChodesh) {
+    if (!roshChodesh || dayAbs <= 0) return name;
     int y, m, d, py, pm, pd;
     JewishDateEngine::absoluteToHebrew(dayAbs, y, m, d);
     JewishDateEngine::absoluteToHebrew(dayAbs - 1, py, pm, pd);
@@ -468,8 +522,10 @@ static std::vector<String> holidayTexts(const DayInfo& today) {
     // civil days so they stay up past sunset, unlike these. A name that is
     // just a repeat of the date string is skipped.
     long todayAbs = today.hYear > 0 ? JewishDateEngine::hebrewToAbsolute(today.hYear, today.hMonth, today.hDay) : 0;
-    for (const char* h : { today.holidayHebrew, today.holidayHebrew2 }) {
-        if (h[0] && strcmp(h, today.hebrewDateStr) != 0) texts.push_back(withRoshChodeshDay(h, todayAbs));
+    const std::pair<const char*, bool> holidays[] = { { today.holidayHebrew, today.holidayIsRoshChodesh },
+                                                      { today.holidayHebrew2, today.holiday2IsRoshChodesh } };
+    for (const auto& h : holidays) {
+        if (h.first[0] && strcmp(h.first, today.hebrewDateStr) != 0) texts.push_back(withRoshChodeshDay(h.first, todayAbs, h.second));
     }
     String chanukah = chanukahText(todayAbs);
     if (chanukah.length()) texts.push_back(chanukah);
@@ -532,16 +588,35 @@ static String formatEventReminder(int diffDays, const DisplayStrings& strings) {
     return String(" ") + strings.omerIn + " " + String(diffDays) + " " + (diffDays == 1 ? strings.daySingular : strings.dayPlural);
 }
 
+// " (instead of 29 February)" / " (for 29 Feb)" - a moved date's real one (MovedFrom); "" if not moved.
+// A Gregorian day always in digits; a Hebrew date in Hebrew letters on a Hebrew clock, else in Latin letters.
+static String movedNote(const MovedFrom& m, NoteForm form, const DisplayStrings& strings) {
+    if (!m.moved) return String();
+    String date;
+    if (!m.hebrew) {
+        if (form == NoteForm::Full) date = String(m.day) + " " + strings.gregorianMonths[m.month - 1];
+        else if (strings.gregorianMonthsShort) date = String(m.day) + " " + strings.gregorianMonthsShort[m.month - 1];
+        else date = String(m.day) + "." + String(m.month);
+    } else if (strings.hebrewMonthsLatin) {
+        date = String(m.day) + " " + strings.hebrewMonthsLatin[m.month == HebrewMonths::ADAR && m.adarA ? HEBREW_MONTH_LATIN_ADAR_A : m.month];
+    } else {
+        date = JewishDateEngine::formatHebrewDayMonth(m.day, m.month, m.adarA);
+    }
+    return String(" (") + (form == NoteForm::Full ? strings.movedInsteadOf : strings.movedFor) + " " + date + ")";
+}
+
 // "🎂 Name (33)", or with a reminder "... בעוד 3 ימים". age < 0 = no age.
 // withIcon = false: without the icon (it is shown as a picture instead).
 // withReminder = false: without the reminder (appendEvent() puts the
-// Hebrew-date star between the two).
+// Hebrew-date star between the two). A moved date's note after the age.
 static String formatEventLabel(const PersonalEvent& ev, int age, int diffDays, const DisplayStrings& strings,
-                               bool withIcon = true, bool withReminder = true) {
+                               bool withIcon = true, bool withReminder = true,
+                               const MovedFrom& moved = MovedFrom{}, NoteForm form = NoteForm::Full) {
     char iconBuf[sizeof(ev.icon) + 2] = "";   // the icon (up to 31 bytes) + a space
     if (withIcon && ev.icon[0]) snprintf(iconBuf, sizeof(iconBuf), "%s ", ev.icon);
     String label = String(iconBuf) + ev.name;
     if (age >= 0) label += " (" + String(age) + ")";
+    label += movedNote(moved, form, strings);
     if (withReminder) label += formatEventReminder(diffDays, strings);
     return label;
 }
@@ -555,7 +630,8 @@ static String formatEventLabel(const PersonalEvent& ev, int age, int diffDays, c
 // both dates, a small Star of David after the age says so (2026-11-01; the
 // Gregorian date gets no mark; utils/generate_star.py).
 static void appendEvent(std::vector<OnScreenElement>& out, const PersonalEvent& ev, int age, int diffDays,
-                        const DisplayStrings& strings, bool hebrewDate = false) {
+                        const DisplayStrings& strings, bool hebrewDate = false,
+                        const MovedFrom& moved = MovedFrom{}, NoteForm form = NoteForm::Full) {
     if (!out.empty()) {   // every event ends with its text element
         bool glued = out.back().glueToPrevious;
         out.back() = textElement(out.back().content + ", ");
@@ -573,13 +649,13 @@ static void appendEvent(std::vector<OnScreenElement>& out, const PersonalEvent& 
     }
     if (picture.length()) {
         OnScreenElement pic(OnScreenElementType::STATIC_IMAGE, picture, FONT_H);
-        if (!ownImage) pic.frame_delay_ms = 90;   // the flames' cadence, as Candles.bmp
+        if (!ownImage) pic.frame_delay_ms = CANDLES_FRAME_DELAY_MS;   // the flames' cadence, as Candles.bmp
         pic.glueToPrevious = !out.empty();
         out.push_back(pic);
     }
     // No picture at all: the icon stays in the text (a typed text icon).
     OnScreenElement t = textElement(String(picture.length() ? " " : "") +
-                                    formatEventLabel(ev, age, diffDays, strings, picture.length() == 0, !star) +
+                                    formatEventLabel(ev, age, diffDays, strings, picture.length() == 0, !star, moved, form) +
                                     (star ? " " : ""));
     t.glueToPrevious = !out.empty();
     out.push_back(t);
@@ -730,14 +806,27 @@ static std::vector<OnScreenElement> buildContentType(ContentType type, size_t pa
         const DayInfo& hd = Calendar::getToday();
         long hebrewTodayAbs = (cfg.eventDayChange == EventDayChange::WithHebrewDay && hd.hYear > 0)
             ? JewishDateEngine::hebrewToAbsolute(hd.hYear, hd.hMonth, hd.hDay) : 0;
+        struct Due { const PersonalEvent* ev; int age, diffDays; bool hebrewDate; MovedFrom moved; };
+        std::vector<Due> due;
         EventsLock::take();
         for (const auto& ev : *s_events) {
-            int age = -1;
-            bool hebrewDate = false;
-            int diffDays = getEventOffsetDays(ev, hebrewTodayAbs, age, hebrewDate);
-
-            if (diffDays < 0 || diffDays > ev.warningDays) continue;
-            appendEvent(out, ev, age, diffDays, strings, hebrewDate);
+            Due d{ &ev, -1, 0, false, {} };
+            d.diffDays = getEventOffsetDays(ev, hebrewTodayAbs, cfg.adarYahrzeit, d.age, d.hebrewDate, &d.moved);
+            if (d.diffDays < 0 || d.diffDays > ev.warningDays) continue;
+            due.push_back(d);
+        }
+        // A moved date's note: the full form if the slide fits the window with it, else the short one if
+        // that fits; neither fits - the slide scrolls anyway: the full one (the user, 2026-12-12)
+        auto build = [&](NoteForm form) {
+            std::vector<OnScreenElement> s;
+            for (const Due& d : due) appendEvent(s, *d.ev, d.age, d.diffDays, strings, d.hebrewDate, d.moved, form);
+            return s;
+        };
+        out = build(NoteForm::Full);
+        bool anyMoved = std::any_of(due.begin(), due.end(), [](const Due& d) { return d.moved.moved; });
+        if (anyMoved && DisplayManager::slideWidth(out, cfg) > DisplayManager::windowWidth()) {
+            std::vector<OnScreenElement> shorter = build(NoteForm::Short);
+            if (DisplayManager::slideWidth(shorter, cfg) <= DisplayManager::windowWidth()) out = shorter;
         }
         EventsLock::give();
     }
@@ -855,35 +944,57 @@ static void mappingRefused(const PersonalEvent& ev, bool hebrew) {
     static std::vector<String> said;
     String key = String(ev.id) + (hebrew ? "h" : "g");
     for (const String& k : said) if (k == key) return;
-    if (said.size() < 64) said.push_back(key);
-    DiagnosticLog::record("Events", "\"%s\": its %s date %d/%d/%d is no date - not shown (please open the event and check it)",
+    if (said.size() < SAID_KEYS_LIMIT_COUNT) said.push_back(key);
+    DiagnosticLog::record("Events", Texts::logEventDateIsNoDateNotShown,
                           ev.name, hebrew ? "Hebrew" : "Gregorian", hebrew ? ev.jDay : ev.gDay, hebrew ? ev.jMonth : ev.gMonth,
                           hebrew ? ev.jYear : ev.gYear);
 }
 
-static bool nextOccurrence(const PersonalEvent& ev, bool hebrew, long todayAbs, long& outAbs, int& outAge) {
+static bool nextOccurrence(const PersonalEvent& ev, bool hebrew, long todayAbs, long& outAbs, int& outAge,
+                           AdarYahrzeit adarYahrzeit, MovedFrom* moved) {
     int gy, gm, gd, hy, hm, hd;
     JewishDateEngine::absoluteToGregorian(todayAbs, gy, gm, gd);
     JewishDateEngine::absoluteToHebrew(todayAbs, hy, hm, hd);
+    auto isAdar = [](int m) { return m == HebrewMonths::ADAR || m == HebrewMonths::ADAR_II; };
+    const bool yahrzeit = strcmp(ev.type, "yahrzeit") == 0;
     for (int k = 0; k < 2; k++) {
-        long abs; int year;
+        long abs = -1; int year;
+        MovedFrom m;
         if (hebrew) {
             if (!DateRules::validHebrew(0, ev.jMonth, ev.jDay)) return false;
-            HebrewDate original = { ev.jYear, ev.jMonth, ev.jDay };   // 30 Cheshvan, Adar II ... in other years: the Hebcal rules
-            HebrewDate r = strcmp(ev.type, "yahrzeit") == 0 ? JewishDateEngine::resolveYahrzeit(hy + k, original)
-                                                           : JewishDateEngine::resolveBirthdayOrAnniversary(hy + k, original);
-            if (r.month == 0) { mappingRefused(ev, true); return false; }
-            abs = JewishDateEngine::hebrewToAbsolute(r.year, r.month, r.day);
+            HebrewDate original = { ev.jYear, ev.jMonth, ev.jDay, ev.jAdarA };   // 30 Cheshvan, Adar II ... in other years: the Hebcal rules
+            // A yahrzeit from a common year's Adar in a leap year: the family's custom (AdarYahrzeit) - with
+            // "both", each Adar is a date of its own: the nearer one still to come counts
+            bool customs[2] = { adarYahrzeit == AdarYahrzeit::AdarB, true };
+            int ways = yahrzeit && adarYahrzeit == AdarYahrzeit::Both
+                       && JewishDateEngine::adarYahrzeitByCustom(hy + k, original) ? 2 : 1;
+            HebrewDate r{};
+            for (int w = 0; w < ways; w++) {
+                HebrewDate c = yahrzeit ? JewishDateEngine::resolveYahrzeit(hy + k, original, customs[w])
+                                        : JewishDateEngine::resolveBirthdayOrAnniversary(hy + k, original);
+                if (c.month == 0) { mappingRefused(ev, true); return false; }
+                long cAbs = JewishDateEngine::hebrewToAbsolute(c.year, c.month, c.day);
+                if (w == 0 || abs < todayAbs || (cAbs >= todayAbs && cAbs < abs)) { abs = cAbs; r = c; }
+            }
             year = hy + k;
             outAge = ev.jYear > 0 ? year - ev.jYear : -1;
+            bool sameMonth = r.month == ev.jMonth || (isAdar(r.month) && isAdar(ev.jMonth));
+            if (r.day != ev.jDay || !sameMonth)
+                m = { true, true, ev.jMonth, ev.jDay,
+                      ev.jMonth == HebrewMonths::ADAR && (ev.jDay == 30 || ev.jAdarA || (ev.jYear > 0 && JewishDateEngine::isHebrewLeapYear(ev.jYear))) };
         } else {
             if (!DateRules::validGregorian(0, ev.gMonth, ev.gDay)) return false;
-            abs = DateRules::resolveGregorian(gy + k, ev.gMonth, ev.gDay);   // 29 Feb in other years: 1 Mar
+            abs = DateRules::resolveGregorian(gy + k, ev.gMonth, ev.gDay);   // 29 Feb in other years: 28 Feb
             if (abs == DateRules::RESOLVE_NONE) { mappingRefused(ev, false); return false; }
             year = gy + k;
             outAge = ev.gYear > 0 ? year - ev.gYear : -1;
+            if (ev.gMonth == 2 && ev.gDay == 29 && !DateRules::gregorianLeap(year)) m = { true, false, 2, 29, false };
         }
-        if (abs >= todayAbs) { outAbs = abs; return true; }
+        if (abs >= todayAbs) {
+            outAbs = abs;
+            if (moved) *moved = m;
+            return true;
+        }
     }
     return false;
 }
@@ -909,7 +1020,7 @@ static std::vector<std::vector<OnScreenElement>> buildDemoSlides(const AppConfig
 
     // Shabbat. Times: this week's real ones when known, else typical.
     const DayInfo& civil = Calendar::getCivilToday();
-    slides.push_back(iconAndText(builtinImage("Candles"), clockTime(civil.candleLightStr[0] ? civil.candleLightStr : "17:39", cfg), 90));
+    slides.push_back(iconAndText(builtinImage("Candles"), clockTime(civil.candleLightStr[0] ? civil.candleLightStr : "17:39", cfg), CANDLES_FRAME_DELAY_MS));
     slides.push_back(iconAndText(builtinImage("Havdala"), clockTime(civil.havdalahStr[0] ? civil.havdalahStr : "18:36", cfg)));
     slides.push_back(iconAndText(builtinImage("Torah"), " לך־לך"));
     text("מברכים חודש כסלו");
@@ -936,9 +1047,9 @@ static std::vector<std::vector<OnScreenElement>> buildDemoSlides(const AppConfig
         };
         long cheshvan1 = nextHebrew(2, 1);
         long nisan1 = nextHebrew(7, 1);
-        addDateSlides(slides, cheshvan1 - 1, cfg, strings); text(withRoshChodeshDay("ראש חודש חשוון", cheshvan1 - 1));   // 30 Tishrei
-        addDateSlides(slides, cheshvan1, cfg, strings);     text(withRoshChodeshDay("ראש חודש חשוון", cheshvan1));       // 1 Cheshvan
-        addDateSlides(slides, nisan1, cfg, strings);        text(withRoshChodeshDay("ראש חודש ניסן", nisan1));          // 1 Nisan, one day
+        addDateSlides(slides, cheshvan1 - 1, cfg, strings); text(withRoshChodeshDay("ראש חודש חשוון", cheshvan1 - 1, true));   // 30 Tishrei
+        addDateSlides(slides, cheshvan1, cfg, strings);     text(withRoshChodeshDay("ראש חודש חשוון", cheshvan1, true));       // 1 Cheshvan
+        addDateSlides(slides, nisan1, cfg, strings);        text(withRoshChodeshDay("ראש חודש ניסן", nisan1, true));          // 1 Nisan, one day
     }
 
     // Fasts, with times as the clock words them.
@@ -955,10 +1066,10 @@ static std::vector<std::vector<OnScreenElement>> buildDemoSlides(const AppConfig
     // Omer, in each wording the settings offer (day 23 = 3 weeks and 2 days,
     // so the weeks-and-days wording shows both parts; Full = Hebcal's text).
     const char* omerFull = "היום שלושה ועשרים יום, שהם שלושה שבועות ושני ימים לעומר";
-    text(formatOmer(23, omerFull, OmerMode::ShortText, strings));
-    text(formatOmer(23, omerFull, OmerMode::Abbreviated, strings));
-    text(formatOmer(23, omerFull, OmerMode::Compact, strings));
-    text(formatOmer(23, omerFull, OmerMode::FullText, strings));
+    text(formatOmer(OMER_FIT_SAMPLE_DAY_NUMBER, omerFull, OmerMode::ShortText, strings));
+    text(formatOmer(OMER_FIT_SAMPLE_DAY_NUMBER, omerFull, OmerMode::Abbreviated, strings));
+    text(formatOmer(OMER_FIT_SAMPLE_DAY_NUMBER, omerFull, OmerMode::Compact, strings));
+    text(formatOmer(OMER_FIT_SAMPLE_DAY_NUMBER, omerFull, OmerMode::FullText, strings));
 
     // Rain / dew prayer.
     text(String("משיב הרוח ") + strings.prayerSwitchFrom[1]);
@@ -997,7 +1108,7 @@ static std::vector<std::vector<OnScreenElement>> buildDemoSlides(const AppConfig
         auto showOn = [&](const PersonalEvent* ev, bool hebrew, int daysBefore) {
             long abs; int age;
             if (!ev || (hebrew ? !ev->hasJewish : !ev->hasGregorian)) return;
-            if (!nextOccurrence(*ev, hebrew, todayAbs, abs, age)) return;
+            if (!nextOccurrence(*ev, hebrew, todayAbs, abs, age, cfg.adarYahrzeit)) return;
             addDateSlides(slides, abs - daysBefore, cfg, strings);
             std::vector<OnScreenElement> slide;
             appendEvent(slide, *ev, age, daysBefore, strings, hebrew);
@@ -1029,13 +1140,13 @@ static std::vector<std::vector<OnScreenElement>> buildDemoSlides(const AppConfig
     std::vector<OnScreenElement> gallery;
     for (const char* icon : { "🎂", "🕯️", "💍", "✡️", "🕍", "🎉", "👶", "🎓", "🏠", "🗓️" }) {
         OnScreenElement pic(OnScreenElementType::STATIC_IMAGE, eventIconPath(icon), FONT_H);
-        pic.frame_delay_ms = 90;
+        pic.frame_delay_ms = CANDLES_FRAME_DELAY_MS;
         pic.glueToPrevious = !gallery.empty();
         gallery.push_back(pic);
     }
     slides.push_back(gallery);
 
-    text("End of demo");
+    text(Texts::screenEndOfDemo);
     return slides;
 }
 
@@ -1063,20 +1174,36 @@ static std::vector<BatchSlot> roundSlots(const AppConfig& cfg, const DayInfo& to
     return slots;
 }
 
+// shown: going to the screen now (false: a preview); wrong: the status slide says something is wrong
 static std::vector<OnScreenElement> slotElements(const BatchSlot& slot, const AppConfig& cfg, const DayInfo& today,
-                                                 const DisplayStrings& strings, uint32_t counter) {
-    return slot.type == ContentType::COUNT ? offlineNotice(strings) : buildContentType(slot.type, slot.part, cfg, today, strings, counter);
+                                                 const DisplayStrings& strings, uint32_t counter, bool shown, bool* wrong = nullptr) {
+    return slot.type == ContentType::COUNT ? offlineNotice(strings, shown, wrong) : buildContentType(slot.type, slot.part, cfg, today, strings, counter);
 }
 
+static std::atomic<uint32_t> s_slidesSkipped{0};   // slidesSkipped()
+static std::atomic<bool> s_planArmed{false};
+static bool s_planTaken = false;
+static uint32_t s_planRound = 0;
+static std::vector<std::vector<OnScreenElement>> s_planSlides;
+
 static void buildNewBatch(const AppConfig& cfg, const DayInfo& today, const DisplayStrings& strings) {
+    if (s_planArmed.exchange(false)) {   // tests only (armPlanAtNextRound): the preview, at this very moment
+        auto rounds = MessageAggregator::upcomingRounds(1);
+        s_planSlides = rounds.empty() ? std::vector<std::vector<OnScreenElement>>{} : rounds[0];
+        s_planRound = s_batchCounter + 1 + s_roundCounter;   // = roundsDone() once built
+        s_planTaken = true;
+    }
     s_batchCounter++;
     s_currentBatch = roundSlots(cfg, today, strings, s_batchCounter);
     s_batchIndex = 0;
     // Built because the order changed: don't open with the slide just shown.
     if (s_haveAvoid && s_currentBatch.size() > 1 &&
-        s_currentBatch[0].type == s_avoidFirst.type && s_currentBatch[0].part == s_avoidFirst.part) s_batchIndex = 1;
+        s_currentBatch[0].type == s_avoidFirst.type && s_currentBatch[0].part == s_avoidFirst.part) {
+        s_batchIndex = 1;
+        s_slidesSkipped++;   // decided, not shown (2026-11-30: uncounted, the preview check saw a slide missing)
+    }
     s_haveAvoid = false;
-    CLOCK_LOG("Aggregator", "New batch #%u: %u items | freeHeap=%u maxAllocHeap=%u",
+    CLOCK_LOGF("Aggregator", Texts::logNewBatchItemsAndMemory,
               (unsigned)s_batchCounter, (unsigned)s_currentBatch.size(), (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
 }
 
@@ -1098,7 +1225,7 @@ void MessageAggregator::buildElements(const AppConfig& cfg) {
             }
             if ((int32_t)(s_roundCounter - s_demoStartRound) >= 1) {
                 s_demoActive = false;   // one full lap of the demo ticker shown
-                CLOCK_LOG("Aggregator", "Demo finished");
+                CLOCK_LOGF("Aggregator", Texts::logDemoFinished);
             } else {
                 g_elements.clear();
                 for (const auto& slide : s_demoSlides) g_elements.insert(g_elements.end(), slide.begin(), slide.end());
@@ -1110,7 +1237,7 @@ void MessageAggregator::buildElements(const AppConfig& cfg) {
                 return;
             }
             s_demoActive = false;       // last slide's dwell is over
-            CLOCK_LOG("Aggregator", "Demo finished");
+            CLOCK_LOGF("Aggregator", Texts::logDemoFinished);
         }
         // Finished: fall through to the normal slides right away (loop()
         // resets the rotation on its next pass).
@@ -1122,7 +1249,7 @@ void MessageAggregator::buildElements(const AppConfig& cfg) {
         // Everything due this round, concatenated in the user's configured order.
         g_elements.clear();
         for (const BatchSlot& slot : roundSlots(cfg, today, strings, s_roundCounter)) {
-            std::vector<OnScreenElement> items = slotElements(slot, cfg, today, strings, s_roundCounter);
+            std::vector<OnScreenElement> items = slotElements(slot, cfg, today, strings, s_roundCounter, true);
             g_elements.insert(g_elements.end(), items.begin(), items.end());
         }
     } else { // Alternating
@@ -1136,14 +1263,19 @@ void MessageAggregator::buildElements(const AppConfig& cfg) {
         // contains, just skips an already-decided slot that turned out
         // empty. Bounded so a pathological all-empty config can't spin forever.
         std::vector<OnScreenElement> current;
+        bool statusWrong = false;
         int safety = 2 * ((int)ContentType::COUNT + 3) + 2;   // + 3: the extra holiday slides
         while (safety-- > 0) {
             if (s_currentBatch.empty() || s_batchIndex >= s_currentBatch.size()) {
                 buildNewBatch(cfg, today, strings);
                 if (s_currentBatch.empty()) break; // nothing due/available at all right now
             }
-            current = slotElements(s_currentBatch[s_batchIndex], cfg, today, strings, s_batchCounter);
+            current = slotElements(s_currentBatch[s_batchIndex], cfg, today, strings, s_batchCounter, true, &statusWrong);
             if (!current.empty()) break;
+            // Said (2026-11-30): a slide decided at the round's start whose content ran out before its turn (the
+            // startup minutes ending, a time window closing) - the tests' preview check counts these.
+            CLOCK_LOGF("Aggregator", Texts::logSlideHadNothingToShowSkipped, (unsigned)s_batchCounter, (unsigned)s_batchIndex);
+            s_slidesSkipped++;
             s_batchIndex++;
         }
         g_elements = (!s_currentBatch.empty() && s_batchIndex < s_currentBatch.size())
@@ -1152,8 +1284,7 @@ void MessageAggregator::buildElements(const AppConfig& cfg) {
         // server - the user, 2026-11-14), gold when it only gives the clock's Wi-Fi.
         // (Single-scroll: one ticker, one colour - not marked.)
         if (!g_elements.empty() && s_currentBatch[s_batchIndex].type == ContentType::COUNT)
-            g_currentColor = (WiFiManager::offlineForMs() >= OFFLINE_NOTICE_AFTER_MS || ntpNoticeDue() || s_failedUpdate.length() || s_textsTooLong)
-                             ? COLOR_RED : COLOR_GOLD;
+            g_currentColor = statusWrong ? COLOR_RED : COLOR_GOLD;
     }
 
     // Fallback: If after all logic, g_elements is still empty, add the project name.
@@ -1190,7 +1321,7 @@ std::vector<std::vector<std::vector<OnScreenElement>>> MessageAggregator::upcomi
         uint32_t counter = (single ? s_roundCounter : s_batchCounter) + k;
         std::vector<std::vector<OnScreenElement>> slides;
         for (const BatchSlot& slot : roundSlots(cfg, today, strings, counter)) {
-            std::vector<OnScreenElement> els = slotElements(slot, cfg, today, strings, counter);
+            std::vector<OnScreenElement> els = slotElements(slot, cfg, today, strings, counter, false);
             if (els.empty()) continue;
             if (single && !slides.empty()) slides[0].insert(slides[0].end(), els.begin(), els.end());
             else slides.push_back(els);
@@ -1203,6 +1334,15 @@ std::vector<std::vector<std::vector<OnScreenElement>>> MessageAggregator::upcomi
     }
     return rounds;
 }
+
+void MessageAggregator::armPlanAtNextRound() { s_planTaken = false; s_planArmed = true; }
+bool MessageAggregator::plannedAtRound(uint32_t& round, std::vector<std::vector<OnScreenElement>>& slides) {
+    if (!s_planTaken) return false;
+    round = s_planRound;
+    slides = s_planSlides;
+    return true;
+}
+uint32_t MessageAggregator::slidesSkipped() { return s_slidesSkipped.load(); }
 
 uint32_t MessageAggregator::roundsDone() {
     return s_batchCounter + s_roundCounter;   // each counts in its own mode only

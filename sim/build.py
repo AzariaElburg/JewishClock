@@ -25,8 +25,8 @@ ARDUINOJSON = LIBDEPS / "esp32s3" / "ArduinoJson" / "src"
 
 # The clock's code that decides and draws what is on screen - unchanged.
 CLOCK_SOURCES = ["Calendar", "MessageAggregator", "JewishDateEngine", "Display", "Font",
-                 "lang", "Storage", "FileTools", "LogLevel", "GeolocationService", "SunTimes", "ImageLibrary", "Tunables", "NetHealth"]
-SIM_SOURCES = ["sim_main", "sim_platform", "sim_modules", "sim_win", "sim_coverage"]
+                 "lang", "Storage", "SettingsLock", "TimeText", "FileTools", "LogLevel", "GeolocationService", "SunTimes", "ImageLibrary", "Tunables", "NetHealth", "LogTools", "Problems", "ServerWaits"]
+SIM_SOURCES = ["sim_main", "sim_platform", "sim_fs", "sim_modules", "sim_win", "sim_coverage"]
 
 
 def find_zig():
@@ -58,20 +58,100 @@ def link(cmd, exe):
     """Compiles/links `cmd` (everything but "-o") into `exe` - through a new file swapped in, so a
     program file held for a moment (2026-11-20: "Permission denied" writing jcsim.exe right after a
     PC restart - most likely the virus scanner on the fresh file) is waited for, up to 30 s. Every
-    simulator and test program is linked through here. False: the build failed."""
+    simulator and test program is linked through here. False: the build failed.
+    Made in a folder of its own under the program's own name, so its .pdb (debug_info()) carries
+    the name the program looks for, and moves along with it."""
     import subprocess as sp
     import time
-    new = exe.with_name(exe.stem + ".new" + exe.suffix)
+    tmp = exe.parent / ".new"
+    tmp.mkdir(parents=True, exist_ok=True)
+    new = tmp / exe.name
     if sp.run(cmd + ["-o", str(new)]).returncode != 0:
         return False
     for _ in range(30):
         try:
             os.replace(new, exe)
-            return True
+            break
         except PermissionError:
             time.sleep(1)
-    print("%s held by another program for 30 s (one still running?)" % exe)
-    return False
+    else:
+        print("%s held by another program for 30 s (one still running?)" % exe)
+        return False
+    pdb, new_pdb = exe.with_suffix(".pdb"), new.with_suffix(".pdb")
+    if new_pdb.exists():
+        os.replace(new_pdb, pdb)
+    elif pdb.exists():
+        pdb.unlink()   # an older build's: its names would not fit this one
+    # A test program asked only to build (run_all_tests' "build-tests" step, 2026-12-06: a test's own build broke
+    # with a change and was found only when the test ran, an hour into a loop): built - not run.
+    if "--build-only" in sys.argv and Path(sys.argv[0]).stem != "build":
+        print("OK: built %s" % exe)
+        sys.exit(0)
+    return True
+
+
+CODE_SUFFIXES = {".c", ".cpp", ".cc", ".h", ".hpp", ".inc", ".ipp"}   # what a compiler reads (a file named alone counts whatever it is)
+
+
+def fingerprint(cmd, roots=(), extra=""):
+    """What a build makes its program from (2026-11-30: an unchanged build is reused, not redone - ~1.5 min of
+    every test pass): the whole command, and the contents of every source/header file in `roots` (the -I folders,
+    the sources' folders - a folder named in the command counts by its files; ArduinoJson by its path, pinned)
+    plus `extra` (e.g. the pinned version). Any change - a file, a flag, a define, another --tree - changes it."""
+    import hashlib
+    h = hashlib.sha256()
+    h.update("\0".join(str(c) for c in cmd).encode("utf-8"))
+    h.update(extra.encode("utf-8"))
+    seen = set()
+    for root in roots:
+        root = Path(root)
+        files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in CODE_SUFFIXES)
+        for p in files:
+            key = str(p.resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            h.update(key.encode("utf-8"))
+            h.update(p.read_bytes())
+    return h.hexdigest()
+
+
+def up_to_date(exe, fp):
+    """True when `exe` was built from exactly `fp` (its .inputs file, written by built())."""
+    marker = Path(exe).with_suffix(".inputs")
+    return Path(exe).exists() and marker.exists() and marker.read_text(encoding="utf-8").strip() == fp
+
+
+def built(exe, fp):
+    Path(exe).with_suffix(".inputs").write_text(fp, encoding="utf-8")
+
+
+def debug_info(exe):
+    """Flags for a simulator whose crash report names functions, files and lines (2026-11-30,
+    sim_win.cpp simCrashReport): -g writes the .pdb beside the program (link()), and the program
+    also looks for it where it was built - a copy elsewhere (a test's own folder) finds it there.
+    -O1 stays: the code runs as before, only the build writes more."""
+    return ["-g", "-DJC_SIM_PDB_DIR=\"%s\"" % exe.parent.as_posix()]
+
+
+def copy_program(src, dest):
+    """A simulator program copied (dest: a file or a folder) together with its .pdb if it has one -
+    a copy that crashes still names where (simCrashReport), even after a newer build."""
+    src, dest = Path(src), Path(dest)
+    if dest.is_dir():
+        dest = dest / src.name
+    shutil.copy2(src, dest)
+    if src.with_suffix(".pdb").exists():
+        shutil.copy2(src.with_suffix(".pdb"), dest.with_suffix(".pdb"))
+    return dest
+
+
+# Every warning stops a simulator build too (the user, 2026-12-12 - as the firmware's, pioarduino.ini build_src_flags):
+# measured on the whole build that day, 0 left once the real ones were put right. Every simulator and test program
+# builds with these (build_clock.py, the test_*.py programs). Left out: unused parameters (the stand-ins' empty
+# functions - 257 of them, all in sim/stubs); ArduinoJson as a system header (its own warnings are its own).
+WARNINGS = ["-Wall", "-Wextra", "-Wno-unused-parameter", "-Wshadow", "-Wnull-dereference", "-Wformat=2", "-Wcast-align",
+            "-Wimplicit-fallthrough", "-Wmissing-declarations", "-Werror"]
 
 
 def main():
@@ -84,17 +164,26 @@ def main():
     if subprocess.call([sys.executable, str(ROOT / "scripts" / "check_rules.py")]):
         sys.exit("build stopped: scripts/check_rules.py")   # as the firmware build
     OUT.mkdir(parents=True, exist_ok=True)
-    flags =["c++", "-std=c++17", "-O1", "-g0", "-target", "x86_64-windows-gnu",
-             "-include", str(SIM / "stubs" / "sim_force.h"),
-             "-I", str(SIM / "stubs"), "-I", str(SIM), "-I", str(CODE / "include"), "-I", str(ARDUINOJSON),
-             "-DARDUINO=10819", "-DARDUINOJSON_ENABLE_PROGMEM=0",
-             "-Wno-deprecated-declarations", "-Wno-unused-command-line-argument"]
-    sources = [str(SIM / (s + ".cpp")) for s in SIM_SOURCES] + [str(CODE / "src" / (s + ".cpp")) for s in CLOCK_SOURCES]
-    # --exe PATH: build somewhere else (e.g. while a test is using jcsim.exe).
     exe = Path(sys.argv[sys.argv.index("--exe") + 1]).resolve() if "--exe" in sys.argv else OUT / "jcsim.exe"
+    flags =["c++", "-std=c++17", "-O1", *debug_info(exe), "-target", "x86_64-windows-gnu",
+             "-include", str(SIM / "stubs" / "sim_force.h"),
+             "-I", str(SIM / "stubs"), "-I", str(SIM), "-I", str(CODE / "include"), "-isystem", str(ARDUINOJSON),
+             "-DARDUINO=10819", "-DARDUINOJSON_ENABLE_PROGMEM=0",
+             "-Wno-deprecated-declarations", "-Wno-unused-command-line-argument",
+             "-Werror=format"] + WARNINGS   # a log line whose values don't match its text (DiagnosticLog.h record()) stops the build
+    sources = [str(SIM / (s + ".cpp")) for s in SIM_SOURCES] + [str(CODE / "src" / (s + ".cpp")) for s in CLOCK_SOURCES]
+    # --exe PATH (above): build somewhere else (e.g. while a test is using jcsim.exe).
+    fp = fingerprint(flags + sources, [SIM, CODE / "src", CODE / "include"])
+    if up_to_date(exe, fp) and "--force" not in sys.argv:
+        print("OK:", exe, "(unchanged since its last build - reused)")
+        return
     print("building", exe, "...")
+    marker = exe.with_suffix(".inputs")
+    if marker.exists():
+        marker.unlink()   # a build that fails half-way leaves no claim to be current
     if not link(compiler(flags) + sources, exe):
         sys.exit("BUILD FAILED")
+    built(exe, fp)
     print("OK:", exe)
 
 

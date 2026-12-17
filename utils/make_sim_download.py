@@ -40,7 +40,7 @@ title JewishClock (simulator)
 echo JewishClock simulator - its page: http://127.0.0.1:8080 (home network) or http://127.0.0.1:8081 (the clock's own Wi-Fi)
 echo A new clock starts in setup mode: on its own Wi-Fi page choose "SimHome", password simhome123.
 start "" http://127.0.0.1:8081
-jcclock.exe --fs fs --state state
+jcclock.exe --fs fs --state state --home-port 8080 --ap-port 8081 --control-port 8090
 """
 
 README = """JewishClock simulator

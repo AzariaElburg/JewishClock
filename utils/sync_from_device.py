@@ -16,6 +16,7 @@ post: waits for the clock to come back and notes "Data flash complete".
 import argparse
 import datetime
 import json
+import secrets
 import shutil
 import sys
 import time
@@ -67,14 +68,21 @@ def emptied(folder):
     return folder
 
 
+START_FILE = LOCAL / "uploadfs_start_before.txt"   # the clock's start number at pre(): post() waits for another
+
+
 def pre():
-    print("note:", note("Data flashing initiated"))
+    # the note with a mark of its own: the log keeps earlier flashes' notes, so the words alone were found even
+    # when this note never got there (2026-12-13)
+    mark = "Data flashing initiated (%s)" % secrets.token_hex(4)
+    print("note:", note(mark))
+    START_FILE.write_text(str(json.loads(get("/api/status").decode("utf-8")).get("startId", "")), encoding="utf-8")
     backup = json.loads(get("/api/backup", 60).decode("utf-8"))
     cfg, evts = backup.get("config"), backup.get("events")
     if not isinstance(cfg, dict) or not isinstance(evts, list) or not cfg.get("wifiSSID"):
         sys.exit("backup incomplete - aborting before touching Data/")
     diag = get("/api/debug/diagnostic-log", 60)
-    if b"Data flashing initiated" not in diag:
+    if mark.encode() not in diag:
         sys.exit("diagnostic log missing the note - aborting")
 
     data = PROJ / "Data"
@@ -125,8 +133,24 @@ def pre():
 
 
 def post():
+    # the clock as restarted with the new data: a start number other than pre()'s (WebUI.cpp startId()) - an
+    # answer alone may still be the clock before its reset (2026-12-13)
+    before = START_FILE.read_text(encoding="utf-8").strip() if START_FILE.exists() else ""
+    end = time.time() + 240
+    while True:
+        try:
+            st = json.loads(get("/api/status").decode("utf-8"))
+        except Exception:
+            st = None
+        now = str(st.get("startId", "")) if st else ""
+        if st and (not before or not now or now != before):   # no number on either side (older firmware): as before
+            break
+        if time.time() > end:
+            sys.exit("the clock did not restart after the upload (still start %s) - no 'Data flash complete' noted" % before)
+        time.sleep(3)
+    if before and not now:
+        print("(the clock's firmware gives no start number - its restart not confirmed)")
     print("note:", note("Data flash complete"))
-    st = json.loads(get("/api/status").decode("utf-8"))
     print("up: firmware=%s ssid=%s synced=%s todayHDay=%s todayHMonth=%s"
           % (st.get("firmware"), st.get("ssid"), st.get("synced"), st.get("todayHDay"), st.get("todayHMonth")))
 

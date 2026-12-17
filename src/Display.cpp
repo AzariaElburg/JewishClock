@@ -18,6 +18,7 @@
 #include <Arduino_GFX_Library.h>
 #include <LittleFS.h>
 #include <atomic>
+#include <cerrno>
 #include "esp32-hal-spi.h"     // HSPI
 
 // The SPI bus index the display is on. On the ESP32-S3, HSPI == 1 == its SPI3
@@ -41,6 +42,28 @@ static std::atomic<int32_t> s_tearUs{DEFAULT_CALIB_TEAR_US};
 static int64_t  s_prevFrameEndUs = 0;
 
 // === TUNABLES ===  (rule: see Config.h header)
+// A picture that failed to load for a passing reason (busy file, no memory free): tried again after this,
+// doubling each time up to the most - each try reads flash on the screen's loop
+static const int64_t PICTURE_RETRY_FIRST_MS = 60 * 1000;
+static const int64_t PICTURE_RETRY_MAX_MS = 10 * 60 * 1000;
+TUNABLE_SHARED(PICTURE_RETRY_FIRST_MS)
+static const uint32_t DISPLAY_START_PAUSE_MS = 500;   // pause between the start-up steps of the panel
+static const int64_t  TE_PERIOD_MINIMUM_US = 8000;     // a gap between sync pulses shorter than this is noise
+static const int64_t  TE_PERIOD_MAXIMUM_US = 40000;    // ... longer than this is not one period
+static const int64_t  TE_SILENT_AFTER_US   = 1000000;  // no sync pulse for this long: the panel's sync is silent
+static const int64_t  TE_RESTART_RETRY_MS  = 5000;     // asking the panel to start its sync pulses again, at most this often
+static const int64_t  CALIBRATION_BORDER_STEP_MS = 80; // the calibration frame moves on this often
+static const int     CALIBRATION_BORDER_PHASE_WRAP_COUNT = 1000000000;   // its step counter starts over here (never past int)
+static const int64_t  DISPLAY_DIAGNOSTIC_LOG_GAP_MS = 500;   // the display's diagnostic line, at most this often
+static const int64_t  CALIBRATION_SCROLL_STEP_MS = 200;       // the ruler picture is redrawn this often
+static const int     RULER_TICK_SPACING_PIXELS = 5;           // ruler: a tick every this many pixels
+static const int     RULER_LONG_TICK_PIXELS = 6;              // ruler: the long ticks' length
+static const int     RULER_HORIZONTAL_LABEL_SPACING_PIXELS = 40;   // ruler: a number along the top/bottom every this many pixels
+static const int     RULER_LABEL_BOTTOM_MARGIN_PIXELS = 15;   // ruler: bottom numbers' distance from the bottom edge
+static const int     RULER_VERTICAL_LABEL_SPACING_PIXELS = 20;     // ruler: a number along the sides every this many pixels
+static const int     RULER_VERTICAL_LABEL_FIRST_PIXELS = 20;       // ruler: the first side number's row
+static const int     RULER_VERTICAL_LABEL_BOTTOM_MARGIN_PIXELS = 20;   // ruler: the last side number's distance from the bottom
+static const int     RULER_LABEL_SIDE_MARGIN_PIXELS = 9;      // ruler: side numbers' distance from the side edge
 static const uint32_t DISPLAY_RETRY_MS = 60000UL;
 // A normal frame takes ~40-65 ms (drawing + SPI blit); a gap above this is a
 // hitch the eye can see in scrolling text, above the second a clear jump.
@@ -114,30 +137,41 @@ static void drawErrorIcon(Arduino_GFX* canvas, int x, int y, int w, int h, int w
  * @param format Output parameter for the detected BMP format (565 or 555).
  * @return true if the header is valid, false otherwise.
  */
+// A picture the clock can't show: in the log for good, once per file per start (2026-12-02: live only
+// before - a picture missing from the screen left no trace). With the memory state where it matters.
+#define IMG_PROBLEM(path, fmt, ...) DiagnosticLog::recordOnce(path, "Display", fmt, ##__VA_ARGS__)
+
 static bool readBmpHeader(File& bmpFile, int32_t& width, int32_t& height, int max_height, DisplayManager::BmpFormat& format) {
     format = DisplayManager::BMP_FMT_UNKNOWN;
     if (!bmpFile) return false;
+    const String path = bmpFile.path();
+    const unsigned fileSize = (unsigned)bmpFile.size();
     bmpFile.seek(0);
 
     if (bmpFile.read() != 'B' || bmpFile.read() != 'M') {
-        CLOCK_LOG("Display", "ERROR: '%s' is not a valid BMP (bad magic number).", bmpFile.name());
+        IMG_PROBLEM(path.c_str(), Texts::logPictureIsNotBmpFile, path.c_str(), fileSize);
         return false;
     }
 
     bmpFile.seek(18); // Seek to width/height
-    if (bmpFile.read((uint8_t*)&width, 4) != 4) return false;
-    if (bmpFile.read((uint8_t*)&height, 4) != 4) return false;
+    if (bmpFile.read((uint8_t*)&width, 4) != 4 || bmpFile.read((uint8_t*)&height, 4) != 4) {
+        IMG_PROBLEM(path.c_str(), Texts::logPictureCutShortNoSizeInIt, path.c_str(), fileSize);
+        return false;
+    }
     height = abs(height);
 
     bmpFile.seek(28); // Seek to BPP
     uint16_t bpp = 0;
     if (bmpFile.read((uint8_t*)&bpp, 2) != 2 || bpp != 16) {
-        CLOCK_LOGF("Display", Texts::bmpNot16Bit, bmpFile.name());
+        IMG_PROBLEM(path.c_str(), Texts::logPictureNotSixteenBit, path.c_str());
         return false;
     }
 
     uint32_t compression = 0;
-    if (bmpFile.read((uint8_t*)&compression, 4) != 4) return false;
+    if (bmpFile.read((uint8_t*)&compression, 4) != 4) {
+        IMG_PROBLEM(path.c_str(), Texts::logPictureCutShortNoCompressionField, path.c_str(), fileSize);
+        return false;
+    }
 
     if (compression == 0) { // BI_RGB
         // While the spec implies 555, 565 is a common de-facto standard for BI_RGB.
@@ -146,25 +180,27 @@ static bool readBmpHeader(File& bmpFile, int32_t& width, int32_t& height, int ma
     } else if (compression == 3) { // BI_BITFIELDS
         uint32_t red_mask, green_mask, blue_mask;
         bmpFile.seek(54); // Standard offset for masks after BITMAPINFOHEADER
-        if (bmpFile.read((uint8_t*)&red_mask, 4) != 4) return false;
-        if (bmpFile.read((uint8_t*)&green_mask, 4) != 4) return false;
-        if (bmpFile.read((uint8_t*)&blue_mask, 4) != 4) return false;
+        if (bmpFile.read((uint8_t*)&red_mask, 4) != 4 || bmpFile.read((uint8_t*)&green_mask, 4) != 4 ||
+            bmpFile.read((uint8_t*)&blue_mask, 4) != 4) {
+            IMG_PROBLEM(path.c_str(), Texts::logPictureCutShortNoColourMasks, path.c_str(), fileSize);
+            return false;
+        }
 
         if (red_mask == 0xF800 && green_mask == 0x07E0 && blue_mask == 0x001F) {
             format = DisplayManager::BMP_FMT_565; // Explicit RGB565
         } else if (red_mask == 0x7C00 && green_mask == 0x03E0 && blue_mask == 0x001F) {
             format = DisplayManager::BMP_FMT_555; // Explicit xRGB1555
         } else {
-            CLOCK_LOGF("Display", Texts::bmpMasks, bmpFile.name(), (unsigned)red_mask, (unsigned)green_mask, (unsigned)blue_mask);
+            IMG_PROBLEM(path.c_str(), Texts::logPictureUnsupportedBitfieldMasks, path.c_str(), (unsigned)red_mask, (unsigned)green_mask, (unsigned)blue_mask);
             return false;
         }
     } else {
-        CLOCK_LOGF("Display", Texts::bmpCompression, bmpFile.name(), (int)compression);
+        IMG_PROBLEM(path.c_str(), Texts::logPictureUnsupportedCompression, path.c_str(), (int)compression);
         return false;
     }
 
     if (height <= 0 || height > max_height) {
-        CLOCK_LOGF("Display", Texts::bmpHeight, bmpFile.name(), (int)height, (int)max_height);
+        IMG_PROBLEM(path.c_str(), Texts::logPictureInvalidHeight, path.c_str(), (int)height, (int)max_height);
         return false;
     }
     return true;
@@ -239,7 +275,8 @@ void DisplayManager::showStill(const char* utf8text, bool isRtl) {
     s_stillText = utf8text; s_stillRtl = isRtl;
     s_still = true; s_stillDrawn = false;
 }
-void DisplayManager::endStill() { s_still = false; }   // every normal frame redraws the whole window
+void DisplayManager::endStill() { s_still = false; }
+String DisplayManager::stillText() { return s_still ? s_stillText : String(); }   // every normal frame redraws the whole window
 
 void DisplayManager::preloadImages() {
     for (const char* folder : { "/IMG", FS_IMAGE_DIR, FS_CUSTOM_DIR }) {
@@ -260,15 +297,35 @@ void DisplayManager::preloadImages() {
 // Read without the lock (loadBmp()), stored with it - the screen never waits
 // for the file. A copy loaded meanwhile by the screen itself wins (emplace
 // keeps the first); the same file either way.
+// The main loop, every pass: one picture whose load failed for a passing reason and is due again is loaded
+// again - also one nothing draws (a library picture no event uses), else it stayed out of every list.
+void DisplayManager::retryPassingFailures() {
+    String due;
+    {
+        DisplayLock::Guard guard;
+        for (const auto& kv : _bmpPixelCache) if (retryDue(kv.second)) { due = kv.first; break; }
+    }
+    if (due.length()) isImageUsable(due.c_str());   // read without the lock
+}
+
+// A failure for a passing reason, due again: loaded again (loadTracked()).
 bool DisplayManager::isImageUsable(const char* path) {
+    CachedBmp before;
+    bool had = false;
     {
         DisplayLock::Guard guard;
         auto it = _bmpPixelCache.find(String(path));
-        if (it != _bmpPixelCache.end()) return it->second.valid;
+        if (it != _bmpPixelCache.end()) {
+            if (!retryDue(it->second)) return it->second.valid;
+            before = it->second; had = true;
+        }
     }
-    CachedBmp loaded = loadBmp(path, TFT_HEIGHT);
+    CachedBmp loaded = loadTracked(path, had ? &before : nullptr);
     DisplayLock::Guard guard;
-    return _bmpPixelCache.emplace(String(path), loaded).first->second.valid;
+    auto it = _bmpPixelCache.find(String(path));
+    if (it == _bmpPixelCache.end()) return _bmpPixelCache.emplace(String(path), loaded).first->second.valid;
+    if (retryDue(it->second) || (!it->second.valid && loaded.valid)) it->second = loaded;   // a newer good copy kept
+    return it->second.valid;
 }
 
 bool DisplayManager::hasImage(const char* path) {
@@ -333,8 +390,18 @@ size_t DisplayManager::ImageFile::read(uint8_t* buf, size_t maxLen, size_t index
 uint32_t DisplayManager::getLastBlitUs()           { return s_lastBlitUs; }
 uint32_t DisplayManager::getHitches(bool big)      { return big ? s_bigHitches : s_hitches; }
 
+// The panel's start, retried every DISPLAY_RETRY_MS while it fails: one line when it starts failing (a dark
+// screen otherwise leaves no trace), one when it works (2026-12-02; was live only).
+static DiagnosticLog::Streak s_startStreak;
+static String panelFacts(const char* what) {
+    char b[140];
+    snprintf(b, sizeof b, Texts::logScreenStartDetails, what, (unsigned)TFT_SPI_HZ,
+             (int)TFT_DC, (int)TFT_CS, (int)TFT_SCLK, (int)TFT_MOSI, (int)TFT_RST, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    return b;
+}
+
 bool DisplayManager::begin() {
-    CLOCK_LOG("Display", "-> begin()");
+    CLOCK_LOGF("Display", Texts::logScreenBeginCalled);
     int64_t now = Uptime::ms();
     if (_isInitialized) return true;
     if (_lastInitAttemptMs && now - _lastInitAttemptMs < DISPLAY_RETRY_MS) {
@@ -388,18 +455,19 @@ bool DisplayManager::begin() {
         if (_bus) deleteBus(_bus);
         _isInitialized = false;
         _displayReal = false;
-        CLOCK_LOG("Display", "tried display HW. FAILED so Display is SIMULATED.");
+        CLOCK_LOGF("Display", Texts::logScreenHardwareFailedScreenSimulated);
+        s_startStreak.fail("Display", Texts::logStartingTheScreenTitle, panelFacts(Texts::logScreenPanelDidNotAnswer).c_str());
         return false;
     }
 
     // === HARDWARE TEST ===
     // Directly fill the screen with colors to verify basic hardware communication.
     _gfx->fillScreen(COLOR_RED);
-    delay(500);
+    delay(DISPLAY_START_PAUSE_MS);
     _gfx->fillScreen(COLOR_GREEN);
-    delay(500);
+    delay(DISPLAY_START_PAUSE_MS);
     _gfx->fillScreen(COLOR_BLUE);
-    delay(500);
+    delay(DISPLAY_START_PAUSE_MS);
     // Black again: with window-only frames (sendFrame()) the rest of the
     // panel keeps whatever it got last - it stayed blue.
     _gfx->fillScreen(COLOR_BACKGROUND);
@@ -416,7 +484,7 @@ bool DisplayManager::begin() {
     // counts as a failed start, tried again in DISPLAY_RETRY_MS like any other (2026-11-18 review).
     _canvas = new Arduino_Canvas(TFT_WIDTH, TFT_HEIGHT, _gfx); // Use the correct canvas for Arduino_GFX
     if (!_canvas->begin() || !((Arduino_Canvas*)_canvas)->getFramebuffer()) {
-        DiagnosticLog::record("Display", "no memory for the screen's framebuffer - display start failed, tried again later");
+        s_startStreak.fail("Display", Texts::logStartingTheScreenTitle, panelFacts(Texts::logNoMemoryForScreenFramebuffer).c_str());
         delete _canvas; _canvas = nullptr;
         delete _gfx; _gfx = nullptr;
         if (_bus) deleteBus(_bus);
@@ -427,6 +495,7 @@ bool DisplayManager::begin() {
 
     _isInitialized = true;
     _displayReal = true;
+    s_startStreak.ok("Display", Texts::logStartingTheScreenTitle);
 
     setBrightness(0);
 
@@ -473,11 +542,11 @@ static void IRAM_ATTR onTe() {
     int64_t now = esp_timer_get_time();
     if (s_teLastUs) {
         int64_t d = now - s_teLastUs;
-        if (d > 8000 && d < 40000) s_tePeriodUs = (uint32_t)d;
+        if (d > TE_PERIOD_MINIMUM_US && d < TE_PERIOD_MAXIMUM_US) s_tePeriodUs = (uint32_t)d;
     }
     s_teLastUs = now;
 }
-uint32_t DisplayManager::getTePeriodUs() { return esp_timer_get_time() - s_teLastUs < 1000000 ? s_tePeriodUs : 0; }
+uint32_t DisplayManager::getTePeriodUs() { return esp_timer_get_time() - s_teLastUs < TE_SILENT_AFTER_US ? s_tePeriodUs : 0; }
 
 // The pad drives only after TE_CTRL (E7h, vendor register: FF=A5 opens,
 // FF=00 closes) te_out_oe=0x10 plus 0x35 (TE on, one pulse per redraw).
@@ -485,8 +554,8 @@ uint32_t DisplayManager::getTePeriodUs() { return esp_timer_get_time() - s_teLas
 // - so whenever TE has been silent for a second, at most every 5 s.
 void DisplayManager::keepTeOn() {
     static Timer s_tried;
-    if (esp_timer_get_time() - s_teLastUs < 1000000) return;
-    if (!s_tried.idleOrPassed(5000)) return;
+    if (esp_timer_get_time() - s_teLastUs < TE_SILENT_AFTER_US) return;
+    if (!s_tried.idleOrPassed(TE_RESTART_RETRY_MS)) return;
     s_tried.start();
     _gfx->startWrite();
     _bus->writeCommand(0xFF); _bus->write(0xA5);
@@ -548,7 +617,7 @@ void DisplayManager::setScrollSpeed(int pixelsPerFrame) {
     _scrollSpeed = pixelsPerFrame;
 }
 
-void DisplayManager::setMessage(const std::vector<OnScreenElement>& elements, uint16_t color, const AppConfig& cfg) {
+void DisplayManager::setMessage(const std::vector<OnScreenElement>& elements, uint16_t color, const AppConfig& /*cfg - unused*/) {
     DisplayLock::Guard guard;
     if (_mode == DisplayMode::Blank || _mode == DisplayMode::Setup) _mode = DisplayMode::Normal;
 
@@ -556,7 +625,7 @@ void DisplayManager::setMessage(const std::vector<OnScreenElement>& elements, ui
     _messageColor = color; // Color can be updated immediately
     _hasNewMessage = true;
 
-    CLOCK_LOG("Display", "setMessage: Queued %d new elements for transition.", elements.size());
+    CLOCK_LOGF("Display", Texts::logSetMessageQueuedElementsForTransition, (int)elements.size());
 }
 
 void DisplayManager::analyzeElements(std::vector<OnScreenElement>& elements, const AppConfig& cfg, int& outWidth, bool& outIsRtl) {
@@ -623,14 +692,14 @@ void DisplayManager::analyzeElements(std::vector<OnScreenElement>& elements, con
     }
 }
 
-void DisplayManager::setMessage(const char* utf8text, uint16_t color, const AppConfig& cfg, bool isRtl) {
+void DisplayManager::setMessage(const char* utf8text, uint16_t color, const AppConfig& cfg, bool /*isRtl - unused*/) {
     // Overload to handle simple, single-segment messages like the boot screen.
     std::vector<OnScreenElement> elements;
     elements.emplace_back(OnScreenElementType::TEXT, String(utf8text), measureString(utf8text));
     setMessage(elements, color, cfg); // This will now use the new queuing mechanism
 }
 
-void DisplayManager::resetScroll(const AppConfig& cfg) {
+void DisplayManager::resetScroll(const AppConfig& /*cfg - unused*/) {
     if (_currentMessagePixelWidth <= _winW) {
         // Center the text if it fits within the window.
         _scrollX = (_winW - _currentMessagePixelWidth) / 2;
@@ -726,10 +795,10 @@ void DisplayManager::startAlternatingItem(int64_t now) {
         _altScrollPhase = AltScrollPhase::HOLD;
         _altItemStartMs = now;
         _altRevealDoneAtMs = 0;
-        CLOCK_LOG("Display", "  -> State -> ALT_SCROLL (long item)");
+        CLOCK_LOGF("Display", Texts::logScrollStateAlternatingLongItem);
     } else {
         _displayState = DisplayState::STATIC;
-        CLOCK_LOG("Display", "  -> State -> STATIC (short item)");
+        CLOCK_LOGF("Display", Texts::logScrollStateStaticShortItem);
     }
 }
 
@@ -788,9 +857,9 @@ void DisplayManager::update(const AppConfig& cfg) {
         // --- State Machine Logic ---
         if (_hasNewMessage) {
             _hasNewMessage = false;
-            CLOCK_LOG("Display", "update: Processing new message queue...");
+            CLOCK_LOGF("Display", Texts::logProcessingNewMessageQueue);
             analyzeElements(_nextElements, cfg, _nextMessagePixelWidth, _isNextRtl);
-            CLOCK_LOG("Display", "  -> New message analyzed. Width: %d, RTL: %s", _nextMessagePixelWidth, _isNextRtl ? "yes" : "no");
+            CLOCK_LOGF("Display", Texts::logNewMessageAnalyzedWidthAndDirection, _nextMessagePixelWidth, _isNextRtl ? "yes" : "no");
 
             if (cfg.rotationMode == RotationMode::Alternating) {
                 // Alternating mode: every item the same way - the first after a start
@@ -816,13 +885,13 @@ void DisplayManager::update(const AppConfig& cfg) {
                 // it should never sit still just because this particular
                 // round's concatenated content happens to be short.
                 _displayState = DisplayState::LOOPING_SCROLL;
-                CLOCK_LOG("Display", "  -> State -> LOOPING_SCROLL (SingleScroll)");
+                CLOCK_LOGF("Display", Texts::logScrollStateLoopingSingleScroll);
                 resetScroll(cfg); // Set initial scroll position
             } else {
                 // An old message exists. Start transitioning.
                 _displayState = DisplayState::TRANSITIONING;
                 // The scroll position _scrollX is NOT reset here. It continues from where it was.
-                CLOCK_LOG("Display", "  -> Existing message found. State -> TRANSITIONING");
+                CLOCK_LOGF("Display", Texts::logExistingMessageFoundStateTransitioning);
             }
         }
 
@@ -936,7 +1005,7 @@ void DisplayManager::update(const AppConfig& cfg) {
                 if (_isCurrentRtl) {
                     if (_scrollX > _winW) {
                         transitionDone = true;
-                        CLOCK_LOG("Display", "Transition (RTL) complete. scrollX: %d > winW: %d", _scrollX, _winW);
+                        CLOCK_LOGF("Display", Texts::logTransitionRightToLeftComplete, _scrollX, _winW);
                         // Rebase using the INCOMING message's own width, not the outgoing
                         // one's — it was drawn at (currentX - sepWidth - nextMessageWidth),
                         // so the new scrollX baseline must match that, not the old message's width.
@@ -945,13 +1014,13 @@ void DisplayManager::update(const AppConfig& cfg) {
                 } else { // LTR
                     if (_scrollX < -_currentMessagePixelWidth) {
                         transitionDone = true;
-                        CLOCK_LOG("Display", "Transition (LTR) complete. scrollX: %d < -msgWidth: %d", _scrollX, -_currentMessagePixelWidth);
+                        CLOCK_LOGF("Display", Texts::logTransitionLeftToRightComplete, _scrollX, -_currentMessagePixelWidth);
                         _scrollX += totalCurrentWidthWithSep; // Adjust scroll for new message
                     }
                 }
 
                 if (transitionDone) {
-                    CLOCK_LOG("Display", "Finalizing transition. New scrollX: %d", _scrollX);
+                    CLOCK_LOGF("Display", Texts::logFinalizingTransitionNewScrollPosition, _scrollX);
                     _currentElements = _nextElements;
                     _currentMessagePixelWidth = _nextMessagePixelWidth;
                     _isCurrentRtl = _isNextRtl;
@@ -962,7 +1031,7 @@ void DisplayManager::update(const AppConfig& cfg) {
                     // continuous ticker by design: always keep scrolling, even
                     // if this particular round's content happens to be short.
                     _displayState = DisplayState::LOOPING_SCROLL;
-                    CLOCK_LOG("Display", "State -> LOOPING_SCROLL");
+                    CLOCK_LOGF("Display", Texts::logScrollStateLoopingScroll);
                     // Do not call resetScroll(), as _scrollX was already adjusted for seamlessness
                 }
                 break;
@@ -1072,7 +1141,7 @@ void DisplayManager::update(const AppConfig& cfg) {
 
     if (calib) {   // the window frame, moving, on top of whatever is shown
         drawCalibBorder();
-        if (now - _lastCalibMs >= 80) { _lastCalibMs = now; if (++_calibBorderPhase >= 1000000000) _calibBorderPhase = 0; }   // never past int (years in calibration)
+        if (now - _lastCalibMs >= CALIBRATION_BORDER_STEP_MS) { _lastCalibMs = now; if (++_calibBorderPhase >= CALIBRATION_BORDER_PHASE_WRAP_COUNT) _calibBorderPhase = 0; }   // never past int (years in calibration)
     }
 
     if (_gfx && _canvas) {
@@ -1091,9 +1160,9 @@ void DisplayManager::update(const AppConfig& cfg) {
         uint32_t diagTotalUs = (uint32_t)(Uptime::us() - diagFrameStartUs);
         // Diagnostic: throttled to ~2/sec so it doesn't flood the log while still showing a live trend.
         static int64_t diagLastLogMs = 0;
-        if (Uptime::ms() - diagLastLogMs > 500) {
+        if (Uptime::ms() - diagLastLogMs > DISPLAY_DIAGNOSTIC_LOG_GAP_MS) {
             diagLastLogMs = Uptime::ms();
-            CLOCK_LOG("Display", "Frame timing: blit=%luus, total=%luus, render=%luus, scrollX=%d",
+            CLOCK_LOGF("Display", Texts::logFrameTiming,
                       (unsigned long)diagBlitUs, (unsigned long)diagTotalUs,
                       (unsigned long)(diagTotalUs - diagBlitUs), _scrollX);
         }
@@ -1120,13 +1189,35 @@ void DisplayManager::update(const AppConfig& cfg) {
 const DisplayManager::CachedBmp* DisplayManager::getCachedBmp(const char* path) {
     String key(path);
     auto it = _bmpPixelCache.find(key);
-    if (it != _bmpPixelCache.end()) return &it->second;
+    if (it != _bmpPixelCache.end()) {
+        if (retryDue(it->second)) it->second = loadTracked(path, &it->second);
+        return &it->second;
+    }
     // Up to the screen's height, not the window's: a picture taller than the
     // calibrated window is shrunk to fit it (getShownBmp()). Limited to the
     // window, every built-in picture became a red X once the window was
     // calibrated to 85 px (2026-10-25) - and stayed one, since a failed load
     // is remembered.
-    return &_bmpPixelCache.emplace(key, loadBmp(path, TFT_HEIGHT)).first->second;
+    return &_bmpPixelCache.emplace(key, loadTracked(path, nullptr)).first->second;
+}
+
+bool DisplayManager::retryDue(const CachedBmp& b) {
+    return !b.valid && b.passing && Uptime::ms() >= b.retryAtMs;
+}
+
+DisplayManager::CachedBmp DisplayManager::loadTracked(const char* path, const CachedBmp* before) {
+    CachedBmp b = loadBmp(path, TFT_HEIGHT);
+    uint8_t tries = before ? before->tries : 0;
+    if (b.valid) {
+        if (tries) DiagnosticLog::record("Display", Texts::logPictureLoadedOnRetry, path, (unsigned)tries);
+        return b;
+    }
+    if (!b.passing) return b;
+    b.tries = tries < 255 ? tries + 1 : tries;
+    int64_t wait = PICTURE_RETRY_FIRST_MS;
+    for (uint8_t i = 1; i < b.tries && wait < PICTURE_RETRY_MAX_MS; i++) wait *= 2;
+    b.retryAtMs = Uptime::ms() + std::min(wait, PICTURE_RETRY_MAX_MS);
+    return b;
 }
 
 // How tall a picture may be: the window's height, or less (PICTURE_MAX_H_ROWS).
@@ -1141,20 +1232,24 @@ int DisplayManager::pictureMaxH() { return std::min<int>(_winH, PICTURE_MAX_H_RO
 const DisplayManager::CachedBmp* DisplayManager::getShownBmp(const char* path) {
     const CachedBmp* cached = getCachedBmp(path);
     const int maxH = pictureMaxH();
-    if (!cached->valid || cached->height <= maxH || cached->fitForH == maxH || maxH <= 0) return cached;
+    if (!cached->valid || cached->height <= maxH || cached->fitForH == maxH || maxH <= 0
+        || Uptime::ms() < cached->fitRetryAtMs) return cached;
     CachedBmp& b = _bmpPixelCache.find(String(path))->second;
 
     const int frames = b.frameCount > 0 ? b.frameCount : 1;
     const int srcW = b.width / frames, srcH = b.height, dstH = maxH;
     const int dstW = std::max(1, (srcW * dstH + srcH / 2) / srcH);
     const int rowW = dstW * frames;
-    b.fitForH = maxH;   // a failure below isn't retried every frame: drawn cut instead
     b.fit.reset();
     uint16_t* px = (uint16_t*)heap_caps_malloc((size_t)rowW * dstH * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!px) {
-        CLOCK_LOG("Display", "ERROR: Out of PSRAM shrinking '%s' to %d px high", path, dstH);
+        IMG_PROBLEM(path, Texts::logNoExtraMemoryToShrinkPictureDrawnCutInstead, path, dstH,
+                    (unsigned)((size_t)rowW * dstH * sizeof(uint16_t)), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
+        b.fitRetryAtMs = Uptime::ms() + PICTURE_RETRY_FIRST_MS;   // drawn cut meanwhile; memory frees again
         return &b;
     }
+    b.fitForH = maxH;
     for (int dy = 0; dy < dstH; dy++) {
         const int y0 = dy * srcH / dstH, y1 = std::max(y0 + 1, (dy + 1) * srcH / dstH);
         for (int f = 0; f < frames; f++) {
@@ -1181,7 +1276,7 @@ const DisplayManager::CachedBmp* DisplayManager::getShownBmp(const char* path) {
     b.fit.reset(px, [](uint16_t* p) { heap_caps_free(p); });
     b.fitWidth = rowW;
     b.fitHeight = dstH;
-    CLOCK_LOG("Display", "Shrunk '%s' from %d to %d px high for the window", path, srcH, dstH);
+    CLOCK_LOGF("Display", Texts::logPictureShrunkForWindow, path, srcH, dstH);
     return &b;
 }
 
@@ -1190,12 +1285,14 @@ const DisplayManager::CachedBmp* DisplayManager::getShownBmp(const char* path) {
 // request loads a new picture with it while the screen keeps drawing
 // (isImageUsable()); holding DisplayLock for the whole read froze the screen.
 DisplayManager::CachedBmp DisplayManager::loadBmp(const char* path, int maxHeight) {
-    auto cacheFailure = []() { return CachedBmp(); };   // valid=false by default
+    // valid=false; passing: a reason that goes by itself - tried again (loadTracked())
+    auto cacheFailure = [](bool passing = false) { CachedBmp b; b.passing = passing; return b; };
 
     File bmpFile = LittleFS.open(path, "r");
     if (!bmpFile) {
-        CLOCK_LOG("Display", "ERROR: Failed to open image '%s'.", path);
-        return cacheFailure();
+        int err = errno;
+        IMG_PROBLEM(path, Texts::logPictureCouldNotBeOpened, path, err);
+        return cacheFailure(err != ENOENT);   // not there: stays so; anything else (busy, no memory): passing
     }
 
     BmpFormat format;
@@ -1227,9 +1324,11 @@ DisplayManager::CachedBmp DisplayManager::loadBmp(const char* path, int maxHeigh
     size_t pixelCount = (size_t)width * (size_t)height;
     uint16_t* pixels = (uint16_t*)heap_caps_malloc(pixelCount * sizeof(uint16_t), MALLOC_CAP_SPIRAM);
     if (!pixels) {
-        CLOCK_LOG("Display", "ERROR: Out of PSRAM caching BMP '%s' (%d x %d)", path, (int)width, (int)height);
+        IMG_PROBLEM(path, Texts::logNoExtraMemoryForPicture, path, (int)width, (int)height,
+                    (unsigned)(pixelCount * sizeof(uint16_t)), (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                    (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         bmpFile.close();
-        return cacheFailure();
+        return cacheFailure(true);   // memory frees again
     }
     std::shared_ptr<uint16_t> owner(pixels, [](uint16_t* p) { heap_caps_free(p); });   // frees on every return below too
 
@@ -1251,16 +1350,18 @@ DisplayManager::CachedBmp DisplayManager::loadBmp(const char* path, int maxHeigh
     const size_t padBytes = rowStrideBytes - (size_t)width * 2;
     for (int32_t row = 0; row < height; row++) {
         if (!bmpFile.seek(dataOffset + (uint32_t)(height - 1 - row) * rowStrideBytes)) {
-            CLOCK_LOG("Display", "ERROR: Seek failed caching BMP '%s'", path);
+            IMG_PROBLEM(path, Texts::logPictureCutShortRowNotInIt, path,
+                        (unsigned)fileSize, (int)row, (unsigned)dataOffset, (unsigned)rowStrideBytes);
             bmpFile.close();
             return cacheFailure();
         }
         uint16_t* dst = pixels + (size_t)row * width;
         size_t bytesToRead = (size_t)width * 2;
         if (bmpFile.read((uint8_t*)dst, bytesToRead) != bytesToRead) {
-            CLOCK_LOG("Display", "ERROR: Read failed caching BMP '%s'", path);
+            IMG_PROBLEM(path, Texts::logPictureCutShortRowUnreadable, path,
+                        (unsigned)fileSize, (int)row, (int)height, (unsigned)dataOffset, (unsigned)rowStrideBytes);
             bmpFile.close();
-            return cacheFailure();
+            return cacheFailure(true);   // the size says the row is there: a read that failed, tried again
         }
         if (exact && padBytes) {
             uint8_t pad[4] = { 0 };
@@ -1279,9 +1380,9 @@ DisplayManager::CachedBmp DisplayManager::loadBmp(const char* path, int maxHeigh
     }
     bmpFile.close();
 
-    CLOCK_LOG("Display", "Cached BMP '%s' in PSRAM: %d x %d, %d frame(s) (%u bytes)%s",
+    CLOCK_LOGF("Display", Texts::logPictureCachedInExtraMemory,
               path, (int)width, (int)height, (int)frameCount, (unsigned)(pixelCount * sizeof(uint16_t)),
-              exact ? "" : " - downloads read the file (memory can't rebuild it exactly)");
+              exact ? "" : Texts::logPictureDownloadsReadFileMemoryCannotRebuildExactly);
 
     CachedBmp entry;
     entry.pixels = pixels;
@@ -1317,7 +1418,7 @@ void DisplayManager::drawBmp(const char *path, int x, int y, int frame, int fram
     int frameOffset = frame * currentFrameWidth;
 
     if (frameOffset < 0 || (frameOffset + currentFrameWidth) > totalWidth) {
-        CLOCK_LOG("Display", "ERROR: Frame %d is out of bounds for BMP '%s'", frame, path);
+        IMG_PROBLEM(path, Texts::logFrameNotInPicture, frame, path, (int)bmp->frameCount, (int)totalWidth);
         drawErrorIcon(_canvas, x, y, currentFrameWidth, FONT_H, _winX, _winY, _winW, _winH);
         return;
     }
@@ -1347,26 +1448,19 @@ void DisplayManager::drawBmp(const char *path, int x, int y, int frame, int fram
 // UTF‑8 decode
 // =============================================================================
 
-uint32_t DisplayManager::decodeUTF8(const uint8_t** ptr) {
-    uint8_t b = **ptr; (*ptr)++;
-    if (b < 0x80) return b;
-    if ((b & 0xE0) == 0xC0) {
-        uint32_t cp = (b & 0x1F) << 6;
-        b = **ptr; (*ptr)++;
-        return cp | (b & 0x3F);
-    }
-    if ((b & 0xF0) == 0xE0) {
-        uint32_t cp = (b & 0x0F) << 12;
-        b = **ptr; (*ptr)++; cp |= (b & 0x3F) << 6;
-        b = **ptr; (*ptr)++; cp |= (b & 0x3F);
-        return cp;
-    }
-    return 0xFFFD;
-}
+uint32_t DisplayManager::decodeUTF8(const uint8_t** ptr) { return StringTools::nextCodepoint(*ptr); }
 
 // =============================================================================
 // measureString
 // =============================================================================
+
+int DisplayManager::slideWidth(std::vector<OnScreenElement> elements, const AppConfig& cfg) {
+    DisplayLock::Guard guard;   // the picture cache (getShownBmp() may make a picture's shown size)
+    int width = 0;
+    bool rtl = false;
+    analyzeElements(elements, cfg, width, rtl);
+    return width;
+}
 
 int DisplayManager::measureString(const char* utf8text) {
     if (!utf8text) return 0;
@@ -1640,32 +1734,32 @@ void DisplayManager::setCalibrationPattern(bool on) { s_calibPattern = on; }
 
 void DisplayManager::updateCalibration() {
     int64_t now = Uptime::ms();
-    if (now - _lastScrollMs < 200) return;   // a still picture: redraw 5x a second (frame on top moves)
+    if (now - _lastScrollMs < CALIBRATION_SCROLL_STEP_MS) return;   // a still picture: redraw 5x a second (frame on top moves)
     _lastScrollMs = now;
     if (!_canvas) return;
 
     const int W = TFT_WIDTH, H = TFT_HEIGHT;
     _canvas->fillScreen(COLOR_BACKGROUND);
     char s[40];
-    for (int x = 0; x < W; x += 5) {   // top and bottom edges
-        int len = (x % 10 == 0) ? 6 : 3;
+    for (int x = 0; x < W; x += RULER_TICK_SPACING_PIXELS) {   // top and bottom edges
+        int len = (x % 10 == 0) ? RULER_LONG_TICK_PIXELS : 3;
         _canvas->fillRect(x, 0, 1, len, COLOR_WHITE);
         _canvas->fillRect(x, H - len, 1, len, COLOR_WHITE);
-        if (x % 40 == 0 && x > 0) {
+        if (x % RULER_HORIZONTAL_LABEL_SPACING_PIXELS == 0 && x > 0) {
             snprintf(s, sizeof(s), "%d", x);
             int lx = std::max(0, std::min(W - tinyWidth(s), x - tinyWidth(s) / 2));
             tinyText(_canvas, lx, 8, s, COLOR_GOLD);
-            tinyText(_canvas, lx, H - 15, s, COLOR_GOLD);
+            tinyText(_canvas, lx, H - RULER_LABEL_BOTTOM_MARGIN_PIXELS, s, COLOR_GOLD);
         }
     }
-    for (int y = 0; y < H; y += 5) {   // left and right edges
-        int len = (y % 10 == 0) ? 6 : 3;
+    for (int y = 0; y < H; y += RULER_TICK_SPACING_PIXELS) {   // left and right edges
+        int len = (y % 10 == 0) ? RULER_LONG_TICK_PIXELS : 3;
         _canvas->fillRect(0, y, len, 1, COLOR_WHITE);
         _canvas->fillRect(W - len, y, len, 1, COLOR_WHITE);
-        if (y % 20 == 0 && y >= 20 && y <= H - 20) {
+        if (y % RULER_VERTICAL_LABEL_SPACING_PIXELS == 0 && y >= RULER_VERTICAL_LABEL_FIRST_PIXELS && y <= H - RULER_VERTICAL_LABEL_BOTTOM_MARGIN_PIXELS) {
             snprintf(s, sizeof(s), "%d", y);
-            tinyText(_canvas, 9, y - 3, s, COLOR_GOLD);
-            tinyText(_canvas, W - 9 - tinyWidth(s), y - 3, s, COLOR_GOLD);
+            tinyText(_canvas, RULER_LABEL_SIDE_MARGIN_PIXELS, y - 3, s, COLOR_GOLD);
+            tinyText(_canvas, W - RULER_LABEL_SIDE_MARGIN_PIXELS - tinyWidth(s), y - 3, s, COLOR_GOLD);
         }
     }
     // Where the window is now, in the middle.

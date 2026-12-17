@@ -28,12 +28,16 @@ std::string simFlashDir() { return Sim::stateDir + "/flash"; }
 // ── ota.json ─────────────────────────────────────────────────────────────────
 struct SimOta { int boot = 0; std::string version[2]; std::string state[2]; };   // state: valid, new, pending, invalid, aborted, "" (empty slot)
 
+// Read and replaced from three places at once - the bootloader (supervisor), the firmware (child) and /state -
+// through the helpers that never block or lose each other (sim_win.cpp; 2026-12-05: a plain replace refused
+// while /state read the file was lost unseen - the new firmware never knew it was on trial).
+bool simReadShared(const std::string& path, std::string& out);
+void simWriteReplace(const std::string& path, const std::string& content);
 bool simOtaLoad(SimOta& o) {
-    std::ifstream f(simFlashDir() + "/ota.json", std::ios::binary);
-    if (!f) return false;
-    std::stringstream ss; ss << f.rdbuf();
+    std::string text;
+    if (!simReadShared(simFlashDir() + "/ota.json", text)) return false;
     JsonDocument d;
-    if (deserializeJson(d, ss.str())) return false;
+    if (deserializeJson(d, text)) return false;
     o.boot = d["boot"] | 0;
     for (int i = 0; i < 2; i++) { o.version[i] = d["slots"][i]["version"] | ""; o.state[i] = d["slots"][i]["state"] | ""; }
     return true;
@@ -44,8 +48,7 @@ void simOtaSave(const SimOta& o) {
     d["boot"] = o.boot;
     for (int i = 0; i < 2; i++) { d["slots"][i]["version"] = o.version[i]; d["slots"][i]["state"] = o.state[i]; }
     std::string s; serializeJsonPretty(d, s);
-    std::ofstream f(simFlashDir() + "/ota.json.tmp", std::ios::binary); f << s; f.close();
-    stdfs::rename(simFlashDir() + "/ota.json.tmp", simFlashDir() + "/ota.json", ec);
+    simWriteReplace(simFlashDir() + "/ota.json", s);
 }
 
 // The JCVER= marker in a firmware image (scripts/gen_version.py), as
@@ -67,7 +70,7 @@ esp_err_t esp_ota_get_state_partition(const esp_partition_t* p, esp_ota_img_stat
     const std::string& s = o.state[p->slot];
     *st = s == "valid" ? ESP_OTA_IMG_VALID : s == "new" ? ESP_OTA_IMG_NEW : s == "pending" ? ESP_OTA_IMG_PENDING_VERIFY
         : s == "invalid" ? ESP_OTA_IMG_INVALID : s == "aborted" ? ESP_OTA_IMG_ABORTED : ESP_OTA_IMG_UNDEFINED;
-    return s.empty() ? ESP_FAIL : ESP_OK;
+    return s.empty() ? ESP_ERR_NOT_FOUND : ESP_OK;   // as ESP-IDF: no entry for it (flashed over USB)
 }
 esp_err_t esp_ota_mark_app_valid_cancel_rollback() {
     SimOta o; if (!simOtaLoad(o)) return ESP_FAIL;

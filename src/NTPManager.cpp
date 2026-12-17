@@ -6,11 +6,14 @@
 #include <Arduino.h>  
 #include "FileTools.h"
 #include "NTPManager.h"
+#include "WritesUnderWay.h"
 #include "NTPLock.h"
 #include "DiagnosticLog.h"
 #include "LogLevel.h"
 #include <WiFi.h>
-#include <WiFiUdp.h>
+#include <lwip/udp.h>
+#include <lwip/pbuf.h>
+#include <lwip/priv/tcpip_priv.h>   // tcpip_api_call() - as the core's own AsyncUDP
 #include <sys/time.h>
 #include <time.h>
 #include <atomic>
@@ -26,9 +29,14 @@
 #include "Tunables.h"
 #include "Texts.h"
 #include "NetHealth.h"
+#include "ServerWaits.h"
 #include <ArduinoJson.h>
 
 // === TUNABLES ===  (rule: see Config.h header)
+static const int64_t FIRST_SYNC_PAST_TOLERANCE_SECONDS = 86400;   // a first time this far before the latest time seen counts as far off
+static const int     RATE_KISS_REPEAT_LIMIT_COUNT = 6;   // a repeated rate kiss lengthens the wait up to this many times
+static const int     KISS_POLL_EXPONENT_LIMIT_COUNT = 13;   // a kiss's poll exponent is read up to this (2^13 s)
+static const int64_t TIME_ERA_PIVOT_DAYS = 365;   // the era of NTP's 32-bit seconds is chosen this far before the latest time seen
 // =============================================================================
 
 // Correcting the clock (2026-11-17, after RFC 4330/5905/8633 and chrony; the slew before ran
@@ -71,6 +79,18 @@ static const int64_t SILENT_REST_MAX_MS = 256LL * 1000;
 // A kiss-o'-death RATE: never longer than this (RFC 8633 s5.4: "should not exceed a poll interval
 // value of 13 (two hours)") - also when the kiss's own poll field asks for more.
 static const int64_t KOD_RATE_MAX_MS = 2LL * 3600 * 1000;
+// A kiss-o'-death DENY/RSTR ("go away"): that server not asked for this long - a restart doesn't change it - then
+// one question again (2026-12-14: was "until the clock restarts", which a restart ended at once; RFC 5905 s7.4 asks
+// to stop, and a server's access rules can change - a week, then one try, decided by Claude for the user to confirm).
+static const int64_t KOD_DENY_WAIT_MS = 7LL * 24 * 3600 * 1000;
+TUNABLE_SHARED(KOD_DENY_WAIT_MS)
+static_assert(KOD_DENY_WAIT_MS * 2 <= ServerWaits::KEPT_MAX_MS, "a refusal's wait must survive a restart whole (ServerWaits.h)");
+// A time server's address that gave good time is remembered (in NTP_TROUBLE_PATH) for when names don't work
+// (2026-12-14): used up to this old once the clock knows the date (unsynced: whatever its age - the only way to
+// the time, and every reply is still checked), refreshed at most this often (a flash write).
+static const int64_t REMEMBERED_ADDRESS_MAX_MS = 30LL * 24 * 3600 * 1000;
+static const int64_t REMEMBERED_ADDRESS_REFRESH_MS = 24LL * 3600 * 1000;
+TUNABLE_SHARED(REMEMBERED_ADDRESS_MAX_MS)
 // "Not recommended" (troubleWith()): cleared after this many good answers on separate days; asked once a
 // day meanwhile - TROUBLE_CHECK_MIN_MS + up to TROUBLE_CHECK_SPREAD_MS at random (the user, 2026-11-21).
 static const int      TROUBLE_GOOD_DAYS       = 7;
@@ -110,10 +130,119 @@ static const int64_t NTP_ERA_PIVOT_UNIX = 1767225600LL;
 static_assert(sizeof(time_t) == 8, "time_t must be 64-bit - the clock would show wrong dates from 19 Jan 2038");
 
 // =============================================================================
+// UDP with the packets' own times (2026-11-30)
+// =============================================================================
+// A reply is stamped by lwIP's own task the moment it comes in (lwIP's raw UDP: the udp_recv
+// callback), a question right before lwIP sends it. WiFiUDP's parsePacket() handed a reply over only
+// when the main loop got round to asking: a pass busy with a panel frame (~15-30 ms) or a flash write
+// (up to ~300 ms) was counted as travel time - the clock set itself half that late, and a server's
+// forged "held" time hid in it (found by resilience ntp once the simulator took the chip's real
+// durations, Sim::espDelay). Every lwIP call goes through tcpip_api_call(), as the core's AsyncUDP
+// does; the callback only fills a small ring - never a lock of ours (the main loop holds NTPLock
+// while it calls into lwIP).
+class StampedUdp {
+public:
+    struct Packet { uint8_t data[NTP_PACKET_SIZE]; uint16_t len; IPAddress from; int64_t atMs; };
+
+    // On the first send (lwIP is surely up by then): bound to `localPort`, or one lwIP picks.
+    explicit StampedUdp(uint16_t localPort) : m_port(localPort) {}
+
+    // `sentAtMs`: the uptime it left - stamped just before lwIP sends it (a slow send then only
+    // lengthens the round trip). false: not sent (no pcb, no memory) - its answer never comes.
+    bool send(const IPAddress& to, uint16_t port, const uint8_t* p, size_t n, int64_t& sentAtMs) {
+        Call c;
+        c.self = this;
+        IP_ADDR4(&c.to, to[0], to[1], to[2], to[3]);
+        c.port = port; c.data = p; c.len = (u16_t)n;
+        sentAtMs = Uptime::ms();
+        c.sentAtMs = &sentAtMs;
+        tcpip_api_call(sendInCore, &c.call);
+        m_lastErr = c.err;
+        return c.err == ERR_OK;
+    }
+    int lastErr() const { return m_lastErr; }   // the last send's lwIP err_t (NetHealth::lwipErrName)
+    // The oldest packet waiting, with its arrival time; false: none.
+    bool next(Packet& out) {
+        uint32_t t = m_tail.load(std::memory_order_relaxed);
+        if (t == m_head.load(std::memory_order_acquire)) return false;
+        out = m_ring[t % SLOTS];
+        m_tail.store(t + 1, std::memory_order_release);
+        return true;
+    }
+    void dropWaiting() { m_tail.store(m_head.load(std::memory_order_acquire), std::memory_order_release); }
+    void close() {
+        if (!m_pcb) return;
+        Call c;
+        c.self = this;
+        tcpip_api_call(closeInCore, &c.call);   // no callback after this (lwIP's core lock)
+        dropWaiting();
+    }
+
+private:
+    static const uint32_t SLOTS = 4;   // one question at a time: room for a repeated or stray packet or two
+    struct Call {
+        struct tcpip_api_call_data call;   // first: lwIP hands this pointer back
+        StampedUdp* self = nullptr;
+        ip_addr_t to;
+        u16_t port = 0;
+        const uint8_t* data = nullptr;
+        u16_t len = 0;
+        int64_t* sentAtMs = nullptr;
+        err_t err = ERR_OK;
+    };
+    // lwIP hands back the pointer it was given: &c.call of a Call (its first member) - so it IS a Call,
+    // aligned as one. Through void*: a direct cast reads to the compiler as raising the alignment (-Wcast-align).
+    static Call* callOf(struct tcpip_api_call_data* d) { return static_cast<Call*>(static_cast<void*>(d)); }
+    static err_t sendInCore(struct tcpip_api_call_data* d) {   // lwIP's core lock held
+        Call* c = callOf(d);
+        StampedUdp* s = c->self;
+        if (!s->m_pcb) {
+            s->m_pcb = udp_new();
+            if (!s->m_pcb) return c->err = ERR_MEM;
+            if (udp_bind(s->m_pcb, IP4_ADDR_ANY, s->m_port) != ERR_OK) udp_bind(s->m_pcb, IP4_ADDR_ANY, 0);
+            udp_recv(s->m_pcb, arrived, s);
+        }
+        struct pbuf* p = pbuf_alloc(PBUF_TRANSPORT, c->len, PBUF_RAM);
+        if (!p) return c->err = ERR_MEM;
+        pbuf_take(p, c->data, c->len);
+        *c->sentAtMs = Uptime::ms();   // the moment it goes
+        c->err = udp_sendto(s->m_pcb, p, &c->to, c->port);
+        pbuf_free(p);
+        return c->err;
+    }
+    static err_t closeInCore(struct tcpip_api_call_data* d) {
+        StampedUdp* s = callOf(d)->self;
+        if (s->m_pcb) { udp_remove(s->m_pcb); s->m_pcb = nullptr; }
+        return ERR_OK;
+    }
+    // lwIP's task, as the packet comes in: stamped, copied, freed. Ring full: the newest dropped.
+    static void arrived(void* arg, struct udp_pcb*, struct pbuf* p, const ip_addr_t* addr, u16_t) {
+        const int64_t at = Uptime::ms();
+        StampedUdp* s = (StampedUdp*)arg;
+        uint32_t h = s->m_head.load(std::memory_order_relaxed);
+        if (h - s->m_tail.load(std::memory_order_acquire) < SLOTS) {
+            Packet& k = s->m_ring[h % SLOTS];
+            k.len = p->tot_len;
+            pbuf_copy_partial(p, k.data, sizeof(k.data), 0);
+            k.from = (addr && IP_IS_V4(addr)) ? IPAddress(ip4_addr_get_u32(ip_2_ip4(addr))) : IPAddress();
+            k.atMs = at;
+            s->m_head.store(h + 1, std::memory_order_release);
+        }
+        pbuf_free(p);
+    }
+
+    uint16_t m_port;
+    int m_lastErr = 0;
+    struct udp_pcb* m_pcb = nullptr;   // touched only under lwIP's core lock
+    Packet m_ring[SLOTS];
+    std::atomic<uint32_t> m_head{0}, m_tail{0};   // lwIP's task moves head, the main loop tail
+};
+
+// =============================================================================
 // Module state
 // =============================================================================
 
-static WiFiUDP        g_udp;
+static StampedUdp     g_udp(NTP_LOCAL_PORT);
 static uint8_t        g_packet[NTP_PACKET_SIZE];
 
 // The settings' servers (empty ones left out) and the one in use (the last asked). Each question
@@ -161,6 +290,12 @@ static int64_t        g_restUntil[NTP_SERVER_SLOTS]  = {};
 static uint8_t        g_badInRow[NTP_SERVER_SLOTS]   = {};
 static uint8_t        g_rateInRow[NTP_SERVER_SLOTS]  = {};
 static int64_t        g_lastAskMs[NTP_SERVER_SLOTS]  = {};   // uptime of the last question to it (0 = none): SAME_SERVER_MIN_MS
+static bool           g_refused[NTP_SERVER_SLOTS]    = {};   // its rest is a "go away" (DENY/RSTR), not a "slow down"
+// A kiss-o'-death's wait, kept across a restart (ServerWaits.h) by the server's name.
+static const char* const RATE_WAIT_KEY_PREFIX    = "ntp-rate:";
+static const char* const REFUSED_WAIT_KEY_PREFIX = "ntp-refused:";
+static String waitKey(const char* prefix, int i) { return String(prefix) + g_servers[i]; }
+static bool isRefused(int i) { return g_refused[i] && g_restUntil[i] > Uptime::ms(); }
 // Something came back from the address asked during this question's wait (late, repeated, not ours):
 // the server isn't silent - a wait with no usable answer then isn't held against it as silence.
 static bool           g_heardFromServer = false;
@@ -179,6 +314,11 @@ static bool           g_netCheck      = false;
 static int64_t        g_netCheckFromMs = 0;
 static char           g_netCheckWhy[32] = "";
 static bool           g_netDownSaid   = false;
+// The check is about a name without an address (2026-12-14): decided by the names' verdict (NetHealth::namesSince),
+// not by "something answered" - the internet can be there while the name service isn't.
+static bool           g_netCheckForName = false;
+static bool           g_namesDownSaid = false;   // "names don't work" said once until a name answers again
+static bool           g_waitingForNames = false;   // a question waits for names found down (not "could not tell")
 // Synced, the last ask(s) failed: the next one sooner than 6 h - 64 s, doubling (RFC 4330 s10); 0 = none failed.
 static int64_t        g_failedRetryMs = 0;
 static int64_t        g_syncWaitMs    = SYNC_INTERVAL_MS;   // this round's wait to the next regular sync (drawn per sync)
@@ -264,28 +404,31 @@ static int64_t timestampUnixMs(uint64_t ts) {
 // A reply, checked (RFC 4330 s5, RFC 5905 s7-8, RFC 8633 s5.3-5.4): "" = good, and `utcMs` =
 // the server's time at the moment the reply arrived (gotAtMs) - its send time plus half the
 // travel time (round trip minus the server's own time on it). Otherwise why it isn't used;
-// `kiss` = the kiss-o'-death code (stratum 0), "" for any other reason.
+// `kiss` = the kiss-o'-death code (stratum 0), "" for any other reason. `stray` = not an answer to this
+// question (late, repeated or forged): the wait goes on - said by this flag, never by the reason's wording
+// (2026-12-13, the proxy audit: two texts that had to share their first words).
 static String checkReply(const uint8_t* p, const uint8_t* stamp, int64_t sentAtMs, int64_t gotAtMs,
-                         int64_t& utcMs, char kiss[5], int64_t* roundTripMs = nullptr) {
+                         int64_t& utcMs, char kiss[5], bool& stray, int64_t* roundTripMs = nullptr) {
     kiss[0] = 0;
+    stray = false;
     int li = p[0] >> 6, vn = (p[0] >> 3) & 7, mode = p[0] & 7, stratum = p[1];
-    if (mode != 4) return Texts::fill(Texts::ntpNotServerReply, String(mode));
-    if (vn < 1 || vn > 4) return "unknown NTP version " + String(vn);
-    if (memcmp(p + 24, stamp, 8) != 0) return Texts::ntpNotAnswer;
+    if (mode != 4) return Texts::fill(Texts::answerTimeServerReplyWrongMode, String(mode));
+    if (vn < 1 || vn > 4) return Texts::logTimeServerUnknownProtocolVersion + String(vn);
+    if (memcmp(p + 24, stamp, 8) != 0) { stray = true; return Texts::answerTimeServerReplyNotAnswerToQuestion; }
     if (stratum == 0) {   // a kiss-o'-death: its code in the reference id, the times not to be used
         for (int i = 0; i < 4; i++) kiss[i] = (p[12 + i] >= 32 && p[12 + i] < 127) ? (char)p[12 + i] : '?';
         kiss[4] = 0;
-        return Texts::fill(Texts::ntpKiss, String(kiss));
+        return Texts::fill(Texts::answerTimeServerKissOfDeath, String(kiss));
     }
-    if (stratum > 15) return Texts::fill(Texts::ntpClockUnset, String(stratum));
-    if (li == 3) return Texts::ntpClockAlarm;
+    if (stratum > 15) return Texts::fill(Texts::answerTimeServerClockUnsetStratum, String(stratum));
+    if (li == 3) return Texts::answerTimeServerClockUnsetAlarm;
     uint64_t t2 = be64(p + 32), t3 = be64(p + 40);
-    if (!t3 || !t2) return "it answered without a time";
+    if (!t3 || !t2) return Texts::logTimeServerAnsweredWithoutTime;
     // Root distance: its delay to the reference / 2 + its dispersion, 16.16 seconds.
     int64_t rootDelayMs = ((int64_t)(int32_t)be32(p + 4) * 1000) >> 16;
     int64_t rootDispMs  = ((int64_t)be32(p + 8) * 1000) >> 16;
     if (rootDelayMs < 0 || rootDelayMs / 2 + rootDispMs > MAX_ROOT_DISTANCE_MS)
-        return "the server is unsure of its own time (root distance " + String((long)(rootDelayMs / 2 + rootDispMs)) + " ms)";
+        return Texts::logTimeServerUnsureOfOwnTimeRootDistanceBefore + String((long)(rootDelayMs / 2 + rootDispMs)) + Texts::logMillisecondsClosingBracket;
     int64_t serverHeldMs = (int64_t)((((t3 - t2) & 0xFFFFFFFFFFFFull) * 1000ull) >> 32);   // t3 - t2, as ms
     int64_t delayMs = (gotAtMs - sentAtMs) - serverHeldMs;
     // Below zero only by measuring (OWN_ROUNDING_MS, above): ours, plus the server's own clock steps
@@ -295,7 +438,7 @@ static String checkReply(const uint8_t* p, const uint8_t* stamp, int64_t sentAtM
     int prec = (int8_t)p[3];
     if (prec > COARSEST_SERVER_PREC) prec = COARSEST_SERVER_PREC;
     int64_t serverStepMs = prec >= -10 ? (1000 >> -prec) : 0;   // finer than 1 ms: rounding only
-    if (delayMs < -(OWN_ROUNDING_MS + 2 * serverStepMs)) return Texts::fill(Texts::ntpImpossibleTrip, String((long)delayMs));
+    if (delayMs < -(OWN_ROUNDING_MS + 2 * serverStepMs)) return Texts::fill(Texts::answerTimeServerImpossibleTravelTime, String((long)delayMs));
     if (roundTripMs) *roundTripMs = delayMs;   // as measured (below zero: our rounding)
     if (delayMs < 0) delayMs = 0;
     utcMs = timestampUnixMs(t3) + delayMs / 2;
@@ -326,9 +469,15 @@ static String checkReply(const uint8_t* p, const uint8_t* stamp, int64_t sentAtM
 // cancel() bump it, so an answer still on its way for an older question is
 // dropped.
 enum : uint8_t { DNS_IDLE, DNS_PENDING, DNS_DONE, DNS_FAILED };
+// Why a lookup failed, for the log (2026-12-02: "failing" said nothing more)
+enum : uint8_t { DNSWHY_NONE, DNSWHY_NOT_STARTED, DNSWHY_REFUSED, DNSWHY_NO_ADDRESS, DNSWHY_NOT_V4, DNSWHY_TIMEOUT };
 struct NameLookup {
     std::atomic<uint8_t>  state{DNS_IDLE};
+    std::atomic<uint8_t>  why{DNSWHY_NONE};
+    std::atomic<int>      err{0};                         // lwIP's err_t where it gave one
+    std::atomic<bool>     cached{false};                  // answered from lwIP's memory: no question asked (not proof names work)
     std::atomic<uint32_t> gen{0};
+    String whyText(int64_t giveUpMs) const;
     ip_addr_t             result;                        // written on the lwIP task before state = DONE
     char                  host[NTP_SERVER_MAX_CHARS + 1];
     Timer                 since;                         // the question's age (give up)
@@ -354,7 +503,7 @@ static void dnsFound(const char*, const ip_addr_t* ip, void* arg) {   // lwIP ta
     bool current; NameLookup* l = lookupFor(arg, current);
     if (!current) return;
     if (ip && IP_IS_V4(ip)) { l->result = *ip; l->state = DNS_DONE; }
-    else                    { l->state = DNS_FAILED; }
+    else                    { l->why = ip ? DNSWHY_NOT_V4 : DNSWHY_NO_ADDRESS; l->state = DNS_FAILED; }
 }
 static void dnsStartOnTcpip(void* arg) {                              // lwIP task
     bool current; NameLookup* l = lookupFor(arg, current);
@@ -367,19 +516,38 @@ static void dnsStartOnTcpip(void* arg) {                              // lwIP ta
 #else
     err_t e = dns_gethostbyname(l->host, &addr, dnsFound, arg);
 #endif
-    if (e == ERR_OK) { l->result = addr; l->state = IP_IS_V4(&addr) ? DNS_DONE : DNS_FAILED; }   // answered from lwIP's cache
-    else if (e != ERR_INPROGRESS) { l->state = DNS_FAILED; }        // ERR_INPROGRESS: dnsFound() follows
+    if (e == ERR_OK) {   // answered from lwIP's cache
+        l->result = addr;
+        l->cached = true;
+        if (!IP_IS_V4(&addr)) l->why = DNSWHY_NOT_V4;
+        l->state = IP_IS_V4(&addr) ? DNS_DONE : DNS_FAILED;
+    }
+    else if (e != ERR_INPROGRESS) { l->err = e; l->why = DNSWHY_REFUSED; l->state = DNS_FAILED; }   // ERR_INPROGRESS: dnsFound() follows
 }
 void NameLookup::start(const char* name) {
     uint32_t g = (gen.fetch_add(1) + 1) & 0x7FFFFFFFu;
     StringTools::utf8Copy(host, name);
     since.start();
+    why = DNSWHY_NONE; err = 0; cached = false;
     state = DNS_PENDING;
-    if (tcpip_callback(dnsStartOnTcpip, lookupArg(this == &s_lookups[1] ? 1 : 0, g)) != ERR_OK) state = DNS_FAILED;
+    err_t e = tcpip_callback(dnsStartOnTcpip, lookupArg(this == &s_lookups[1] ? 1 : 0, g));
+    if (e != ERR_OK) { err = e; why = DNSWHY_NOT_STARTED; state = DNS_FAILED; }
+}
+String NameLookup::whyText(int64_t giveUpMs) const {
+    char b[96];
+    switch (why.load()) {
+        case DNSWHY_NOT_STARTED: snprintf(b, sizeof b, Texts::logTimeQuestionCouldNotBeHandedToNetworkTask, NetHealth::lwipErrName(err)); break;
+        case DNSWHY_REFUSED:     snprintf(b, sizeof b, Texts::logNetworkTaskRefusedTimeQuestion, NetHealth::lwipErrName(err)); break;
+        case DNSWHY_NO_ADDRESS:  snprintf(b, sizeof b, Texts::logNameServerGaveNoAddress); break;
+        case DNSWHY_NOT_V4:      snprintf(b, sizeof b, Texts::logOnlyNonIpv4AddressCame); break;
+        case DNSWHY_TIMEOUT:     snprintf(b, sizeof b, Texts::logNoTimeAnswerWithinSeconds, (long long)(giveUpMs / 1000)); break;
+        default:                 snprintf(b, sizeof b, "unknown"); break;
+    }
+    return String(b);
 }
 uint8_t NameLookup::poll(int64_t giveUpMs, IPAddress& ip) {
     uint8_t st = state;
-    if (st == DNS_PENDING && since.passed(giveUpMs)) { gen++; st = DNS_FAILED; }   // a late answer is dropped
+    if (st == DNS_PENDING && since.passed(giveUpMs)) { gen++; why = DNSWHY_TIMEOUT; st = DNS_FAILED; }   // a late answer is dropped
     if (st == DNS_DONE) ip = IPAddress(ip4_addr_get_u32(ip_2_ip4(&result)));
     if (st == DNS_DONE || st == DNS_FAILED) state = DNS_IDLE;
     return st;
@@ -391,6 +559,10 @@ static IPAddress s_slotIp[NTP_SERVER_SLOTS];
 static bool      s_slotHaveIp[NTP_SERVER_SLOTS]  = {};
 static Timer     s_slotIpAge[NTP_SERVER_SLOTS];       // since its address arrived
 static bool      s_slotSuspect[NTP_SERVER_SLOTS] = {};   // failed since then: looked up again after DNS_REQUERY_MIN_MS
+static bool      s_slotFromMemory[NTP_SERVER_SLOTS] = {};   // its address is the remembered one (names not working)
+// The address that last gave good time, and when (UTC s; kept in NTP_TROUBLE_PATH) - REMEMBERED_ADDRESS_MAX_MS.
+static IPAddress s_memIp[NTP_SERVER_SLOTS];
+static int64_t   s_memSeenUnix[NTP_SERVER_SLOTS] = {};
 // The pause after a failed lookup (5 s, once synced 60 s). Not running = no
 // pause: look up at once. (A "0 = now" in a 32-bit millis() value here stopped
 // every time sync from day 24.8 to 49.7 of uptime - found 2026-11-14.)
@@ -448,10 +620,14 @@ static int pickServer(int& soonest, int64_t& when, int other = -1) {
     soonest = -1;
     when = INT64_MAX;
     if (g_serverCount < 2) other = -1;
+    // Names not working (2026-12-14): one without an address can't be asked - one with an address (a remembered one)
+    // goes first, else the clock would wait on the first server's lookup for ever.
+    bool needAddress = false;
+    if (NetHealth::namesDown()) for (int i = 0; i < g_serverCount; i++) if (s_slotHaveIp[i] && i != other) needAddress = true;
     for (int pass = 0; pass < 2; pass++) {
         bool onlyWaiting = false;   // one of this group isn't resting - only asked within the minute
         for (int i = 0; i < g_serverCount; i++) {
-            if (g_trouble[i].on != (pass == 1) || i == other) continue;
+            if (g_trouble[i].on != (pass == 1) || i == other || (needAddress && !s_slotHaveIp[i])) continue;
             int64_t t = freeAt(i);
             if (t <= now) return i;
             if (g_restUntil[i] <= now && other < 0) onlyWaiting = true;
@@ -467,7 +643,7 @@ static int64_t checkGapMs() { return TROUBLE_CHECK_MIN_MS + (int64_t)(esp_random
 // This server not asked for `ms` (a kiss-o'-death, or a failure) - said live, and in the log.
 static void rest(int i, int64_t ms, const char* why) {
     g_restUntil[i] = Uptime::ms() + ms;
-    DiagnosticLog::record("NTP", Texts::ntpRest, g_servers[i].c_str(), (long long)(ms / 1000), why);
+    DiagnosticLog::record("NTP", Texts::logTimeServerRestingNotAsked, g_servers[i].c_str(), (long long)(ms / 1000), why);
 }
 
 // Server i failed (the internet there): not recommended from now - the bottom of the order.
@@ -483,7 +659,7 @@ static void markTrouble(int i, const char* why) {
     t.lastGoodMs = Uptime::ms();
     t.nextCheckMs = Uptime::ms() + checkGapMs();
     s_troubleDirty = true;
-    DiagnosticLog::record("NTP", was ? Texts::ntpStillTrouble : Texts::ntpMarked, g_servers[i].c_str(), why);
+    DiagnosticLog::record("NTP", was ? Texts::logTimeServerStillNotRecommended : Texts::logTimeServerMarkedNotRecommended, g_servers[i].c_str(), why);
 }
 
 // Server i failed - silent with the internet there, an unusable reply, a kiss-o'-death, no address
@@ -507,13 +683,69 @@ static void troubleWith(int i, const char* why, int64_t restMs) {
 }
 
 // A silence, or a name without an address: the internet checked before anyone is blamed.
-static void startNetCheck(const char* why) {
+static void startNetCheck(const char* why, bool forName = false) {
     g_netCheck = true;
+    g_netCheckForName = forName;
     g_netCheckFromMs = Uptime::ms();
     StringTools::utf8Copy(g_netCheckWhy, why);
     g_netDownSaid = false;
     NetHealth::checkNow();
-    CLOCK_LOGF("NTP", Texts::ntpNetCheck, g_server.c_str(), why);
+    CLOCK_LOGF("NTP", Texts::logTimeServerCheckingInternetBeforeBlaming, g_server.c_str(), why);
+}
+
+static bool memoryUsable(int i) {
+    if (s_memIp[i] == IPAddress()) return false;
+    if (!g_haveSync) return true;   // the date unknown: its age can't be told - every reply is checked all the same
+    return s_memSeenUnix[i] > 0 && currentUtcMs() / 1000 - s_memSeenUnix[i] <= REMEMBERED_ADDRESS_MAX_MS / 1000;
+}
+
+// A good answer from server i at address `ip`: remembered (at most once a REMEMBERED_ADDRESS_REFRESH_MS, a new
+// address at once) - only with the date known.
+static void rememberAddress(int i, const IPAddress& ip) {
+    if (!g_haveSync || s_slotFromMemory[i]) return;
+    int64_t nowS = currentUtcMs() / 1000;
+    if (ip == s_memIp[i] && nowS - s_memSeenUnix[i] < REMEMBERED_ADDRESS_REFRESH_MS / 1000) return;
+    s_memIp[i] = ip;
+    s_memSeenUnix[i] = nowS;
+    s_troubleDirty = true;
+}
+
+// Names don't work (or can't be told) while the internet does (2026-12-14, the user: check where the problem is):
+// no server is blamed. Every server without an address takes its remembered one, if usable; the next question goes
+// at once (pickServer() passes over those without an address meanwhile).
+static void nameServiceDown(bool untold) {
+    if (!untold) g_waitingForNames = true;
+    if (!g_namesDownSaid) {
+        g_namesDownSaid = true;
+        DiagnosticLog::record("NTP", untold ? Texts::logTimeServerNotBlamedNamesUntold : Texts::logTimeServerNotBlamedNameServiceDown, g_server.c_str());
+    }
+    int took = 0;
+    for (int i = 0; i < g_serverCount; i++) {
+        if (s_slotHaveIp[i] || !memoryUsable(i)) continue;
+        s_slotIp[i] = s_memIp[i];
+        s_slotHaveIp[i] = true;
+        s_slotIpAge[i].start();
+        s_slotSuspect[i] = false;
+        s_slotFromMemory[i] = true;
+        took++;
+        DiagnosticLog::record("NTP", Texts::logTimeServerUsingRememberedAddress, g_servers[i].c_str(), s_memIp[i].toString().c_str());
+    }
+    bool any = false;
+    for (int i = 0; i < g_serverCount; i++) if (s_slotHaveIp[i]) any = true;
+    if (any) { g_askNow = true; StringTools::utf8Copy(s_moveWhy, Texts::logTimeReasonNoAddress); }
+    else if (!took) DiagnosticLog::recordLimited("ntp-no-memory", REMEMBERED_ADDRESS_REFRESH_MS, "NTP", Texts::logTimeNoRememberedAddressWaitingForNames);
+}
+
+// The remembered address of server i didn't answer while the internet did: it isn't that server's any more - forgotten
+// (not counted against the server: its name may well work once names do).
+static void forgetRemembered(int i) {
+    DiagnosticLog::record("NTP", Texts::logTimeServerRememberedAddressSilent, g_servers[i].c_str(), s_memIp[i].toString().c_str());
+    s_memIp[i] = IPAddress();
+    s_memSeenUnix[i] = 0;
+    s_slotHaveIp[i] = false;
+    s_slotFromMemory[i] = false;
+    s_troubleDirty = true;
+    g_askNow = true;
 }
 
 // Called every loop(). Returns true when a fresh address just arrived.
@@ -525,29 +757,34 @@ static bool serviceDns() {
         s_slotHaveIp[g_cur] = true;
         s_slotIpAge[g_cur].start();
         s_slotSuspect[g_cur] = false;
+        s_slotFromMemory[g_cur] = false;
         s_dnsPause.stop();
+        if (!s_dns.cached) { NetHealth::namesWorked(); g_namesDownSaid = g_waitingForNames = false; }   // a real answer: names work
         if (!s_dnsWasOk) {
-            DiagnosticLog::record("NTP", "DNS lookup for %s works again after %u failed attempt(s)", g_server.c_str(), (unsigned)s_dnsFailStreak);
+            DiagnosticLog::record("NTP", Texts::logNameLookupWorksAgainAfterFailedAttempts, g_server.c_str(), (unsigned)s_dnsFailStreak);
             s_dnsWasOk = true;
             s_dnsFailStreak = 0;
         }
-        CLOCK_LOG("NTP", "Resolved %s -> %s", g_server.c_str(), ip.toString().c_str());
+        CLOCK_LOGF("NTP", Texts::logNameResolvedToAddress, g_server.c_str(), ip.toString().c_str());
         return true;
     }
     if (st == DNS_FAILED) {
         s_dnsFailStreak++;
+        const String why = s_dns.whyText(DNS_GIVE_UP_MS);
         if (s_dnsWasOk) {
             s_dnsWasOk = false;
-            DiagnosticLog::record("NTP", "DNS lookup for %s failing", g_server.c_str());
+            DiagnosticLog::record("NTP", Texts::logTimeServerDnsLookupFailing, s_dns.host, why.c_str(), (int)WiFi.RSSI());
         }
-        CLOCK_LOG("NTP", "DNS failed for %s (streak=%llu)", g_server.c_str(), (unsigned long long)s_dnsFailStreak);
+        CLOCK_LOGF("NTP", Texts::logNameLookupFailedStreak, g_server.c_str(), (unsigned long long)s_dnsFailStreak, why.c_str());
         s_dnsPauseMs = g_haveSync ? DNS_RETRY_SYNCED_MS : RETRY_INTERVAL_MS;
         s_dnsPauseName = poolEffectiveName(g_server);
         s_dnsPause.start();
         // An address kept from before still serves (a refresh failed); none: is it the name or the internet?
         if (!s_slotHaveIp[g_cur] && g_sendPending && !g_netCheck) {
             g_sendPending = false;
-            startNetCheck(Texts::ntpWhyNoAddress);
+            // names already known down (NetHealth checks them again meanwhile): no new check for every lookup
+            if (NetHealth::namesDown()) nameServiceDown(false);
+            else startNetCheck(Texts::logTimeReasonNoAddress, true);   // the name's fault, the names', or the internet's?
         }
     }
     return false;
@@ -567,18 +804,17 @@ static void sendPacket() {
     if (!s_slotHaveIp[c]) return;   // its address first: loop() sends as soon as it lands
     IPAddress addr = s_slotIp[c];   // a refresh in flight doesn't hold up this request
 
-    while (g_udp.parsePacket() > 0) {}   // anything still waiting answers an older question: dropped
+    g_udp.dropWaiting();   // anything still waiting answers an older question: dropped
     fillRequest(g_packet, g_sentStamp);
-    g_sentAtMs = Uptime::ms();   // before the send - stamped after, a slow send shortened the round trip
+    // not sent: no answer comes - a silence; said in the log (2026-12-02: was ignored), at most every 10 min
+    if (!g_udp.send(addr, NTP_PORT, g_packet, NTP_PACKET_SIZE, g_sentAtMs))
+        DiagnosticLog::recordLimited("ntp-send", 10 * 60 * 1000LL, "NTP", Texts::logTimeServerQuestionNotSent, g_server.c_str(),
+                                     addr.toString().c_str(), NetHealth::lwipErrName(g_udp.lastErr()), (int)WiFi.RSSI());
     g_lastAskMs[c] = g_sentAtMs;
-
-    g_udp.beginPacket(addr, NTP_PORT);
-    g_udp.write(g_packet, NTP_PACKET_SIZE);
-    g_udp.endPacket();
 
     g_sentTo   = addr;
     g_waiting  = true;
-    CLOCK_LOGF("NTP", Texts::ntpSent, g_server.c_str());
+    CLOCK_LOGF("NTP", Texts::logTimePacketSent, g_server.c_str());
 }
 
 // A good answer from server i: a not-recommended one counts a good day (one per TROUBLE_CHECK_MIN_MS at
@@ -597,11 +833,11 @@ static void goodAnswer(int i, int64_t now) {
     t.lastGoodMs = now;
     s_troubleDirty = true;
     if (++t.goodDays >= TROUBLE_GOOD_DAYS) {
-        DiagnosticLog::record("NTP", Texts::ntpTroubleCleared, g_servers[i].c_str(), (unsigned)t.goodDays);
+        DiagnosticLog::record("NTP", Texts::logTimeServerRecommendedAgain, g_servers[i].c_str(), (unsigned)t.goodDays);
         t = Trouble();
         return;
     }
-    DiagnosticLog::record("NTP", Texts::ntpGoodDay, g_servers[i].c_str(), (unsigned)t.goodDays, (unsigned)TROUBLE_GOOD_DAYS);
+    DiagnosticLog::record("NTP", Texts::logTimeServerGoodDayCounted, g_servers[i].c_str(), (unsigned)t.goodDays, (unsigned)TROUBLE_GOOD_DAYS);
 }
 
 // The UTC ms the clock's model gives now (no debug offset); 0 before the first sync.
@@ -635,9 +871,10 @@ static void stepTo(int64_t now, int64_t utcMs) {
 }
 
 // The last used reply's round trip (ms, as measured): the clock's time is right within half of
-// it (RFC 5905) - and it includes how late the loop read the reply (2026-11-20: ~124 ms late on a
-// loaded PC put the simulator 62 ms off; ~60 ms passes on the clock: up to ~30 ms). Logged with
-// every sync, in /api/status "ntpRoundTripMs" - real round trips seen, not guessed.
+// it (RFC 5905). From the question leaving to the reply arriving, both stamped where they happen
+// (StampedUdp) - until 2026-11-30 it also held how late the main loop read the reply (~124 ms on a
+// loaded PC once; a pass with a flash write: ~300 ms), and the clock set itself half that late.
+// Logged with every sync, in /api/status "ntpRoundTripMs" - real round trips seen, not guessed.
 static int64_t g_lastRoundTripMs = -1;
 
 static void logStep(const char* what, int64_t utcMs, int64_t diffMs, bool wasSynced) {
@@ -647,7 +884,7 @@ static void logStep(const char* what, int64_t utcMs, int64_t diffMs, bool wasSyn
     char when[25], by[32] = "";
     strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", &t);
     if (wasSynced) snprintf(by, sizeof(by), " (%+.3f s)", (double)diffMs / 1000.0);
-    DiagnosticLog::record("NTP", Texts::ntpStep, what, when, g_server.c_str(), by, (long long)g_lastRoundTripMs);
+    DiagnosticLog::record("NTP", Texts::logTimeSyncStep, what, when, g_server.c_str(), by, (long long)g_lastRoundTripMs);
 }
 
 // A first time before the saved "latest seen" one (it was wrong, or the flash came from a later
@@ -667,7 +904,7 @@ static DiagnosticLog::Streak s_agreeStreak{1};
 //   more: a jump - only when a second reply (the next server's, if there is one) agrees.
 static void applySync(int64_t now, int64_t serverUtcMs) {
     if (g_confirming && now - g_confirmAtMs > CONFIRM_MAX_AGE_MS) {
-        CLOCK_LOG("NTP", "an older first opinion on a jump (%lld s ago) no longer counts", (long long)((now - g_confirmAtMs) / 1000));
+        CLOCK_LOGF("NTP", Texts::logOlderFirstOpinionOnTimeJumpNoLongerCounts, (long long)((now - g_confirmAtMs) / 1000));
         g_confirming = false;
     }
     int64_t model = g_haveSync ? modelAt(now) : now;   // unsynced: compared by uptime (both replies)
@@ -675,20 +912,20 @@ static void applySync(int64_t now, int64_t serverUtcMs) {
     bool far;
     if (!g_haveSync) {
         int64_t seen = s_timeSeenSaved;
-        far = seen > 0 && (serverUtcMs / 1000 < seen - 86400 || serverUtcMs / 1000 > seen + FIRST_SYNC_FAR_DAYS * 86400);
+        far = seen > 0 && (serverUtcMs / 1000 < seen - FIRST_SYNC_PAST_TOLERANCE_SECONDS || serverUtcMs / 1000 > seen + FIRST_SYNC_FAR_DAYS * 86400);
     } else {
         int64_t a = diff < 0 ? -diff : diff;
         if (!g_confirming && a < IGNORE_THRESHOLD_MS) {
-            CLOCK_LOGF("NTP", Texts::ntpLeft, (long long)diff, (long long)g_lastRoundTripMs);
+            CLOCK_LOGF("NTP", Texts::logTimeSyncLeftAsItIs, (long long)diff, (long long)g_lastRoundTripMs);
             g_sinceGood.startAt(now);
             return;
         }
         if (a < STEP_THRESHOLD_MS) {
-            if (g_confirming) DiagnosticLog::record("NTP", Texts::ntpJumpNotConfirmed,
+            if (g_confirming) DiagnosticLog::record("NTP", Texts::logTimeJumpNotConfirmed,
                                                     (double)g_confirmDiffMs / 1000.0, g_server.c_str(), (long long)diff);
             g_confirming = false;
             rebase(now, model, diff);
-            CLOCK_LOGF("NTP", Texts::ntpGradual, (long long)diff, (long long)g_lastRoundTripMs);
+            CLOCK_LOGF("NTP", Texts::logTimeSyncCorrectedGradually, (long long)diff, (long long)g_lastRoundTripMs);
             g_sinceGood.startAt(now);
             return;
         }
@@ -698,7 +935,7 @@ static void applySync(int64_t now, int64_t serverUtcMs) {
         seenFollows(serverUtcMs);
         stepTo(now, serverUtcMs);
         g_confirming = false;
-        logStep(Texts::ntpFirst, serverUtcMs, 0, false);
+        logStep(Texts::logTimeSyncFirstTime, serverUtcMs, 0, false);
         g_sinceGood.startAt(now);
         return;
     }
@@ -707,26 +944,26 @@ static void applySync(int64_t now, int64_t serverUtcMs) {
         g_confirmDiffMs = diff;
         g_confirmFrom = g_cur;
         g_confirmAtMs = now;
-        CLOCK_LOG("NTP", "%s says the clock is off by %+.3f s - asking again before a jump", g_server.c_str(), (double)diff / 1000.0);
+        CLOCK_LOGF("NTP", Texts::logServerSaysClockOffAskingAgainBeforeJump, g_server.c_str(), (double)diff / 1000.0);
         g_askNow = true;   // the next server that may be asked (never the same one sooner than SAME_SERVER_MIN_MS)
-        StringTools::utf8Copy(s_moveWhy, Texts::ntpWhySecond);
+        StringTools::utf8Copy(s_moveWhy, Texts::logTimeReasonSecondOpinion);
         return;
     }
     int64_t gap = diff - g_confirmDiffMs;
     g_confirming = false;
     if (gap > CONFIRM_AGREE_MS || gap < -CONFIRM_AGREE_MS) {
         char d[96];
-        snprintf(d, sizeof(d), "%+.3f s, then %+.3f s - no jump", (double)g_confirmDiffMs / 1000.0, (double)diff / 1000.0);
-        s_agreeStreak.fail("NTP", Texts::ntpAgreeStreak, d);
+        snprintf(d, sizeof(d), Texts::logTwoTimeAnswersDisagreeNoJump, (double)g_confirmDiffMs / 1000.0, (double)diff / 1000.0);
+        s_agreeStreak.fail("NTP", Texts::logTimeRepliesAgreeingOnJumpStreakName, d);
         CLOCK_LOG("NTP", "%s", d);   // live every time (the log line: once while they keep disagreeing)
         askFailed();   // conflicting answers: ask again soon (64 s, doubling) - not after the 6-hour interval
         return;
     }
-    s_agreeStreak.ok("NTP", "Two time replies agreeing on a jump");
+    s_agreeStreak.ok("NTP", Texts::logTimeRepliesAgreeingOnJumpStreakName);
     bool wasSynced = g_haveSync;
     if (!wasSynced) seenFollows(serverUtcMs);
     stepTo(now, serverUtcMs);
-    logStep(wasSynced ? Texts::ntpClockSet : Texts::ntpFirstConfirmed, serverUtcMs, diff, wasSynced);
+    logStep(wasSynced ? Texts::logTimeSyncClockSetConfirmed : Texts::logTimeSyncFirstTimeConfirmed, serverUtcMs, diff, wasSynced);
     g_sinceGood.startAt(now);
 }
 
@@ -739,19 +976,21 @@ static void applySync(int64_t now, int64_t serverUtcMs) {
 // at least that - here too, never past KOD_RATE_MAX_MS (RFC 8633: not just any value, at most 2 h).
 // Other codes: no protocol meaning - the reply isn't used, nothing more. (2026-11-21, the user.)
 static void kissed(const char* code) {
-    DiagnosticLog::record("NTP", Texts::ntpKissLog, g_server.c_str(), code);
-    String whyText = Texts::fill(Texts::ntpKiss, code);   // the same words as the reply's check
+    DiagnosticLog::record("NTP", Texts::logTimeServerKissOfDeath, g_server.c_str(), code);
+    String whyText = Texts::fill(Texts::answerTimeServerKissOfDeath, code);   // the same words as the reply's check
     const char* why = whyText.c_str();
     if (strcmp(code, "RATE") == 0) {
-        uint8_t n = g_rateInRow[g_cur] < 6 ? g_rateInRow[g_cur]++ : 6;   // longer each time it repeats
+        uint8_t n = g_rateInRow[g_cur] < RATE_KISS_REPEAT_LIMIT_COUNT ? g_rateInRow[g_cur]++ : RATE_KISS_REPEAT_LIMIT_COUNT;   // longer each time it repeats
         int64_t ms = KOD_RATE_WAIT_MS << n;
         int8_t poll = (int8_t)g_packet[2];                                // the server's own spacing
-        if (poll > 0) { int64_t asked = 1000LL << (poll < 13 ? poll : 13); if (asked > ms) ms = asked; }
+        if (poll > 0) { int64_t asked = 1000LL << (poll < KISS_POLL_EXPONENT_LIMIT_COUNT ? poll : KISS_POLL_EXPONENT_LIMIT_COUNT); if (asked > ms) ms = asked; }
         troubleWith(g_cur, why, ms < KOD_RATE_MAX_MS ? ms : KOD_RATE_MAX_MS);
+        ServerWaits::hold(waitKey(RATE_WAIT_KEY_PREFIX, g_cur), g_restUntil[g_cur]);   // a restart doesn't end it
     } else if (strcmp(code, "DENY") == 0 || strcmp(code, "RSTR") == 0) {
-        g_restUntil[g_cur] = INT64_MAX;   // for good - until it leaves the list or the clock restarts
-        DiagnosticLog::record("NTP", Texts::ntpDenied, g_server.c_str(), code);
-        troubleWith(g_cur, why, 0);
+        g_refused[g_cur] = true;
+        DiagnosticLog::record("NTP", Texts::logTimeServerDeniedNotAskedAgain, g_server.c_str(), code, (long long)(KOD_DENY_WAIT_MS / (24 * 3600 * 1000LL)));
+        troubleWith(g_cur, why, KOD_DENY_WAIT_MS);
+        ServerWaits::hold(waitKey(REFUSED_WAIT_KEY_PREFIX, g_cur), g_restUntil[g_cur]);
     } else {
         troubleWith(g_cur, why, -1);   // no protocol meaning: an unusable reply like any other
     }
@@ -778,7 +1017,7 @@ static void setTimezoneInternal(const char* tzPOSIX) {
     if (!tzPOSIX || !*tzPOSIX) return;
     setenv("TZ", tzPOSIX, 1);
     tzset();
-    CLOCK_LOG("NTP", "Timezone updated (POSIX): %s", tzPOSIX);
+    CLOCK_LOGF("NTP", Texts::logTimeZoneRuleUpdated, tzPOSIX);
 }
 
 // ── Checking one server for the page (2026-11-13) ────────────────────────────
@@ -797,48 +1036,46 @@ static String    s_tServer, s_tDetail;
 static IPAddress s_tIp;
 static Timer     s_tSentAge;    // since the last packet
 static int       s_tSent = 0;
-static WiFiUDP   s_tUdp;
-static bool      s_tUdpOpen = false;
+static StampedUdp s_tUdp(TEST_LOCAL_PORT);
 static uint8_t   s_tStamp[8];   // the last question's stamp (an answer to an earlier one is waited past)
 static int64_t   s_tSentAtMs = 0;
 
 static void testEnd(uint8_t state, const String& detail) {
     s_tState = state; s_tDetail = detail;
     s_tDns.cancel();
-    if (s_tUdpOpen) { s_tUdp.stop(); s_tUdpOpen = false; }
-    CLOCK_LOG("NTP", "Check of %s: %s %s", s_tServer.c_str(), state == T_OK ? "answers" : "failed", detail.c_str());
+    s_tUdp.close();
+    CLOCK_LOGF("NTP", Texts::logCheckOfServerResult, s_tServer.c_str(), state == T_OK ? "answers" : "failed", detail.c_str());
 }
 static void testSend() {
     fillRequest(g_packet, s_tStamp);
-    s_tSentAtMs = Uptime::ms();
-    s_tUdp.beginPacket(s_tIp, NTP_PORT);
-    s_tUdp.write(g_packet, NTP_PACKET_SIZE);
-    s_tUdp.endPacket();
+    if (!s_tUdp.send(s_tIp, NTP_PORT, g_packet, NTP_PACKET_SIZE, s_tSentAtMs)) { testEnd(T_FAIL, Texts::answerTimeServerTestNoPortOpened); return; }
     s_tSent++; s_tSentAge.start(); s_tState = T_SENT;
 }
 static void serviceTest() {   // from loop(), under NTPLock
     if (s_tState == T_DNS) {
         uint8_t st = s_tDns.poll(TEST_DNS_GIVE_UP_MS, s_tIp);
-        if (st == DNS_FAILED) { testEnd(T_FAIL, Texts::ntpTestNoAddress); return; }
+        if (st == DNS_FAILED) { testEnd(T_FAIL, Texts::answerTimeServerTestNoAddress); return; }
         if (st != DNS_DONE) return;
-        s_tUdpOpen = s_tUdp.begin(TEST_LOCAL_PORT);
-        if (!s_tUdpOpen) { testEnd(T_FAIL, Texts::ntpTestNoPort); return; }
         testSend();
     } else if (s_tState == T_SENT) {
-        int cb = s_tUdp.parsePacket();
-        if (cb >= NTP_PACKET_SIZE && s_tUdp.remoteIP() == s_tIp) {   // the same checks as the clock's own syncing
-            s_tUdp.read(g_packet, NTP_PACKET_SIZE);
+        StampedUdp::Packet pk;
+        while (s_tUdp.next(pk)) {
+            if (pk.len < NTP_PACKET_SIZE || pk.from != s_tIp) continue;   // the same checks as the clock's own syncing
+            memcpy(g_packet, pk.data, NTP_PACKET_SIZE);
             int64_t utcMs = 0;
             char kiss[5];
-            String why = checkReply(g_packet, s_tStamp, s_tSentAtMs, Uptime::ms(), utcMs, kiss);
-            if (why.startsWith("not an answer")) return;   // an earlier question's: wait on
-            if (why.length()) { testEnd(T_FAIL, Texts::fill(Texts::ntpTestBadAnswer, why)); return; }
-            String d = "ok";
-            if (g_haveSync) d = String((long)(utcMs - currentUtcMs())) + " ms from the clock's time";
+            bool stray;
+            String why = checkReply(g_packet, s_tStamp, s_tSentAtMs, pk.atMs, utcMs, kiss, stray);
+            if (stray) continue;   // an earlier question's: wait on
+            if (why.length()) { testEnd(T_FAIL, Texts::fill(Texts::answerTimeServerTestBadAnswer, why)); return; }
+            String d = "ok";   // against the clock's time at the moment it arrived
+            if (g_haveSync) d = String((long)(utcMs - modelAt(pk.atMs))) + Texts::logMillisecondsFromClocksTime;
             testEnd(T_OK, d);
-        } else if (s_tSentAge.passed(TEST_REPLY_WAIT_MS)) {
+            return;
+        }
+        if (s_tSentAge.passed(TEST_REPLY_WAIT_MS)) {
             if (s_tSent < TEST_PACKETS) testSend();
-            else testEnd(T_FAIL, Texts::fill(Texts::ntpTestNoAnswer, s_tIp.toString()));
+            else testEnd(T_FAIL, Texts::fill(Texts::answerTimeServerTestNoAnswer, s_tIp.toString()));
         }
     }
 }
@@ -860,11 +1097,11 @@ static void loadTimeSeen() {   // from begin(), under NTPLock
     long long v = strtoll(t.c_str(), &end, 10);
     // Only a time this clock can have seen (never assume a file holds only what we wrote).
     if (end == t.c_str() || v < NTP_ERA_PIVOT_UNIX || v >= TIME_SEEN_MAX_UNIX) {
-        CLOCK_LOGF("NTP", Texts::timeSeenIgnored, TIME_SEEN_PATH, t.c_str());
+        CLOCK_LOGF("NTP", Texts::logTimeSeenFileIgnored, TIME_SEEN_PATH, t.c_str());
         return;
     }
     s_timeSeenSaved = v;
-    int64_t pivot = v - 365LL * 86400;
+    int64_t pivot = v - TIME_ERA_PIVOT_DAYS * 86400LL;
     if (pivot > s_eraPivotUnix) s_eraPivotUnix = pivot;
 }
 
@@ -879,12 +1116,22 @@ namespace NTPManager {
 // we wrote - each value checked.
 static void loadTrouble() {   // from begin(), under NTPLock
     for (auto& t : g_trouble) t = Trouble();
+    for (int i = 0; i < NTP_SERVER_SLOTS; i++) { s_memIp[i] = IPAddress(); s_memSeenUnix[i] = 0; }
     File f = LittleFS.open(NTP_TROUBLE_PATH, "r");
     if (!f) return;
     JsonDocument doc;
     DeserializationError e = deserializeJson(doc, f);
     f.close();
-    if (e || !doc["servers"].is<JsonArray>()) { CLOCK_LOGF("NTP", Texts::ntpTroubleFileBad, NTP_TROUBLE_PATH); return; }
+    if (e || !doc["servers"].is<JsonArray>()) { CLOCK_LOGF("NTP", Texts::logTimeServerTroubleFileUnreadable, NTP_TROUBLE_PATH); return; }
+    // the addresses that gave good time (2026-12-14) - each value checked
+    for (JsonObject o : doc["addresses"].as<JsonArray>()) {
+        const char* name = o["name"] | "";
+        IPAddress ip;
+        int64_t seen = o["seen"] | (int64_t)0;
+        if (!ip.fromString(o["ip"] | "") || ip == IPAddress() || seen <= 0) continue;
+        for (int i = 0; i < g_serverCount; i++)
+            if (g_servers[i].equalsIgnoreCase(name)) { s_memIp[i] = ip; s_memSeenUnix[i] = seen; }
+    }
     for (JsonObject o : doc["servers"].as<JsonArray>()) {
         const char* name = o["name"] | "";
         for (int i = 0; i < g_serverCount; i++) {
@@ -909,14 +1156,14 @@ static void setServersInternal(const char* const* servers, int count) {
     String was = g_serverCount ? g_server : String();
     String wasFirst = g_serverCount ? g_servers[0] : String();
     struct Slot {
-        String name; int64_t restUntil; uint8_t bad, rate; int64_t lastAsk; Trouble tr;
-        IPAddress ip; bool haveIp; Timer age; bool suspect;
+        String name; int64_t restUntil; uint8_t bad, rate; int64_t lastAsk; bool refused; Trouble tr;
+        IPAddress ip; bool haveIp; Timer age; bool suspect; bool fromMemory; IPAddress memIp; int64_t memSeen;
     };
     static Slot old[NTP_SERVER_SLOTS];
     const int oldCount = g_serverCount;
     for (int i = 0; i < oldCount; i++)
-        old[i] = { g_servers[i], g_restUntil[i], g_badInRow[i], g_rateInRow[i], g_lastAskMs[i], g_trouble[i],
-                   s_slotIp[i], s_slotHaveIp[i], s_slotIpAge[i], s_slotSuspect[i] };
+        old[i] = { g_servers[i], g_restUntil[i], g_badInRow[i], g_rateInRow[i], g_lastAskMs[i], g_refused[i], g_trouble[i],
+                   s_slotIp[i], s_slotHaveIp[i], s_slotIpAge[i], s_slotSuspect[i], s_slotFromMemory[i], s_memIp[i], s_memSeenUnix[i] };
     g_serverCount = 0;
     for (int i = 0; i < count && g_serverCount < NTP_SERVER_SLOTS; i++)
         if (servers[i] && servers[i][0]) g_servers[g_serverCount++] = servers[i];
@@ -935,14 +1182,27 @@ static void setServersInternal(const char* const* servers, int count) {
         if (from >= 0) {
             const Slot& s = old[from];
             kept[from] = true;
-            g_restUntil[j] = s.restUntil; g_badInRow[j] = s.bad; g_rateInRow[j] = s.rate; g_lastAskMs[j] = s.lastAsk;
+            g_restUntil[j] = s.restUntil; g_badInRow[j] = s.bad; g_rateInRow[j] = s.rate; g_lastAskMs[j] = s.lastAsk; g_refused[j] = s.refused;
             g_trouble[j] = s.tr; s_slotIp[j] = s.ip; s_slotHaveIp[j] = s.haveIp; s_slotIpAge[j] = s.age; s_slotSuspect[j] = s.suspect;
+            s_slotFromMemory[j] = s.fromMemory; s_memIp[j] = s.memIp; s_memSeenUnix[j] = s.memSeen;
         } else {
-            g_restUntil[j] = 0; g_badInRow[j] = g_rateInRow[j] = 0; g_lastAskMs[j] = 0;
+            // a kiss-o'-death's wait from before a restart still holds (one taken off the list lost its waits - below)
+            int64_t rate = j < g_serverCount ? ServerWaits::untilMs(waitKey(RATE_WAIT_KEY_PREFIX, j)) : 0;
+            int64_t refused = j < g_serverCount ? ServerWaits::untilMs(waitKey(REFUSED_WAIT_KEY_PREFIX, j)) : 0;
+            g_restUntil[j] = rate > refused ? rate : refused; g_refused[j] = refused > 0;
+            g_badInRow[j] = g_rateInRow[j] = 0; g_lastAskMs[j] = 0;
             g_trouble[j] = Trouble(); s_slotHaveIp[j] = false; s_slotIpAge[j].stop(); s_slotSuspect[j] = false;
+            s_slotFromMemory[j] = false; s_memIp[j] = IPAddress(); s_memSeenUnix[j] = 0;
         }
     }
-    for (int i = 0; i < oldCount; i++) if (!kept[i] && old[i].tr.on) s_troubleDirty = true;   // its mark leaves the file
+    for (int i = 0; i < oldCount; i++) {
+        if (kept[i]) continue;
+        // Taken off the list - the person's decision: its waits and marks go with it (the page: "remove and re-add to
+        // clear" a refusal; 2026-12-14, the waits kept by name would have brought it back with the name)
+        ServerWaits::clear(String(RATE_WAIT_KEY_PREFIX) + old[i].name);
+        ServerWaits::clear(String(REFUSED_WAIT_KEY_PREFIX) + old[i].name);
+        if (old[i].tr.on || old[i].memIp != IPAddress()) s_troubleDirty = true;   // leaves the file
+    }
     if (g_servers[0].equalsIgnoreCase(wasFirst))
         for (int i = 0; i < g_serverCount; i++)
             if (g_servers[i].equalsIgnoreCase(was)) { useServer(i); return; }   // the one in use stays
@@ -969,8 +1229,8 @@ void begin(const char* const* servers, int count, const char* tzPOSIX) {
     loadTimeSeen();
     loadTrouble();
 
-    g_udp.begin(NTP_LOCAL_PORT);
-    CLOCK_LOG("NTP", "Ready — server: %s (%d in the list), tz: %s", g_server.c_str(), g_serverCount, tzPOSIX ? tzPOSIX : "UTC");
+    // (its UDP port opens with the first question - StampedUdp: lwIP is surely up by then)
+    CLOCK_LOGF("NTP", Texts::logTimeServiceReadyServerAndTimeZone, g_server.c_str(), g_serverCount, tzPOSIX ? tzPOSIX : "UTC");
 }
 
 void setServers(const char* const* servers, int count) {
@@ -980,7 +1240,7 @@ void setServers(const char* const* servers, int count) {
     if (g_server != was) {   // removed, or another one first now: the best of the new list at once
         g_waiting = false;
         g_askNow = true;
-        CLOCK_LOG("NTP", "Servers changed - now using %s", g_server.c_str());
+        CLOCK_LOGF("NTP", Texts::logTimeServersChangedNowUsing, g_server.c_str());
     } else if (g_sendPending) {
         g_askNow = true;   // its lookup may have been dropped with the change
     }
@@ -988,12 +1248,12 @@ void setServers(const char* const* servers, int count) {
 
 void testStart(const char* server) {
     NTPLock::Guard guard;
-    if (s_tUdpOpen) { s_tUdp.stop(); s_tUdpOpen = false; }
+    s_tUdp.close();
     s_tServer = server;
     s_tDetail = "";
     s_tSent = 0;
     s_tDns.cancel();
-    if (WiFi.status() != WL_CONNECTED) { s_tState = T_FAIL; s_tDetail = "the clock is not connected to the internet"; return; }
+    if (WiFi.status() != WL_CONNECTED) { s_tState = T_FAIL; s_tDetail = Texts::logClockNotConnectedToInternet; return; }
     s_tState = T_DNS;
     s_tDns.start(server);
 }
@@ -1021,9 +1281,9 @@ void setCountryPool(const char* cc) {
     NTPLock::Guard guard;
     if (memcmp(lc, s_countryPool, 3) == 0) return;
     if (lc[0])
-        DiagnosticLog::record("NTP", Texts::ntpCountryPool, lc);
+        DiagnosticLog::record("NTP", Texts::logTimeCountryPoolSet, lc);
     else
-        DiagnosticLog::record("NTP", Texts::ntpCountryPoolOff);
+        DiagnosticLog::record("NTP", Texts::logTimeCountryPoolCleared);
     memcpy(s_countryPool, lc, 3);
     for (int i = 0; i < g_serverCount; i++)
         if (isGlobalPool(g_servers[i])) s_slotHaveIp[i] = false;   // re-resolve with the new name
@@ -1039,43 +1299,86 @@ void loop() {
     const int64_t now0 = Uptime::ms();
 
     // A silence (or a name without an address) waits for the internet check - nothing asked meanwhile.
-    if (g_netCheck) {
+    if (g_netCheck && g_netCheckForName) {
+        // A name without an address: decided by the names' verdict (2026-12-14)
+        NetHealth::Names v = NetHealth::namesSince(g_netCheckFromMs);
+        if (v != NetHealth::Names::NOT_DECIDED) {
+            g_netCheck = false;
+            if (v != NetHealth::Names::WORK) nameServiceDown(v == NetHealth::Names::UNKNOWN);
+            else if (g_netDownSaid) {   // it was the internet: back now - the same server, as if nothing happened
+                DiagnosticLog::record("NTP", Texts::logInternetAnswersAgainAskingTimeNow);
+                s_dnsPause.stop();
+                g_failedRetryMs = 0;
+                g_askNow = true;
+            } else {
+                troubleWith(g_cur, g_netCheckWhy, -1);   // other names work: this name's fault
+            }
+        } else if (NetHealth::checkedDownSince(g_netCheckFromMs)) {
+            if (!g_netDownSaid) {
+                g_netDownSaid = true;
+                DiagnosticLog::record("NTP", Texts::logTimeServerNotBlamedInternetDown, g_server.c_str(), g_netCheckWhy);
+            }
+            NetHealth::probeWanted();   // watched - at most once a minute - until the internet (and the names) answer
+        }
+    } else if (g_netCheck) {
         if (NetHealth::heardSince(g_netCheckFromMs)) {
             g_netCheck = false;
             if (g_netDownSaid) {   // it was the internet: nobody to blame - the same server, now, as if nothing happened
-                DiagnosticLog::record("NTP", Texts::ntpInternetBack);
+                DiagnosticLog::record("NTP", Texts::logInternetAnswersAgainAskingTimeNow);
                 g_lastAskMs[g_cur] = 0;   // its question never reached it
                 s_dnsPause.stop();        // a failed lookup's pause was for the outage too
                 g_failedRetryMs = 0;
                 g_askNow = true;
+            } else if (s_slotFromMemory[g_cur]) {
+                forgetRemembered(g_cur);   // a remembered address silent with the internet there: not the server's any more
             } else {
                 troubleWith(g_cur, g_netCheckWhy, -1);   // the internet is there: the server's fault
             }
         } else if (NetHealth::checkedDownSince(g_netCheckFromMs)) {
             if (!g_netDownSaid) {
                 g_netDownSaid = true;
-                DiagnosticLog::record("NTP", Texts::ntpNotBlamed, g_server.c_str(), g_netCheckWhy);
+                DiagnosticLog::record("NTP", Texts::logTimeServerNotBlamedInternetDown, g_server.c_str(), g_netCheckWhy);
             }
             NetHealth::probeWanted();   // watched - at most once a minute - until something answers
         }
     }
 
+    // Names work again after "names don't work" was said (NetHealth's recheck found it): the question that waited for
+    // them goes now, as when the internet comes back - a synced clock would otherwise wait for its next regular one
+    // (2026-12-14, drill names_down: 3 min after names were back, still nothing asked)
+    if (g_waitingForNames && !g_netCheck && !NetHealth::namesDown()) {
+        g_waitingForNames = false;
+        g_namesDownSaid = false;
+        DiagnosticLog::record("NTP", Texts::logNamesWorkAgainAskingTimeNow);
+        s_dnsPause.stop();
+        g_failedRetryMs = 0;
+        g_askNow = true;
+    }
+
     // Replies (non-blocking): only one from the address asked, answering THIS question
-    // (checkReply()); anything else is dropped and the wait goes on.
-    while (g_waiting) {
-        int cb = g_udp.parsePacket();
-        if (cb <= 0) break;
-        int64_t gotAt = Uptime::ms();
-        if (cb < NTP_PACKET_SIZE || g_udp.remoteIP() != g_sentTo) {
-            CLOCK_LOGF("NTP", Texts::ntpDroppedPacket, g_udp.remoteIP().toString().c_str(), cb);
+    // (checkReply()); anything else is dropped and the wait goes on. Each with the moment it
+    // arrived (StampedUdp) - not when this pass got to it.
+    StampedUdp::Packet pk;
+    while (g_waiting && g_udp.next(pk)) {
+        const int64_t gotAt = pk.atMs;
+        if (pk.len < NTP_PACKET_SIZE || pk.from != g_sentTo) {
+            CLOCK_LOGF("NTP", Texts::logTimePacketDroppedNotFromServerAsked, pk.from.toString().c_str(), (int)pk.len);
             continue;
         }
-        g_udp.read(g_packet, NTP_PACKET_SIZE);
+        // Arrived after the wait was over (REPLY_TIMEOUT_MS): the clock had given up on it - also when
+        // a long pass noticed only now. As if it never came: the silence below decides.
+        if (gotAt - g_sentAtMs >= REPLY_TIMEOUT_MS) {
+            CLOCK_LOGF("NTP", Texts::logTimeReplyCameAfterTheWaitNotUsed,
+                      g_server.c_str(), (long long)(gotAt - g_sentAtMs), (long long)REPLY_TIMEOUT_MS);
+            continue;
+        }
+        memcpy(g_packet, pk.data, NTP_PACKET_SIZE);
         int64_t utcMs = 0, roundTrip = -1;
         char kiss[5];
-        String why = checkReply(g_packet, g_sentStamp, g_sentAtMs, gotAt, utcMs, kiss, &roundTrip);
-        if (why.startsWith("not an answer")) {   // a late or repeated one: the real answer may still come
-            CLOCK_LOG("NTP", "Dropped a reply from %s: %s", g_server.c_str(), why.c_str());
+        bool stray;
+        String why = checkReply(g_packet, g_sentStamp, g_sentAtMs, gotAt, utcMs, kiss, stray, &roundTrip);
+        if (stray) {   // a late or repeated one: the real answer may still come
+            CLOCK_LOGF("NTP", Texts::logDroppedReplyFromServerWithReason, g_server.c_str(), why.c_str());
             g_heardFromServer = true;   // it answers - just not this question (not silence)
             NetHealth::heard();
             continue;
@@ -1084,40 +1387,44 @@ void loop() {
         NetHealth::heard();   // whatever it said, the internet is there
         if (kiss[0]) { kissed(kiss); break; }
         if (why.length()) {   // the server answered, but its time can't be used: the next one
-            s_replyStreak.fail("NTP", Texts::ntpReplyStreak, why.c_str());
+            s_replyStreak.fail("NTP", Texts::logTimeServerReplyStreakName, why.c_str());
             troubleWith(g_cur, why.c_str(), -1);
             break;
         }
-        s_replyStreak.ok("NTP", Texts::ntpReplyStreak);
+        s_replyStreak.ok("NTP", Texts::logTimeServerReplyStreakName);
         g_failedRetryMs = 0;
         if (g_rateInRow[g_cur] || g_badInRow[g_cur]) {   // back after a kiss or a rest: said at once
             char was[48];
-            if (g_rateInRow[g_cur]) snprintf(was, sizeof(was), "kiss-o'-death RATE x%u", (unsigned)g_rateInRow[g_cur]);
-            else snprintf(was, sizeof(was), "%u failed question(s)", (unsigned)g_badInRow[g_cur]);
-            DiagnosticLog::record("NTP", Texts::ntpBackAfterRest, g_server.c_str(), was);
+            if (g_rateInRow[g_cur]) snprintf(was, sizeof(was), Texts::logKissOfDeathRateRepeated, (unsigned)g_rateInRow[g_cur]);
+            else snprintf(was, sizeof(was), Texts::logFailedQuestionsCount, (unsigned)g_badInRow[g_cur]);
+            DiagnosticLog::record("NTP", Texts::logTimeServerAnswersAgainAfterRest, g_server.c_str(), was);
         }
         g_badInRow[g_cur] = g_rateInRow[g_cur] = 0;   // it answers: no more backing off from it
         g_restUntil[g_cur] = 0;
+        if (g_refused[g_cur]) g_refused[g_cur] = false;
+        ServerWaits::clear(waitKey(RATE_WAIT_KEY_PREFIX, g_cur));   // its waits are over (kept ones too)
+        ServerWaits::clear(waitKey(REFUSED_WAIT_KEY_PREFIX, g_cur));
         if (!g_isCheck) {
             g_syncWaitMs = SYNC_INTERVAL_MS - (int64_t)(esp_random() % (uint32_t)(SYNC_JITTER_MS + 1));   // the next: 5.5-6 h
-            CLOCK_LOGF("NTP", Texts::ntpNextRegular, (long long)(g_syncWaitMs / 1000));
+            CLOCK_LOGF("NTP", Texts::logTimeNextRegularQuestion, (long long)(g_syncWaitMs / 1000));
         }
         g_isCheck = false;
         g_lastRoundTripMs = roundTrip;
         applySync(gotAt, utcMs);
         goodAnswer(g_cur, gotAt);
+        rememberAddress(g_cur, g_sentTo);
         break;
     }
     if (g_waiting && Uptime::ms() - g_sentAtMs >= REPLY_TIMEOUT_MS) {
-        s_replyStreak.fail("NTP", Texts::ntpReplyStreak, Texts::ntpWhySilent);
+        s_replyStreak.fail("NTP", Texts::logTimeServerReplyStreakName, Texts::logTimeReasonNoAnswer);
         // UDP is unreliable by design - a single lost reply must not stall
         // sync forever. Give up on this attempt so the interval check below
         // can send a fresh request instead of waiting for a packet that may
         // never arrive.
-        CLOCK_LOG("NTP", "No reply within %lldms - abandoning attempt, will retry", (long long)REPLY_TIMEOUT_MS);
+        CLOCK_LOGF("NTP", Texts::logNoTimeReplyWithinWaitAbandoningWillRetry, (long long)REPLY_TIMEOUT_MS);
         g_waiting = false;
-        if (g_heardFromServer) troubleWith(g_cur, Texts::ntpWhyNotOurs, -1);   // not silent - unusable
-        else startNetCheck(Texts::ntpWhySilent);   // the server, or the internet? decided on the check
+        if (g_heardFromServer) troubleWith(g_cur, Texts::logTimeReasonAnsweredNotToQuestion, -1);   // not silent - unusable
+        else startNetCheck(Texts::logTimeReasonNoAnswer);   // the server, or the internet? decided on the check
     }
     serviceTest();
 
@@ -1133,6 +1440,10 @@ void loop() {
     // none sooner than SAME_SERVER_MIN_MS after its last question, none resting.
     int64_t interval = g_failedRetryMs ? g_failedRetryMs : g_syncWaitMs;
     if (!g_haveSync || g_confirming) interval = RETRY_INTERVAL_MS;
+    // No Wi-Fi: nothing asked, and nothing counted as asked - a question due now stays due and goes as soon as
+    // Wi-Fi is back (2026-12-11, a code review: sendPacket() returned after the interval had started again, so
+    // a synced clock whose Wi-Fi was down at that moment waited the whole 5.5-6 h for its next question)
+    if (WiFi.status() != WL_CONNECTED) return;
     if (g_askNow || g_sinceAttempt.idleOrPassed(interval)) {
         int soonest;
         int64_t when;
@@ -1142,13 +1453,13 @@ void loop() {
             g_askNow = true;
             if (!g_allRestingSaid) {
                 g_allRestingSaid = true;
-                if (when == INT64_MAX) DiagnosticLog::record("NTP", Texts::ntpAllRefused);
-                else CLOCK_LOGF("NTP", Texts::ntpAllResting, (long long)((when - now0) / 1000), g_servers[soonest].c_str());
+                if (when == INT64_MAX) DiagnosticLog::record("NTP", Texts::logTimeAllServersRefused);
+                else CLOCK_LOGF("NTP", Texts::logTimeAllServersResting, (long long)((when - now0) / 1000), g_servers[soonest].c_str());
             }
             return;
         }
         if (pick != g_cur) {
-            CLOCK_LOGF("NTP", Texts::ntpNextServer, g_server.c_str(), s_moveWhy[0] ? s_moveWhy : Texts::ntpWhyBestFree, g_servers[pick].c_str());
+            CLOCK_LOGF("NTP", Texts::logTimeServerNextServerTried, g_server.c_str(), s_moveWhy[0] ? s_moveWhy : Texts::logTimeReasonBestOneFree, g_servers[pick].c_str());
             useServer(pick);
         }
         s_moveWhy[0] = 0;
@@ -1166,7 +1477,7 @@ void loop() {
         if (!g_trouble[i].on || now0 < g_trouble[i].nextCheckMs || freeAt(i) > now0) continue;
         g_trouble[i].nextCheckMs = now0 + checkGapMs();
         if (i != g_cur) useServer(i);
-        CLOCK_LOGF("NTP", Texts::ntpDailyCheck, g_server.c_str(), (unsigned)g_trouble[i].goodDays, (unsigned)TROUBLE_GOOD_DAYS);
+        CLOCK_LOGF("NTP", Texts::logTimeServerDailyCheck, g_server.c_str(), (unsigned)g_trouble[i].goodDays, (unsigned)TROUBLE_GOOD_DAYS);
         g_isCheck = true;
         sendPacket();
         if (!g_waiting) g_isCheck = false;   // no address yet: asked at the next one
@@ -1232,10 +1543,17 @@ time_t getLocalEpoch() {
                     lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec);
 }
 
-void forceSync() {
+#ifdef JC_FULL_SIM
+// The simulator's control port only (/ntp-sync): the clock itself asks by its own schedule - the
+// regular question, a new server list, the internet back, a reconnect. Not in the firmware (the
+// audit of 2026-12-01: a trigger nothing on the clock uses is a test back door).
+bool forceSync() {
     NTPLock::Guard guard;
-    if (!g_waiting) g_askNow = true;   // the next server that may be asked - never one asked within SAME_SERVER_MIN_MS
+    if (g_waiting) return false;   // a question is open: its answer is the sync (2026-12-01: said, so a test that
+    g_askNow = true;               // needs a NEW question waits for it - one ignored silently cost a drill 255 s)
+    return true;                   // the next server that may be asked - never one asked within SAME_SERVER_MIN_MS
 }
+#endif
 
 bool isSynced() {
     NTPLock::Guard guard;
@@ -1248,7 +1566,7 @@ int64_t msSinceSync() {
     return g_sinceGood.elapsedMs();
 }
 
-void serviceTimeSeen() {
+void serviceTimeSeen(bool writeNow) {
     int64_t now;
     {
         NTPLock::Guard guard;
@@ -1257,19 +1575,20 @@ void serviceTimeSeen() {
     }
     if (now - s_timeSeenSaved < TIME_SEEN_STEP_SEC) { s_timeSeenWaitMs = 0; return; }
     if (!s_timeSeenWaitMs) s_timeSeenWaitMs = Uptime::ms();
-    if (!DisplayManager::goodMomentToWrite(s_timeSeenWaitMs)) return;
+    if (!writeNow && !DisplayManager::goodMomentToWrite(s_timeSeenWaitMs)) return;
     char line[24];
     snprintf(line, sizeof(line), "%lld\n", (long long)now);
     FileTools::writeTextAtomic(TIME_SEEN_PATH, line);   // failed: logged, tried again in 30 days
     s_timeSeenSaved = now;
     s_timeSeenWaitMs = 0;
-    CLOCK_LOG("NTP", "Latest time seen saved: %lld", (long long)now);
+    CLOCK_LOGF("NTP", Texts::logLatestTimeSeenSaved, (long long)now);
 }
 
-void serviceTroubleFile() {
+void serviceTroubleFile(bool now) {
     if (!s_troubleDirty) { s_troubleWaitMs = 0; return; }
     if (!s_troubleWaitMs) s_troubleWaitMs = Uptime::ms();
-    if (!DisplayManager::goodMomentToWrite(s_troubleWaitMs)) return;
+    if (!now && !DisplayManager::goodMomentToWrite(s_troubleWaitMs)) return;
+    WritesUnderWay::Writing writing;   // s_troubleDirty is cleared below, before the file is written
     JsonDocument doc;
     JsonArray a = doc["servers"].to<JsonArray>();
     {
@@ -1285,9 +1604,18 @@ void serviceTroubleFile() {
             o["good"] = t.goodDays;
             o["lastGood"] = t.lastGoodUnix;
         }
+        JsonArray m = doc["addresses"].to<JsonArray>();
+        for (int i = 0; i < g_serverCount; i++) {
+            if (s_memIp[i] == IPAddress()) continue;
+            JsonObject o = m.add<JsonObject>();
+            o["name"] = g_servers[i];
+            o["ip"] = s_memIp[i].toString();
+            o["seen"] = s_memSeenUnix[i];
+        }
+        if (!m.size()) doc.remove("addresses");
     }
-    if (a.size()) FileTools::writeJsonAtomic(NTP_TROUBLE_PATH, doc);   // failed: logged, written with the next change
-    else if (LittleFS.exists(NTP_TROUBLE_PATH)) LittleFS.remove(NTP_TROUBLE_PATH);
+    if (a.size() || doc["addresses"].is<JsonArray>()) FileTools::writeJsonAtomic(NTP_TROUBLE_PATH, doc);   // failed: logged, written with the next change
+    else if (LittleFS.exists(NTP_TROUBLE_PATH)) FileTools::remove(NTP_TROUBLE_PATH);
     s_troubleWaitMs = 0;
 }
 
@@ -1299,7 +1627,7 @@ int troubleList(TroubleInfo* out, int max) {
         out[n].server   = g_servers[i];
         out[n].why      = g_trouble[i].why;
         out[n].sinceUnix = g_trouble[i].sinceUnix;
-        out[n].refused  = (g_restUntil[i] == INT64_MAX);
+        out[n].refused  = isRefused(i);
         out[n].goodDays = g_trouble[i].goodDays;
         out[n].needDays = out[n].refused ? 0 : TROUBLE_GOOD_DAYS;
         n++;
@@ -1310,9 +1638,23 @@ int troubleList(TroubleInfo* out, int max) {
 bool hasRefusedServer() {
     NTPLock::Guard guard;
     for (int i = 0; i < g_serverCount; i++)
-        if (g_restUntil[i] == INT64_MAX) return true;
+        if (isRefused(i)) return true;
     return false;
 }
 
+
+void writeWaiting() { serviceTimeSeen(true); serviceTroubleFile(true); }
+
+// The same two tests the services make, without writing (serviceTimeSeen(): synced and the saved time is a step old)
+bool writeIsWaiting() {
+    if (s_troubleDirty) return true;
+    int64_t now;
+    {
+        NTPLock::Guard guard;
+        if (!g_haveSync) return false;
+        now = currentUtcMs() / 1000;
+    }
+    return now - s_timeSeenSaved >= TIME_SEEN_STEP_SEC;
+}
 
 } // namespace NTPManager

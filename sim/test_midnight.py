@@ -20,10 +20,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from clock_facts import build_words  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_midnight")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 fails = []
 DATE_SLIDE = re.compile(r"^(\d{1,2}) \S+ (\d{4})$")   # the Gregorian date slide: "21 נובמבר 2026"
 
@@ -37,7 +40,7 @@ def check(what, ok, detail=""):
 def run(name, when, seconds, extra=(), cfg_extra=None):
     """jcsim from `when` for `seconds`: [(datetime shown, text)], what it printed."""
     fs = WORK / name / "fs"
-    shutil.rmtree(WORK / name, ignore_errors=True)
+    web_files.remove_tree(WORK / name)
     shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     cfg = json.loads((fs / "config.json").read_text(encoding="utf-8"))
@@ -89,8 +92,13 @@ def main():
     fri = datetime.date(2026, 11, 27)
     midnight = datetime.datetime.combine(fri + datetime.timedelta(days=1), datetime.time())
     rows, _ = run("shabbat", "%s 23:56:00" % fri, 480, ["--instant-boot"])
+    candles_before = [(t, s) for t, s in rows if t < midnight and "Candles" in s]
     candles_after = [(t, s) for t, s in rows if t >= midnight and "Candles" in s]
     havdala_after = [(t, s) for t, s in rows if t >= midnight and "Havdala" in s]
+    # its absence after 00:00 means something only if these words find it before (2026-12-13: else a
+    # wording or language change made the check pass by finding nothing anywhere)
+    check("Friday's candle lighting shown before 00:00 (what the next check looks for)", bool(candles_before),
+          [s for _, s in rows if _ < midnight][:6])
     check("Friday's candle lighting not shown after 00:00", not candles_after, candles_after[:2])
     check("Shabbat's Havdalah shown after 00:00", bool(havdala_after), [s for _, s in rows if _ >= midnight][:6])
 
@@ -100,7 +108,7 @@ def main():
     midnight = datetime.datetime.combine(nxt, datetime.time())
     rows, said = run("download", "%s 23:59:10" % day, 300, ["--timing", "wifi=1000,ntp=500,main#1=70000,zmanim=1000", "--verbose"])
     words = build_words(EXE, lambda name: check("the clock lists its words for %s (Texts.h)" % name, False))
-    urls = [u for (u,) in words.values("calFetching", said)]   # the clock's own words, asked of it
+    urls = [u for (u,) in words.values("logCalendarFetchConditionsMetRequesting", said)]   # the clock's own words, asked of it
     asked = [m.group(1) for m in (re.search(r"start=(\d{4}-\d\d-\d\d)", u) for u in urls) if m]
     check("the download was asked before midnight (start=%s)" % (asked[:1] or ["?"])[0], bool(asked) and asked[0] == day.isoformat(), asked[:2])
     shown = dates_shown(rows)

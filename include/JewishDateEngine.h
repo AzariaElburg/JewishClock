@@ -8,6 +8,9 @@ struct HebrewDate {
     int year;   // 0 for repeating/unknown
     int month;  // 1-13 (1=Tishrei, 6=Adar, 7=Nissan, 13=Adar II)
     int day;    // 1-30
+    // Month 6 given as Adar I by name, its year unknown (year 0): a leap year's first Adar - not a
+    // common year's Adar, which a birthday follows to Adar II (2026-12-12). With a year, the year says it.
+    bool adarA = false;
 };
 
 struct GregorianDate {
@@ -33,6 +36,8 @@ public:
     // Formatting (Pure)
     static void formatHebrewDate(const HebrewDate& h, char* buf, size_t len, bool includeYear = true);
     static String formatHebrewDate(const HebrewDate& h, bool includeYear = true);
+    // "ל׳ אדר א׳" - a day and month without a year; adarA: month 6 is a leap year's first Adar
+    static String formatHebrewDayMonth(int day, int month, bool adarA);
     static void numToGematria(int n, char* buf, size_t len);
     static void yearToGematria(int year, char* buf, size_t len);   // without the thousands, as shown on the clock
 
@@ -60,7 +65,12 @@ public:
     // and the source link. "original" may have year <= 0 (unknown year); the
     // functions degrade gracefully in that case, see .cpp comments.
     static HebrewDate resolveBirthdayOrAnniversary(int targetYear, const HebrewDate& original);
-    static HebrewDate resolveYahrzeit(int targetYear, const HebrewDate& original);
+    // inAdarB: a yahrzeit from a common year's Adar (or a plain Adar without a year) in a leap year goes to
+    // Adar II - the Shulchan Aruch's ruling, the Sephardi custom; false = Adar I, the Rema's, the Ashkenazi
+    // custom and Hebcal's (OC 568:7; Peninei Halakha Zemanim 14:3). Some keep both: the caller asks for each.
+    static HebrewDate resolveYahrzeit(int targetYear, const HebrewDate& original, bool inAdarB = false);
+    // True when the custom decides it: such a yahrzeit, in a leap target year (both answers differ).
+    static bool adarYahrzeitByCustom(int targetYear, const HebrewDate& original);
 
 private:
     static long hebrewElapsedDays(int y);

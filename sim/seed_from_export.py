@@ -25,6 +25,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "sim"))
 import start_clock as sc   # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
 
 FAMILY = sc.SIM / "family"
 HOME = "http://127.0.0.1:%d" % sc.CLOCKS["family"]["home"]
@@ -161,7 +163,7 @@ def main():
     sc.start("family", fresh=True, build=False)
     import_both(xlsx)
     new = FAMILY / "seed.new"
-    shutil.rmtree(new, ignore_errors=True)
+    web_files.remove_tree(new)
     n, pics, custom = read_back(new)
     (new / "FROM.txt").write_text("From the Excel export %s, imported %s on %s (sim/seed_from_export.py)\n" % (
         xlsx.name, datetime.datetime.now().strftime("%Y-%m-%d %H:%M"), sc.family_version()), encoding="utf-8")

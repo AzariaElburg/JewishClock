@@ -1,20 +1,11 @@
 #include "NTPLock.h"
 
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
+#include "TimedLock.h"
 
 namespace {
-SemaphoreHandle_t s_mutex = nullptr;
+TimedLock s_lock("NTP");   // a long wait or hold is logged, naming both sides (TimedLock.h)
 }
 
-void NTPLock::begin() {
-    s_mutex = xSemaphoreCreateMutex();
-}
-
-void NTPLock::take() {
-    if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
-}
-
-void NTPLock::give() {
-    if (s_mutex) xSemaphoreGive(s_mutex);
-}
+void NTPLock::begin() { s_lock.begin(); }
+void NTPLock::take(const char* site, int line) { s_lock.take(site, line); }
+void NTPLock::give() { s_lock.give(); }

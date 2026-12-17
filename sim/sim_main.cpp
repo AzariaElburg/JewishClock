@@ -43,7 +43,9 @@
 #include <chrono>
 #include <filesystem>
 #include "Config.h"
+#include "NetHealth.h"
 #include "Storage.h"
+#include "Problems.h"
 #include "Display.h"
 #include "Calendar.h"
 #include "MessageAggregator.h"
@@ -57,6 +59,8 @@
 #include "Texts.h"
 
 namespace stdfs = std::filesystem;
+// sim_win.cpp: replaces a file even while the viewer reads it (a refused one: that frame skipped, the next comes)
+bool simRenameReplace(const std::string& from, const std::string& to, std::string& err);
 
 static AppConfig g_cfg;
 static EventList g_events;
@@ -90,9 +94,8 @@ static bool writeBmp(const std::string& path, const uint16_t* fb) {
     if (!f) return false;
     fwrite(out.data(), 1, out.size(), f);
     fclose(f);
-    std::error_code ec;
-    stdfs::rename(tmp, path, ec);
-    return !ec;
+    std::string err;
+    return simRenameReplace(tmp, path, err);
 }
 
 // Reads a 24-bit BMP written by writeBmp() or the clock's screenshot into
@@ -211,6 +214,7 @@ static void loopLikeTheClock() {    // src/main.cpp loop(), minus hardware
     bool showOverlay = (millis() < MessageAggregator::BOOT_OVERLAY_MS) || (!hasTime && WiFiManager::isApActive());
     if (g_demoAtMs >= 0 && (long)millis() >= g_demoAtMs) { MessageAggregator::requestDemo(true); g_demoAtMs = -1; }
     Calendar::update(g_cfg, g_events);
+    NetHealth::loop(WiFiManager::offlineForMs() == 0 && WiFiManager::connectedSlot() >= 0);   // as src/main.cpp
     Sim::waitForTasks();             // the download task is idle, or asleep until its answer is due
     MessageAggregator::loop(g_cfg, showOverlay);
     DisplayManager::setScrollSpeed(g_cfg.scrollSpeed);   // night-mode factor not simulated
@@ -220,7 +224,9 @@ static void loopLikeTheClock() {    // src/main.cpp loop(), minus hardware
         g_lastMessageId = msgId;
     }
     DisplayManager::update(g_cfg);
+    DisplayManager::retryPassingFailures();   // as main.cpp
     Storage::loop(g_cfg);
+    Problems::loop();   // as main.cpp (its file: in this simulator's memory flash)
     NTPManager::endPass();
     Sim::advanceMillis(STEP_MS);
 }
@@ -239,9 +245,11 @@ static time_t parseLocalTime(const std::string& s, bool utc) {
 }
 
 extern "C" __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned int);   // windows.h clashes with the stubs
+void simInstallCrashReport(const char* threadName);   // sim_win.cpp: a crash says where (stack)
 
 int main(int argc, char** argv) {
     SetConsoleOutputCP(65001);   // the log is UTF-8 (Hebrew): without this a console shows it as code page 437
+    simInstallCrashReport("main");
     std::string fsDir = "sim_fs", outDir = "sim_out", when, cacheDir, matchDir;
     double seconds = 90, speed = 1; bool live = false, utc = false, printEpoch = false; long long epoch = -1;
     uint32_t seed = 0; bool seedGiven = false;
@@ -318,6 +326,7 @@ int main(int argc, char** argv) {
     Sim::startTiming(seed);
     Sim::fsRoot = fsDir;
     Sim::httpCacheDir = cacheDir.empty() ? fsDir + "/../http_cache" : cacheDir;
+    Sim::urlIsNetCheck = [](const std::string& url) { return url == CONNECTIVITY_CHECK_URL; };   // answered here (sim_platform.cpp)
     std::error_code ec;
     stdfs::create_directories(outDir, ec);
 
@@ -364,7 +373,8 @@ int main(int argc, char** argv) {
                 if (t) {
                     std::string line = localStamp() + "\n" + elementsText(DisplayManager::getCurrentMessageElements()) + "\n";
                     fwrite(line.data(), 1, line.size(), t); fclose(t);
-                    stdfs::rename(outDir + "/latest.txt.tmp", outDir + "/latest.txt", ec);
+                    std::string err;
+                    simRenameReplace(outDir + "/latest.txt.tmp", outDir + "/latest.txt", err);
                 }
             }
             double simElapsed = (millis() - simStart) / 1000.0;

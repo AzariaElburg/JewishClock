@@ -19,6 +19,7 @@ Package format (all integers little-endian, crc32 = zlib.crc32):
   including JCEND! - made with the private key (utils/update_key.py); the clock checks it
   with the public key in its firmware (include/UpdateKey.h) and installs nothing without it.
 """
+import os
 import re
 import struct
 import sys
@@ -49,6 +50,11 @@ def main():
     if not m:
         sys.exit("Version marker not found in firmware.bin - is it a current build?")
     version = m.group(1).decode()
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import secret_guard   # simulator-only secrets never in a package (the user, 2026-11-28)
+    bad = secret_guard.firmware_hits(fw)
+    if bad:
+        sys.exit(f"firmware.bin holds simulator-only {', '.join(bad)} - NOT packed (scripts/secret_guard.py).")
 
     # A failed `pio run` leaves the previous firmware.bin in place - never
     # package that stale file by mistake: no firmware source may be newer.
@@ -56,6 +62,11 @@ def main():
     sources = [p for d in ("src", "include", "lib", "scripts") for p in (ROOT / d).rglob("*") if p.is_file()]
     sources.append(ROOT / "pioarduino.ini")
     newer = [p for p in sources if p.stat().st_mtime > built]
+    # In a test run (sim/run_all_tests.py pins JC_VERSION for all its builds): firmware.bin carrying exactly the
+    # run's version IS the run's build - a source edited since (an edit while the run goes on, 2026-11-30) isn't
+    # in it and isn't meant to be. Outside a test run: the file-date check as always.
+    if newer and os.environ.get("JC_VERSION") and version == os.environ["JC_VERSION"]:
+        newer = []
     if newer:
         sys.exit(f"firmware.bin ({version}) is older than {newer[0].relative_to(ROOT)} - the last build "
                  f"probably failed. Run `pio run -c pioarduino.ini` again and check it says [SUCCESS].")

@@ -36,10 +36,12 @@ sys.path.insert(0, str(ROOT / "utils"))
 sys.path.insert(0, str(ROOT / "sim"))
 import web_files                      # noqa: E402
 from sim_ports import ports, no_real_feed   # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 MANUAL = ROOT / "Data" / "manual.html"
 WORK = Path("C:/pio3/jc_clean/sim/work/manual_shots")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcclock.exe")
+EXE = CLOCK_EXE
 RED = "e => { e.style.outline = '4px solid #e00000'; e.style.outlineOffset = '3px'; e.style.borderRadius = '6px'; }"
 UNRED = "e => { e.style.outline = ''; e.style.outlineOffset = ''; }"
 HOME, AP, CTL = ports("manual")
@@ -158,7 +160,7 @@ def page_words(pg):
 
 
 def check_names(pg):
-    """The manual's <span class="ui"> names against the page. Returns the ones not found."""
+    """The manual's <span class="ui"> names against the page. Returns (the ones not found, the other problems)."""
     html = re.sub(r"<!--.*?-->", "", MANUAL.read_text(encoding="utf-8"), flags=re.S)   # not the comments (their pictures, notes)
     names = sorted(set(re.sub(r"&amp;", "&", re.sub(r"<[^>]+>", "", n)).strip()
                        for n in re.findall(r'<span class="ui">(.*?)</span>', html, re.S)))
@@ -185,7 +187,7 @@ def check_names(pg):
                 problems.append("data-tunable %s: link %r, the clock says %r" % (m.group(1), m.group(3), v))
         elif not isinstance(v, (int, float)):
             problems.append("data-tunable %s: not a number the clock serves" % m.group(1))
-    if not re.search(r"\d+(?:\.\d+){3}", texts.get("setupLine", "")):
+    if not re.search(r"\d+(?:\.\d+){3}", texts.get("screenSetupJoinWifiAndOpenAddress", "")):
         problems.append("data-apaddr: the clock's setupLine holds no address")
     # no number of the clock's typed into the text by hand: the words of a notice's days, "3 minutes", ...
     for m in re.finditer(r"\b(\d+|three|four|five|six|seven|ten|twenty)\s+(days?|minutes?|hours?|weeks?)\b", re.sub(r"<[^>]+>", " ", html), re.I):
@@ -198,7 +200,7 @@ def check_names(pg):
         if key in blob.replace("…", "...") or key in src.replace("…", "...") or key in src.replace("&amp;", "&"):
             continue
         missing.append(n)
-    return missing
+    return missing, problems
 
 
 def shots(pg, only=None):
@@ -265,11 +267,13 @@ def shots(pg, only=None):
     shot_el("wifi", grp("Wi-Fi"), pg.locator("button", has_text=re.compile("^Save Wi-Fi$")).first)
     shot_el("backup", grp("Export"), grp("Export").locator("button", has_text=re.compile("^Export$")))
     shot_el("software", grp("Clock software"), pg.locator('a[href="/update.html"]'))
-    # the time servers: the rows of Advanced
+    # the time servers: their heading and rows in Advanced - the whole block in view (2026-12-12: the heading added
+    # above them pushed the last row past the window's edge, and the picture came out a blank strip)
     rows = pg.locator(".ntp-row")
-    rows.first.scroll_into_view_if_needed()
+    head = pg.locator(".subcluster:has(#ntp-list) .subhead")
+    head.evaluate("e => e.scrollIntoView({block: 'center'})")
     pg.evaluate(MASK_JS, city)
-    a, z = rows.first.bounding_box(), rows.last.bounding_box()
+    a, z = head.bounding_box(), rows.last.bounding_box()
     pg.evaluate("document.querySelectorAll('.settings-head').forEach(e => e.style.visibility = 'hidden')")
     out["ntp"] = small_png(pg.screenshot(clip={"x": a["x"] - 10, "y": a["y"] - 6, "width": a["width"] + 20, "height": z["y"] + z["height"] - a["y"] + 14}))
     pg.evaluate("document.querySelectorAll('.settings-head').forEach(e => e.style.visibility = '')")
@@ -327,6 +331,7 @@ def main():
     ap.add_argument("--save-dir", help="also keep the pictures as files here")
     a = ap.parse_args()
     p = start_clock()
+    failed = False
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
@@ -334,8 +339,9 @@ def main():
             pg = b.new_page(viewport={"width": 1100, "height": 1300}, device_scale_factor=1)
             pg.goto(BASE + "/")
             pg.wait_for_timeout(2500)
-            missing = check_names(pg)
+            missing, problems = check_names(pg)
             print("names in the manual not found on the page:", missing or "none")
+            failed = bool(missing or problems)   # a fail, not only printed (2026-12-12: typed numbers went unnoticed for days)
             if not a.check:
                 png = shots(pg)
                 if a.save_dir:
@@ -348,6 +354,8 @@ def main():
             b.close()
     finally:
         stop_clock(p)
+    if failed:
+        sys.exit("MANUAL CHECK FAILED - see the problems above")
 
 
 if __name__ == "__main__":

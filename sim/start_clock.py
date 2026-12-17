@@ -15,7 +15,8 @@ family - exactly the build the parents' clock runs (sim/family_version.txt, the
 dev    - the working version: today's code (--build rebuilds it first), Data/.
          Every start is like flashing it over USB: the working build and page
          files go in, its settings, events, pictures and log stay.
-         Web http://127.0.0.1:8080 (8081, control 8090). Named "JewishClockWork"
+         Web http://localhost - and from the home network this PC's address,
+         no port (its own Wi-Fi 8081, control 8090). Named "JewishClockWork"
          (browser tab, page, start screen), the family clock keeps their name.
 
 Each keeps its flash and state between starts (C:/pio3/jc_clean/sim/<name>/clock);
@@ -46,6 +47,7 @@ TITLES = {"family": "Released", "dev": "Work"}   # first word of each clock's wi
 DEV_NAME = "JewishClockWork"   # the dev clock's name (start()); shown "Jewish Clock Work"
 sys.path.insert(0, str(ROOT / "utils"))
 import web_files  # noqa: E402
+import local_dirs  # noqa: E402,F401 - sets JC_VERSIONS: where an updating clock finds the new version's program
 
 
 def rmtree(d):
@@ -75,6 +77,19 @@ def listening(port):
         return True
     except OSError:
         return False
+
+
+def home_network_address():
+    """This PC's address on the network it reaches the internet through (no packet is sent: a UDP socket
+    only picks the route)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("192.0.2.1", 9))   # TEST-NET-1: never answered, only routed
+        return s.getsockname()[0]
+    except OSError:
+        return "(no home network)"
+    finally:
+        s.close()
 
 
 def stop(name):
@@ -118,7 +133,7 @@ def tag_data(version, dest):
 
 def make_fs(name, fs):
     tmp = SIM / name / "staging"
-    shutil.rmtree(tmp, ignore_errors=True)
+    web_files.remove_tree(tmp)
     tmp.mkdir(parents=True)
     if name == "family":
         data, seed = tag_data(family_version(), tmp), SIM / "family" / "seed"
@@ -130,7 +145,7 @@ def make_fs(name, fs):
     for d in ("images", "custom"):
         if (seed / d).is_dir():
             shutil.copytree(seed / d, fs / d, dirs_exist_ok=True)
-    shutil.rmtree(tmp, ignore_errors=True)
+    web_files.remove_tree(tmp)
 
 
 def update_page(fs):
@@ -144,7 +159,7 @@ def update_page(fs):
             continue
         (fs / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, fs / rel)
-    shutil.rmtree(tmp, ignore_errors=True)
+    web_files.remove_tree(tmp)
 
 
 def start(name, fresh, build):
@@ -198,13 +213,16 @@ def start(name, fresh, build):
     # and its supervisor, kept across the clock's restarts; their output shows
     # there (not in run.log). JC_TITLE: the title (sim_clock_main.cpp).
     host = subprocess.Popen(["conhost.exe", str(exe), "--fs", str(d / "fs"), "--state", str(d / "state"), "--verbose",
-                      "--home-port", str(p["home"]), "--ap-port", str(p["ap"]), "--control-port", str(p["ctl"])],
+                      "--home-port", str(p["home"]), "--ap-port", str(p["ap"]), "--control-port", str(p["ctl"])]
+                     + (["--work-clock"] if name == "dev" else []),
                      cwd=str(d), env=dict(os.environ, JC_TITLE=TITLES[name]),
                      creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
     for _ in range(60):
         try:
             s = json.loads(urllib.request.urlopen("http://127.0.0.1:%d/api/status" % p["home"], timeout=3).read())
             print("%s clock up: version %s, http://127.0.0.1:%d" % (name, s.get("firmware"), p["home"]))
+            if name == "dev":
+                print("  from the home network: http://%s" % home_network_address())
             # Builds from before 2026-11-07 (the family's) don't title their
             # window themselves: titled from here (the window outlives their restarts).
             set_window_title(host.pid, "%s v%s - 127.0.0.1:%d" % (TITLES[name], s.get("firmware"), p["home"]))

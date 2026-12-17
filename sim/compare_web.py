@@ -66,15 +66,58 @@ def unpacked(headers, body):
 def shape(v):
     if isinstance(v, dict):
         return {k: shape(x) for k, x in v.items()}
-    if isinstance(v, list):
-        return [shape(v[0])] if v else []
+    if isinstance(v, list):   # every element's shape, merged - not the first's only (2026-12-13: a field only
+        out = None            # later rows had, or a first row without an optional one, went unseen)
+        for x in v:
+            out = merged(out, shape(x))
+        return [out] if v else []
     return type(v).__name__.replace("int", "number").replace("float", "number")
+
+
+def merged(a, b):
+    """Two shapes as one: a dict's keys from either, kinds that differ as "kind|kind"."""
+    if a is None:
+        return b
+    if isinstance(a, dict) and isinstance(b, dict):
+        return {k: merged(a.get(k), b.get(k)) if k in a and k in b else (a.get(k) if k in a else b.get(k)) for k in a.keys() | b.keys()}
+    if isinstance(a, list) and isinstance(b, list):
+        return [merged(a[0] if a else None, b[0] if b else None)] if (a or b) else []
+    if a == b:
+        return a
+    if not (isinstance(a, str) and isinstance(b, str)):   # a record next to a plain value (null): the record's shape
+        return a if isinstance(a, (dict, list)) else b
+    return "|".join(sorted(set(str(a).split("|")) | set(str(b).split("|"))))
+
+
+# Fields only the real chip can fill (each why) - not a stand-in's fault when the simulator lacks them
+CLOCK_ONLY = {".stackFreeMin": "each task's least free stack: FreeRTOS on the chip; the simulator has none (WebUI.cpp)",
+              # removed on purpose (2026-11-28): the page password before Access.h - never usable, no switch anywhere;
+              # the next recording at the parents' (2.3.0 on) no longer has them - drop these two then
+              ".pwd": "removed 2026-11-28 (Access.h replaced it)", ".pwdEnabled": "removed 2026-11-28 (Access.h replaced it)"}
+
+
+def unreadable(v, path=""):
+    """Text values with characters no reader should get (control characters but tab/newline, the
+    replacement character): the simulator's answers must be as readable as the clock's (the user,
+    2026-11-28 - a field may be missing, never garbled)."""
+    out = []
+    if isinstance(v, dict):
+        for k, x in v.items():
+            out += unreadable(x, path + "." + k)
+    elif isinstance(v, list):
+        for i, x in enumerate(v[:50]):
+            out += unreadable(x, "%s[%d]" % (path, i))
+    elif isinstance(v, str) and any((ord(c) < 32 and c not in "\t\n\r") or c == "�" or 0x7f <= ord(c) < 0xa0 for c in v):
+        out.append("%s: unreadable characters %r" % (path, v[:60]))
+    return out
 
 
 def diff_shape(a, b, path=""):
     out = []
     if isinstance(a, dict) and isinstance(b, dict):
         for k in a.keys() - b.keys():
+            if path + "." + k in CLOCK_ONLY or (path in CLOCK_ONLY):
+                continue
             out.append("%s.%s only on the clock" % (path, k))
         for k in b.keys() - a.keys():
             out.append("%s.%s only in the simulator" % (path, k))
@@ -83,7 +126,7 @@ def diff_shape(a, b, path=""):
     elif isinstance(a, list) and isinstance(b, list):
         if a and b:
             out += diff_shape(a[0], b[0], path + "[]")
-    elif a != b and not ({a, b} <= {"number", "NoneType"}):
+    elif a != b and not (set(str(a).split("|")) | set(str(b).split("|")) <= {"number", "NoneType"}):
         out.append("%s: %s on the clock, %s in the simulator" % (path, a, b))
     return out
 
@@ -122,27 +165,39 @@ def main():
     from sim_ports import urls
     ap.add_argument("--sim", default=urls("simulator_validity")[0])
     # The newest recording - a reference folder may hold other things only (e.g. a boot log).
-    ap.add_argument("--ref", default=str(sorted(p.parent for p in (ROOT / "reference").glob("*/web/index.json"))[-1]))
+    ap.add_argument("--ref", default=None)
     # Already-staged filesystem directory: compare page files against what was actually staged, not a
     # fresh re-generation from Data/ that may differ when Data/ changes after staging (run_all_tests.py).
     ap.add_argument("--staged-fs", default=None)
     args = ap.parse_args()
-    ref = Path(args.ref)
-    rec = json.loads((ref / "index.json").read_text(encoding="utf-8"))
+    # The newest recording, and from the older ones every request it lacks (the user, 2026-11-28: one
+    # combined copy - 2026-11-20's held /api/events and a nonsense path under it, the route-prefix gotcha).
+    # --ref DIR: that one alone.
+    refs = [Path(args.ref)] if args.ref else sorted((p.parent for p in (ROOT / "reference").glob("*/web/index.json")), reverse=True)
+    rec, have = [], set()
+    for r in refs:
+        for m in json.loads((r / "index.json").read_text(encoding="utf-8")):
+            k = (m.get("method"), m.get("path"), m.get("accept"), m.get("via"))
+            if k not in have:
+                have.add(k)
+                rec.append(dict(m, _ref=r))
+    print("recordings: %s" % ", ".join("%s (%d)" % (r.parent.name, sum(1 for m in rec if m["_ref"] == r)) for r in refs))
     posts = dict(__import__("record_clock_web").POSTS)
     current = current_page_files(args.staged_fs)
     ok = bad = 0
+    unrecorded, no_body = [], []   # said in the result, not passed over (2026-11-28 sweep)
     for m in rec:
         if "error" in m:
+            unrecorded.append("%s %s" % (m.get("method", "?"), m.get("path", "?")))
             continue
         name = m["path"].strip("/").replace("/", "_").replace("?", "__").replace("&", "_").replace("=", "-") or "root"
         browser = m.get("via") == "browser"
         if m["method"] == "POST":
             m["_data"] = posts.get(m["path"]) or b""
-            body_file = ref / "bodies" / ("POST_%s.bin" % name)
+            body_file = m["_ref"] / "bodies" / ("POST_%s.bin" % name)
         elif browser:
             m["_headers"] = {"Accept-Encoding": "gzip, deflate"}
-            body_file = ref / "bodies" / ("GET_%s_browser.bin" % name)
+            body_file = m["_ref"] / "bodies" / ("GET_%s_browser.bin" % name)
             if m.get("accept") == "browser+If-None-Match":
                 m["_headers"]["If-None-Match"] = m["headers"].get("etag", "")
                 body_file = None
@@ -153,7 +208,7 @@ def main():
                 m["_headers"]["If-None-Match"] = m["headers"].get("ETag", "")
                 body_file = None
             else:
-                body_file = ref / "bodies" / ("GET_%s_%s.bin" % (name, acc))
+                body_file = m["_ref"] / "bodies" / ("GET_%s_%s.bin" % (name, acc))
         status, headers, body = fetch(args.sim, m)
         problems = []
         if m["path"] in SKIP_SINCE_RECORDING:
@@ -199,6 +254,8 @@ def main():
         for k in fixed:
             if hs.get(k) != hc.get(k):
                 problems.append("%s: %r, clock %r" % (k, hs.get(k), hc.get(k)))
+        if body_file and not body_file.exists():
+            no_body.append(m["path"])
         if body_file and body_file.exists() and m["path"] in CHANGED_SINCE_RECORDING:
             print("      (body not compared - changed on purpose: %s)" % CHANGED_SINCE_RECORDING[m["path"]])
         elif body_file and body_file.exists() and not any(m["path"].startswith(p) for p in MOMENT_BODIES):
@@ -214,6 +271,7 @@ def main():
                     if added:
                         print("NEW  %s %s: %s" % (m["method"], m["path"], ", ".join(x.split(" ")[0] for x in added)))
                     problems += [x for x in d if x not in added][:8]
+                    problems += unreadable(json.loads(body))[:4]   # the simulator's own text: as readable as the clock's
                 except ValueError as e:
                     problems.append("JSON: %s" % e)
             elif body != want:
@@ -226,7 +284,14 @@ def main():
                 print("     ", p)
         else:
             ok += 1
-    print("== %d same, %d different ==" % (ok, bad))
+    if unrecorded:
+        print("NOT RECORDED (the recording failed there - not compared): %s" % ", ".join(unrecorded))
+    if no_body:
+        print("NO BODY RECORDED (headers compared, body not): %s" % ", ".join(no_body))
+    if ok + bad == 0:   # an empty or unreadable recording compares nothing - that is no "0 different"
+        print("== nothing compared - the recording has no usable answers ==")
+        sys.exit(1)
+    print("== %d same, %d different, %d not recorded ==" % (ok, bad, len(unrecorded)))
     sys.exit(1 if bad else 0)
 
 

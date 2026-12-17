@@ -44,6 +44,7 @@ public:
 private:
     std::shared_ptr<FILE> fp_;
     bool isDir_ = false;
+    size_t written_ = 0;   // bytes written since opened: its close costs the flash's time for them (Sim::espDelay)
     std::string clockPath_, pcPath_;
     std::shared_ptr<std::vector<std::string>> entries_;
     std::shared_ptr<size_t> nextEntry_;

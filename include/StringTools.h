@@ -83,6 +83,24 @@ namespace StringTools {
     template <size_t N>
     inline bool utf8Copy(char (&dst)[N], const char* src) { return utf8Cut(dst, N, src ? src : "", N - 1); }
 
+    // The next letter of a UTF-8 text, p moved past it. A letter cut short (its next byte not a
+    // continuation - the text's end among them) or one this font has no room for (4 bytes) gives
+    // U+FFFD and moves past only what belongs to it: never past the text's end (2026-12-11, a code
+    // review: two copies of the decoder read past the NUL after a cut letter). The screen and the
+    // measuring both use this one.
+    inline uint32_t nextCodepoint(const uint8_t*& p) {
+        uint8_t b = *p++;
+        if (b < 0x80) return b;
+        int more = (b & 0xE0) == 0xC0 ? 1 : (b & 0xF0) == 0xE0 ? 2 : 0;
+        if (!more) return 0xFFFD;
+        uint32_t cp = b & (more == 1 ? 0x1F : 0x0F);
+        for (int i = 0; i < more; i++) {
+            if ((*p & 0xC0) != 0x80) return 0xFFFD;   // cut short (a NUL too): stop before it
+            cp = (cp << 6) | (*p++ & 0x3F);
+        }
+        return cp;
+    }
+
     // Helper for formatting the project name for display
     inline String formatProjectName(const char* raw) {
         return formatCamelCase(normalize(String(raw)));
@@ -131,8 +149,8 @@ namespace StringTools {
         return String(hours, 1);
     }
 
-    // CLOCK_LOGF's line: "[time] [tag] message", one write
-    inline void clockLogf(const char* tag, const char* fmt, ...) {
+    // CLOCK_LOGF's line: "[time] [tag] message", one write - printf-style, checked (DiagnosticLog.h record())
+    __attribute__((format(printf, 2, 3))) inline void clockLogf(const char* tag, const char* fmt, ...) {
         char msg[400];
         va_list a;
         va_start(a, fmt);

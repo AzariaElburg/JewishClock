@@ -27,7 +27,7 @@ midnight between them could show for up to a second a slide mixing yesterday's d
 | Show windows (`nowLocalSeconds()`) | when a slide may be shown | Same moment. |
 | `MessageAggregator` - slides rebuilt every second | date line, events "today / in N days", candles, status line | Same moment as the calendar in that pass; a date slide shows the new date within a second of 00:00. Test: `test_midnight.py` case 1 (both display modes) and case 2 (Friday night: no candle lighting after 00:00, Havdalah yes). |
 | Events' "days until" (`getTodayAbsolute()`) | Gregorian today | Same moment. |
-| Online update - daily check, night install hour | hour == AUTO_INSTALL_HOUR | An hour window, read once per call - midnight not involved (the hour is 03:00). |
+| Online update - daily check, night install moment | the local day (its moment drawn once per day), then minute >= that moment and before the window's end (AUTO_INSTALL_*) | Read once per call; the window (03:20-04:00) stays inside one day (static_assert) - midnight not involved. |
 | "On the screen for 3 days" counters (failed update, texts too long, update feed missing) | local day number | Count days by the local date: a new day at midnight by design. |
 | Timed log level (`logLevelUntil`) | an end moment (seconds) | A moment, not a date - midnight irrelevant. |
 | Web page answers (`/api/status`, debug time, convert) | today's date for the page | Same moment as the pass running then. |

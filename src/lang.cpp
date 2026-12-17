@@ -34,6 +34,18 @@ static const char* const s_gregorianMonthsNl[12] = {
     "juli", "augustus", "september", "oktober", "november", "december"
 };
 
+static const char* const s_gregorianMonthsShortEn[12] = {
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+};
+static const char* const s_gregorianMonthsShortNl[12] = {
+    "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"
+};
+// Index = month (1 Tishrei ... 13 Adar II); HEBREW_MONTH_LATIN_ADAR_A = a leap year's first Adar
+static const char* const s_hebrewMonthsLatin[HEBREW_MONTH_LATIN_ADAR_A + 1] = {
+    "", "Tishrei", "Cheshvan", "Kislev", "Tevet", "Shevat", "Adar", "Nisan",
+    "Iyar", "Sivan", "Tammuz", "Av", "Elul", "Adar II", "Adar I"
+};
+
 const DisplayStrings STRINGS_EN = {
     /* parasha         */ "Parashat",
     /* candleLighting  */ "Candle lighting",
@@ -65,6 +77,10 @@ const DisplayStrings STRINGS_EN = {
     /* gregorianMonths */ s_gregorianMonthsEn,
     /* prayerSwitchFrom */ s_prayerSwitchFromEn,
     /* prayerSwitchEvening */ s_prayerSwitchEveningEn,
+    /* movedInsteadOf  */ "instead of",
+    /* movedFor        */ "for",
+    /* gregorianMonthsShort */ s_gregorianMonthsShortEn,
+    /* hebrewMonthsLatin */ s_hebrewMonthsLatin,
 };
 
 // ─── Hebrew (UTF-8) ───────────────────────────────────────────────────────────
@@ -101,6 +117,10 @@ const DisplayStrings STRINGS_HE = {
     /* gregorianMonths */ s_gregorianMonthsHe,
     /* prayerSwitchFrom */ s_prayerSwitchFromHe,
     /* prayerSwitchEvening */ s_prayerSwitchEveningHe,
+    /* movedInsteadOf  */ "במקום",
+    /* movedFor        */ "במקום",
+    /* gregorianMonthsShort */ nullptr,   // "29.2"
+    /* hebrewMonthsLatin */ nullptr,      // in Hebrew letters
 };
 
 // ─── Dutch ────────────────────────────────────────────────────────────────────
@@ -136,6 +156,10 @@ const DisplayStrings STRINGS_NL = {
     /* gregorianMonths */ s_gregorianMonthsNl,
     /* prayerSwitchFrom */ s_prayerSwitchFromNl,
     /* prayerSwitchEvening */ s_prayerSwitchEveningNl,
+    /* movedInsteadOf  */ "in plaats van",
+    /* movedFor        */ "i.p.v.",
+    /* gregorianMonthsShort */ s_gregorianMonthsShortNl,
+    /* hebrewMonthsLatin */ s_hebrewMonthsLatin,
 };
 
 // ─── Lookup ───────────────────────────────────────────────────────────────────

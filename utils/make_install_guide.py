@@ -35,6 +35,8 @@ sys.path.insert(0, str(ROOT / "utils"))
 sys.path.insert(0, str(ROOT / "sim"))
 import web_files            # noqa: E402
 from sim_ports import ports  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 WORK = Path("C:/pio3/jc_clean/sim/work/install_guide")
 RED = "e => { e.style.outline = '4px solid #e00000'; e.style.outlineOffset = '4px'; e.style.borderRadius = '6px'; }"
@@ -65,7 +67,7 @@ def start_clock(version):
     (fs / "events.json").write_text(json.dumps(SAMPLE_EVENTS, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     for sub in ("images", "custom"):
         shutil.rmtree(fs / sub, ignore_errors=True)
-    exe = Path("C:/pio3/jc_clean/sim/versions") / version / "jcclock.exe"
+    exe = SIM_VERSIONS / version / "jcclock.exe"
     if not exe.exists():
         sys.exit("no simulator build of %s: %s" % (version, exe))
     log = open(WORK / "clock" / "run.log", "wb")

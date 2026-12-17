@@ -1,0 +1,8 @@
+{
+  "name": "jewishclock-hebcal-check",
+  "private": true,
+  "description": "Hebcal's own date library, for checking the clock's dates offline (sim/hebcal_dates.js). Installed outside the project: python sim/hebcal_check/install.py",
+  "dependencies": {
+    "@hebcal/hdate": "0.23.1"
+  }
+}

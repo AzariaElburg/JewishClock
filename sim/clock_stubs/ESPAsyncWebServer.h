@@ -81,6 +81,15 @@ class AsyncWebServerRequest {
 public:
     // --- what the clock's handlers call ---
     WebRequestMethod method() const { return method_; }
+    const char* methodToString() const {   // as the library's (WebRequest.cpp methodToString)
+        switch (method_) {
+            case HTTP_GET: return "GET";    case HTTP_POST: return "POST";       case HTTP_DELETE: return "DELETE";
+            case HTTP_PUT: return "PUT";    case HTTP_PATCH: return "PATCH";     case HTTP_HEAD: return "HEAD";
+            case HTTP_OPTIONS: return "OPTIONS";
+            default: return "UNKNOWN";
+        }
+    }
+    String contentType() const { return String(contentType_.c_str()); }   // the library: const String& (the same text)
     const String& url() const { return url_; }
     const String& host() const { return host_; }
     size_t contentLength() const { return contentLength_; }

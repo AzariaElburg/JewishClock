@@ -74,12 +74,10 @@ bool getDateTime(DateTime& out) {
     out.isDST = info.tm_isdst > 0;
     return true;
 }
-time_t getLocalEpoch() { time_t t = getTime(); return t + Sim::utcOffsetAt(t); }
-// One moment per pass (NTPManager.h): here simulated time moves only between passes
+time_t getLocalEpoch() { time_t t = getTime(); return t + Sim::utcOffsetAt(t); }// One moment per pass (NTPManager.h): here simulated time moves only between passes
 // (Sim::advanceMillis() after endPass()) - a pass is one moment already.
 void beginPass() {}
 void endPass() {}
-void forceSync() {}
 bool isSynced() { return synced(); }
 int64_t msSinceSync() { return Sim::ntpSilentMs; }
 void serviceTimeSeen() {}
@@ -100,7 +98,7 @@ void WiFiManager::loop() {}
 bool g_simSetupMode = false;
 String WiFiManager::getStatusMessage() {
     if (!g_simSetupMode) return String();
-    return Texts::fill(Texts::setupLine, String(AP_SSID_PREFIX) + "Setup", WiFiManager::apPassword());
+    return Texts::fill(Texts::screenSetupJoinWifiAndOpenAddress, String(AP_SSID_PREFIX) + "Setup", WiFiManager::apPassword());
 }
 // The first known network, as if it were the strongest (no scan simulated).
 String WiFiManager::joiningSsid() {
@@ -127,40 +125,45 @@ const char* WiFiManager::apPassword() {
 // ── Location: no lookups or place searches in the simulator (no network) ─────
 namespace Location {
 void loop(AppConfig&) {}
-bool applyLookup(AppConfig&, int, const String&, uint32_t) { return false; }
+bool applyLookup(AppConfig&, int, const String&, uint32_t, String*) { return false; }
 uint32_t userSets(int) { return 0; }
 bool searchToStart(String&) { return false; }
 void searchStarted() {}
-void searchDone(int, const String&) {}
+bool searchDone(int, const String&, String*) { return false; }
 String searchUrl(const String&) { return String(); }
+// The clock's rule (Location.cpp), through the same LocalCustoms::cityOf(). jcsim joins no network (loop() above):
+// the place in use is the one of the network it was on last.
+const LocalCustoms::City* localCustoms(const AppConfig& cfg) {
+    int slot = cfg.wifiLastNetwork;
+    if (slot < 0 || slot >= WIFI_NETWORKS) return nullptr;
+    return LocalCustoms::cityOf(cfg.places[slot]);
+}
 }
 
 // ── Diagnostic log: printed (unless quiet), not stored ────────────────────────
 void DiagnosticLog::begin() {}
-void DiagnosticLog::record(const char* category, const char* fmt, ...) {
+void DiagnosticLog::vrecord(const char* category, const char* fmt, va_list ap) {
     if (Sim::quiet) return;
     char buf[512];
-    va_list ap; va_start(ap, fmt); vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
     fprintf(stderr, "[DiagnosticLog] [%s] %s\n", category, buf);
+}
+void DiagnosticLog::record(const char* category, const char* fmt, ...) {
+    va_list ap; va_start(ap, fmt); vrecord(category, fmt, ap); va_end(ap);
 }
 void DiagnosticLog::sendTo(AsyncWebServerRequest*, bool) {}
 size_t DiagnosticLog::growthLeft() { return 0; }
 void DiagnosticLog::loop() {}
 void DiagnosticLog::discardPending() {}
-// Same streak logic as the clock (DiagnosticLog.cpp).
-void DiagnosticLog::Streak::fail(const char* category, const char* what, const char* detail) {
-    if (++failed == after) record(category, "%s failing: %s", what, detail ? detail : "");
-}
-void DiagnosticLog::Streak::ok(const char* category, const char* what) {
-    if (failed >= after) record(category, "%s works again after %u failed attempt(s)", what, (unsigned)failed);
-    failed = 0;
-}
+// Streak, recordOnce, duration: the clock's own (src/LogTools.cpp, in build.py's CLOCK_SOURCES).
 
 // ── Locks: the simulator's main loop is the only drawer; the download task ────
 //    touches nothing these locks protect.
-void EventsLock::begin() {} void EventsLock::take() {} void EventsLock::give() {}
-void DisplayLock::begin() {} void DisplayLock::take() {} void DisplayLock::give() {}
-void NTPLock::begin() {} void NTPLock::take() {} void NTPLock::give() {}
+void EventsLock::begin() {} void EventsLock::take(const char*, int) {} void EventsLock::give() {}
+EventsLock::SaveTurn::SaveTurn(const char*, int) {} EventsLock::SaveTurn::~SaveTurn() {}
+void EventsLock::closeForReset() {} bool EventsLock::closed() { return false; }
+void DisplayLock::begin() {} void DisplayLock::take(const char*, int) {} void DisplayLock::give() {}
+void NTPLock::begin() {} void NTPLock::take(const char*, int) {} void NTPLock::give() {}
 
 // Updater isn't in the screen simulator: no update ever failed here.
 #include "Updater.h"
@@ -170,4 +173,50 @@ String Updater::failedUpdateOnScreen() { return ""; }
 #include "OnlineUpdate.h"
 #include "Texts.h"
 void OnlineUpdate::runInTask() {}
+// UpdateMail isn't in the screen simulator: no mail service asked here (web_ui update_emails tests it).
+#include "UpdateMail.h"
+void UpdateMail::runInTask() {}
 bool OnlineUpdate::feedMissingOnScreen() { return false; }   // no feed asked here (web_ui online_update tests it)
+// The problems Settings lists (Problems.h) are the clock's own code here too (build.py): none happen in these runs
+// but a file set aside or a text too long - what the clock itself would say.
+
+// The chip's NVS (ClockNvs.h): kept in memory here - this simulator starts each run as a new clock, and its
+// runs never restart (the full simulator's Preferences stand-in keeps a file, as the chip keeps its NVS).
+#include "ClockNvs.h"
+#include <map>
+#include <mutex>
+static std::map<std::string, std::string>& simNvs() { static std::map<std::string, std::string> m; return m; }
+static std::mutex s_simNvsLock;
+String ClockNvs::getString(const char* key) {
+    std::lock_guard<std::mutex> g(s_simNvsLock);
+    auto it = simNvs().find(key);
+    return it == simNvs().end() ? String() : String(it->second.c_str());
+}
+bool ClockNvs::putString(const char* key, const String& value) {
+    std::lock_guard<std::mutex> g(s_simNvsLock);
+    simNvs()[key] = value.c_str();
+    return true;
+}
+bool ClockNvs::remove(const char* key) {
+    std::lock_guard<std::mutex> g(s_simNvsLock);
+    simNvs().erase(key);
+    return true;
+}
+
+// NetProbe (the internet check's ping and name question, 2026-12-14): the screen simulator has no network of its
+// own - the internet as its downloads see it (Sim::internetUp; there unless a test says otherwise), answered at once.
+// The full simulator (jcclock) compiles the clock's own NetProbe.cpp on lwIP stand-ins (sim_net.cpp).
+#include "NetProbe.h"
+#include "Config.h"
+static bool simInternet() { return !Sim::internetUp || Sim::internetUp(); }
+int NetProbe::pingAddressCount() { static const char* const a[] = INTERNET_PING_ADDRESSES; return (int)(sizeof a / sizeof a[0]); }
+const char* NetProbe::pingAddress(int i) {
+    static const char* const a[] = INTERNET_PING_ADDRESSES;
+    return i >= 0 && i < pingAddressCount() ? a[i] : "";
+}
+int NetProbe::pingRound(int64_t, int& err) { err = 0; return simInternet() ? 0 : -1; }
+NetProbe::Asked NetProbe::askName(const char*, int64_t, int& err, int64_t& tookMs) {
+    err = 0;
+    tookMs = 0;
+    return simInternet() ? Asked::ADDRESS : Asked::NONE;
+}

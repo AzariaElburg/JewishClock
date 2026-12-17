@@ -25,7 +25,7 @@ namespace UpdateKeyState {
     bool adopt(AppConfig& cfg);
     void use(const char* hex);          // the key to check with ("" = none)
     bool has();                         // a key to check with
-    const uint8_t* der(size_t& len);    // the key, DER (len 0 = none)
+    size_t copyDer(uint8_t* out, size_t cap);   // the key, DER, copied whole (any task); 0 = none (or more than cap)
     String id();                        // its short id (sha-256, 16 hex digits), "" = none
     String idOfHex(const char* hex);    // the same for a key being pasted in Settings ("" = not a key)
     String canonical(const char* hex);  // a pasted key as plain lower-case hex ("" = not a key)

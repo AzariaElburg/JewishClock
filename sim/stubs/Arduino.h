@@ -67,7 +67,8 @@ public:
     size_t print(double v, int digits = 2) { return print(String(v, (unsigned int)digits)); }
     size_t println() { return write((const uint8_t*)"\r\n", 2); }
     template <typename T> size_t println(const T& v) { size_t n = print(v); return n + println(); }
-    size_t printf(const char* fmt, ...) {
+    // checked like the real Print::printf (its values against its text - every Serial.printf of the clock's code)
+    __attribute__((format(printf, 2, 3))) size_t printf(const char* fmt, ...) {
         char buf[1024];
         va_list ap; va_start(ap, fmt); int n = vsnprintf(buf, sizeof(buf), fmt, ap); va_end(ap);
         if (n < 0) return 0;

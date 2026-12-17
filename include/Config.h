@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include "Texts.h"
 #include "PsramVector.h"
 
 // =============================================================================
@@ -71,6 +72,16 @@ enum class EventDayChange : int {
     Midnight = 1
 };
 
+// A yahrzeit from a common year's Adar, in a leap year (2026-12-12 - the user: "follow the halacha and the
+// minhag"): OC 568:7 - the Shulchan Aruch Adar II (the Sephardi custom), the Rema Adar I (the Ashkenazi
+// custom, Hebcal's too), some keep both (the Rema's stringency, the Gra). A family custom, not the prayer
+// wording's: nusach Sefard is also the Chassidim's, who follow the Rema. JewishDateEngine::resolveYahrzeit().
+enum class AdarYahrzeit : int {
+    AdarA = 0,
+    AdarB = 1,
+    Both = 2
+};
+
 // When a timed slide (candle lighting, Havdalah, fast, parasha, Shabbat
 // Mevarchim) starts and stops showing - the user's father, 2026-11-08: he
 // chooses, defaults = how it always was. Calendar.cpp ("Show windows").
@@ -112,6 +123,11 @@ static constexpr RotationMode ROTATION_MODE_DEFAULT = RotationMode::Alternating;
 static constexpr OmerMode     OMER_MODE_DEFAULT     = OmerMode::ShortText;
 static constexpr Nusach       NUSACH_DEFAULT        = Nusach::Ashkenaz;
 static constexpr EventDayChange EVENT_DAY_CHANGE_DEFAULT = EventDayChange::WithHebrewDay;
+static constexpr AdarYahrzeit ADAR_YAHRZEIT_DEFAULT = AdarYahrzeit::AdarA;   // the Ashkenazi custom (Rema), as Hebcal
+// A saved number back to the choice (anything else: the default)
+inline AdarYahrzeit adarYahrzeitOf(int v) {
+    return v == 1 ? AdarYahrzeit::AdarB : v == 2 ? AdarYahrzeit::Both : ADAR_YAHRZEIT_DEFAULT;
+}
 
 // ─── Message content types (order + frequency) ─────────────────────────────
 //
@@ -377,16 +393,39 @@ static constexpr char AP_OWN_PASSWORD_LETTERS[] = "abcdefghjkmnpqrstuvwxyz234567
 #define FS_DELETED_EVENTS_PATH "/deleted_events.json"
 // Where the clock asks for new versions (OnlineUpdate.h): the public repository's latest release.
 // The repository is named once, here: the manual, the release script and the feed check read it.
-#define UPDATE_FEED_REPO "AzariaElburg/JewishClock-Updates"
+// Since 2.2.2 (2026-12-03, the user): the public project itself - its release pages carry the package
+// too. Until 2.2.1 it was the separate JewishClock-Updates; 2.2.2 is the bridge put there, then it goes.
+#define UPDATE_FEED_REPO "AzariaElburg/JewishClock"
 #define UPDATE_FEED_URL "https://api.github.com/repos/" UPDATE_FEED_REPO "/releases/latest"
+// Update emails (UpdateMail.h, 2026-11-27): the Google Apps Script web app in the jewishclock.updates
+// Gmail account (utils/mail_script/Code.gs) that mails a clock's owner. Not a secret: the script guards
+// itself (codes, a key per clock, daily limits). Redeployed as a new version, this stays the same.
+#define UPDATE_MAIL_URL "https://script.google.com/macros/s/AKfycbyxfIjJUjZ3TDSAJ0kzdSOqvYquDPfMyqILCwSRrdhFo5ePx_qTaan16GQmDL2MuDMK/exec"
 // Is the internet there, when a time server is silent? (NetHealth.h) A tiny answer (HTTP 204) - the
 // connectivity check phones use; plain HTTP (no TLS handshake to pay for a yes/no).
 #define CONNECTIVITY_CHECK_URL "http://connectivitycheck.gstatic.com/generate_204"
+// Its one right answer (that is what the URL is for): anything else - a login page, a filter, the
+// router's own page - answered in the internet's place, so the internet is not there.
+#define CONNECTIVITY_CHECK_CODE 204
+// The internet check's ping (NetHealth.h, 2026-12-14): well-known fixed addresses that answer ping - Google's, Cloudflare's
+// and Quad9's public name servers. By address: no name service needed. One reply = the internet is there.
+#define INTERNET_PING_ADDRESSES { "8.8.8.8", "1.1.1.1", "9.9.9.9" }
+// Do names work? Well-known names asked of the network's own name service, in turn: the first real answer decides.
+#define NAME_CHECK_NAMES { "connectivitycheck.gstatic.com", "one.one.one.one", "dns.google" }
 #define TIME_SEEN_PATH  "/time_seen.txt"            // NTPManager: the latest real time seen (NTP era pivot)
 #define UPDATE_FAILED_PATH "/update_failed.txt"   // Updater: an update that went back by itself (shown until "OK, seen")
 #define TEXT_NOTES_PATH "/text_notes.json"         // Storage: texts found too long in the clock's files - said until changed
 #define FEED_MISSING_PATH "/feed_missing.txt"      // OnlineUpdate: the local day the update feed was first found not there
+#define NIGHT_TRY_PATH "/night_install_try.txt"    // OnlineUpdate: when the last automatic (night) install was tried - across the restart it makes
+#define ONLINE_FAILED_PATH "/online_install_failed.txt"   // OnlineUpdate: the last install from the internet that failed - version, when, why, seen
+// The chip's NVS area the clock keeps its own values in (not LittleFS: kept by a factory reset, an update and uploadfs;
+// never in a backup). Keys: Access "accessKey", UpdateMail "mailId", Storage "cfgFailing" / "cfgLost" - each at most 15 letters.
+#define CLOCK_NVS_NAMESPACE "jclock"
 #define NTP_TROUBLE_PATH "/ntp_trouble.json"       // NTPManager: time servers "not recommended" (failed with the internet there)
+#define MAIL_QUEUE_PATH "/mail_queue.txt"          // UpdateMail: an update email still to send (kept until it went)
+#define MAIL_STOPPED_PATH "/mail_stopped.json"     // UpdateMail: emails stopped elsewhere (the link in one) - said until put right
+#define PROBLEMS_PATH "/problems.json"             // Problems.h: what Settings lists - counts, times, reasons, seen
+#define SERVER_WAITS_PATH "/server_waits.json"     // ServerWaits.h: servers' "wait" (Retry-After, kiss-o'-death...) - across restarts
 
 // Event pictures: a shared library, FS_IMAGE_DIR/<id>.bmp - see ImageLibrary.h.
 #define FS_IMAGE_DIR    "/images"
@@ -403,6 +442,13 @@ inline String customImagePath(const char* name) { return String(FS_CUSTOM_DIR "/
 // list, and every ~9 lines LittleFS compacted it - ~250 ms of flash work,
 // a visible screen hitch.
 #define FS_LOG_DIR       "/log"
+// Files the clock could not read (settings, events, the recycle bin), moved here instead of being
+// written over (FileTools::setAside(), 2026-12-02): kept for whoever repairs them by hand - the
+// sync script and the USB rescue tool fetch them.
+#define FS_UNREADABLE_DIR "/unreadable"
+// Those Settings' "OK, seen" was given for (one path a line) - until 2026-12-06 (Problems.h keeps it since):
+// read once by the first start of a version after it (Storage carriedOver), then removed.
+#define FS_UNREADABLE_SEEN_PATH "/unreadable_seen.txt"
 
 // The clock's own data - every file it creates itself, and the folders it
 // owns - as opposed to the web files that come from Data/ / an update. An
@@ -410,16 +456,24 @@ inline String customImagePath(const char* name) { return String(FS_CUSTOM_DIR "/
 // version doesn't list - Updater.cpp), and they don't count as web files in
 // ImageLibrary's room check. A new file the firmware writes must be added
 // here, or the next update deletes it.
+// Temp files kept per request (WebUI.cpp - two at once never share one, 2026-12-04/05): <base>-<n>.<ext>
+#define FS_BACKUP_TMP_BASE        "/backup_tmp"       // GET /api/backup's answer, streamed from it
+#define FS_IMAGE_UPLOAD_TMP_BASE  "/upload_image"     // a picture being received
+#define FS_CUSTOM_UPLOAD_TMP_BASE "/upload_custom"    // an icon being received
 inline bool isClockDataPath(const String& p) {
+    for (const char* b : { FS_BACKUP_TMP_BASE, FS_IMAGE_UPLOAD_TMP_BASE, FS_CUSTOM_UPLOAD_TMP_BASE }) {
+        if (p.startsWith(String(b) + "-")) return true;
+    }
     static const char* const files[] = {
         FS_CONFIG_PATH, FS_EVENTS_PATH, FS_DELETED_EVENTS_PATH,
-        "/jewish_calendar_data.json", "/backup_tmp.json", "/upload_image.tmp", "/upload_custom.tmp",
-        TIME_SEEN_PATH, UPDATE_FAILED_PATH, TEXT_NOTES_PATH, FEED_MISSING_PATH, NTP_TROUBLE_PATH,
+        "/jewish_calendar_data.json",
+        TIME_SEEN_PATH, UPDATE_FAILED_PATH, TEXT_NOTES_PATH, FEED_MISSING_PATH, NIGHT_TRY_PATH, ONLINE_FAILED_PATH, NTP_TROUBLE_PATH, MAIL_QUEUE_PATH, MAIL_STOPPED_PATH,
+        FS_UNREADABLE_SEEN_PATH, PROBLEMS_PATH, SERVER_WAITS_PATH,
     };
     for (const char* f : files) {
         if (p.equalsIgnoreCase(f) || p.equalsIgnoreCase(String(f) + ".tmp")) return true;   // + writeJsonAtomic()'s temp file
     }
-    for (const char* d : { FS_IMAGE_DIR, FS_UPDATE_DIR, FS_CUSTOM_DIR, FS_LOG_DIR }) {
+    for (const char* d : { FS_IMAGE_DIR, FS_UPDATE_DIR, FS_CUSTOM_DIR, FS_LOG_DIR, FS_UNREADABLE_DIR }) {
         if (p.equalsIgnoreCase(d) || p.startsWith(String(d) + "/")) return true;
     }
     return false;
@@ -453,6 +507,15 @@ static constexpr IntRange CALIB_H_RANGE = { 16, TFT_HEIGHT };     // Y moves so 
 // and 0..15500 on the page until 2026-11-07.
 static constexpr IntRange CALIB_TEAR_US_RANGE = { 0, 15500 };
 static constexpr IntRange PRAYER_SWITCH_DAYS_RANGE = { 0, 2 };
+// A content row: 0 = Off, N = every Nth round (ContentType above; the page's choices).
+static constexpr IntRange CONTENT_FREQUENCY_RANGE = { 0, 4 };
+// A place on Earth (a fact, not ours to move): every way a place comes in - typed, looked up from the
+// IP, the clock's own file - is checked here (2026-12-11, a code review: only a typed one was).
+static constexpr float LATITUDE_MAX_DEGREES  = 90.0f;
+static constexpr float LONGITUDE_MAX_DEGREES = 180.0f;
+static inline bool coordinatesValid(float lat, float lon) {   // a NaN fails too
+    return lat >= -LATITUDE_MAX_DEGREES && lat <= LATITUDE_MAX_DEGREES && lon >= -LONGITUDE_MAX_DEGREES && lon <= LONGITUDE_MAX_DEGREES;
+}
 // No page control (config.json / settings import only): generous bounds, so
 // a stray value can't make letters overlap or run off by hundreds of px.
 static constexpr IntRange FONT_CHAR_GAP_RANGE   = { 0, 30 };
@@ -488,6 +551,14 @@ static constexpr int WIFI_PASSWORD_MAX_CHARS = 64;
 // refuses anything else (no own Wi-Fi at all). Storage::apPasswordProblem().
 static constexpr int AP_PASSWORD_MIN_CHARS   = 8;
 static constexpr int AP_PASSWORD_MAX_CHARS   = 63;
+// Update emails (UpdateMail.h): an email address - RFC 5321's longest (254); the code the
+// mail service sends (utils/mail_script/Code.gs: 6 digits).
+static constexpr int MAIL_ADDRESS_MAX_CHARS  = 254;
+static constexpr int MAIL_CODE_DIGITS        = 6;
+// The page password of its own (Access.h): as long as a Wi-Fi password may be - 8 to 63 letters.
+static constexpr int PAGE_PASSWORD_MIN_CHARS = 8;
+static constexpr int PAGE_PASSWORD_MAX_CHARS = 63;
+static constexpr uint8_t PAGE_LOCK_OFF = 0, PAGE_LOCK_AP = 1, PAGE_LOCK_OWN = 2;
 static_assert(sizeof(AP_PASSWORD_DEFAULT) == 1 || (sizeof(AP_PASSWORD_DEFAULT) - 1 >= AP_PASSWORD_MIN_CHARS &&
               sizeof(AP_PASSWORD_DEFAULT) - 1 <= AP_PASSWORD_MAX_CHARS),
               "the clock's own Wi-Fi needs a password of 8 to 63 characters (or \"\": its own)");
@@ -520,6 +591,12 @@ static constexpr int64_t daysFromCivil(int y, int m, int d) {
 }
 static_assert(daysFromCivil(1970, 1, 1) == 0 && daysFromCivil(2000, 1, 1) * 86400 == 946684800LL &&
               daysFromCivil(2300, 1, 1) * 86400 == 10413792000LL, "daysFromCivil is wrong");
+// The debug time's moments, and the largest offset that can lead from one to another: every way an
+// offset comes in is held to it (clampConfig() - the settings save, the file, a restore; 2026-12-11,
+// a code review: only /api/debug/time checked, and a huge offset overflowed there).
+static constexpr int64_t DEBUG_TIME_MIN_S = daysFromCivil(DEBUG_TIME_YEAR_RANGE.lo, 1, 1) * 86400;
+static constexpr int64_t DEBUG_TIME_MAX_S = daysFromCivil(DEBUG_TIME_YEAR_RANGE.hi + 1, 1, 1) * 86400;   // first moment past it
+static constexpr int64_t DEBUG_TIME_OFFSET_MAX_S = DEBUG_TIME_MAX_S - DEBUG_TIME_MIN_S;
 
 static_assert(inRange(PERCENT_RANGE, BRIGHT_PCT_DEFAULT) && inRange(PERCENT_RANGE, (long)NIGHT_PCT_DEFAULT) &&
               inRange(PERCENT_RANGE, (long)DAY_PCT_DEFAULT) && inRange(PERCENT_RANGE, (long)ROOM_DARK_PCT_DEFAULT) &&
@@ -569,6 +646,7 @@ struct PersonalEvent {
 
     bool  hasJewish;
     int   jDay, jMonth, jYear;   // jMonth: 1=Tishrei…13=Adar II; jYear 0 = every year
+    bool  jAdarA;                // jMonth 6 given as Adar I, without a year (HebrewDate::adarA); file/page key "isAdarI"
     char  icon[32];              // Display icon / emoji
     char  image[12];             // picture shown instead of the icon: ImageLibrary id, "" = none
     // The icon drawn as a picture, when the clock's font can't draw it (an
@@ -680,6 +758,7 @@ struct AppConfig {
     int      switchoverWindowDays;   // Rain/dew prayer slide: days before/after the switch day, 0-2 (see SWITCHOVER_DISPLAY_DAYS)
     Nusach   nusach;                 // rain request wording (NUSACH_DEFAULT)
     EventDayChange eventDayChange;   // Hebrew-date events: with the Hebrew day or at midnight
+    AdarYahrzeit adarYahrzeit;       // a common year's Adar yahrzeit in a leap year (ADAR_YAHRZEIT_DEFAULT)
     // When each timed slide shows (ShowSpan; *_SHOW_DEFAULT). Config keys:
     // candleFrom/candleUntil/candleTomorrow, havdalah..., fastFrom/fastUntil,
     // parashaFrom/parashaUntil, mevarchimFrom/mevarchimUntil.
@@ -689,9 +768,11 @@ struct AppConfig {
     uint8_t  contentOrder[(int)ContentType::COUNT];     // Display order, as ContentType values
     uint8_t  contentFrequency[(int)ContentType::COUNT]; // Indexed by ContentType: 0=off, N=every Nth round
 
-    // -- Security --
-    bool     webPasswordEnabled;
-    char     webPassword[64];
+    // -- Who may use the web pages (Access.h, 2026-11-28; both off by default) --
+    uint8_t  pageLock;        // PAGE_LOCK_OFF / _AP (the clock's own Wi-Fi password) / _OWN (pagePwHash)
+    char     pagePwHash[65];  // PBKDF2-HMAC-SHA256 of the own password, hex ("" unless _OWN)
+    char     pagePwSalt[33];  // its salt, hex
+    bool     screenCode;      // backup, restore, reset, updates... also need a code from the clock's screen
 
     // -- First-boot flag --
     bool     setupComplete;
@@ -718,6 +799,16 @@ struct AppConfig {
     // firmware the first time it runs (updateKeyBy = that version).
     char     updateKey[200];
     char     updateKeyBy[48];
+    // Update emails (UpdateMail.h, 2026-11-27): mailTo = the confirmed address, mailKey = this clock's
+    // key from the mail service (proves it is this clock; in backups, never on a page or in Get log),
+    // mailPending = an address a code was sent to, waiting for the code. mailService "" = UPDATE_MAIL_URL
+    // (another: tests only, not on the page - like updateFeed).
+    char     mailTo[MAIL_ADDRESS_MAX_CHARS + 1];
+    char     mailKey[80];
+    char     mailPending[MAIL_ADDRESS_MAX_CHARS + 1];
+    char     mailService[160];
+    // Typed on the setup page (no internet yet): send mailPending its code once the clock is online.
+    bool     mailAskCode;
 };
 static_assert(sizeof(AP_PASSWORD_DEFAULT) <= sizeof(AppConfig::apPassword), "AP_PASSWORD_DEFAULT must fit the setting it is copied into");
 

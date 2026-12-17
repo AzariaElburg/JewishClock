@@ -6,6 +6,9 @@
 
 #include <Arduino.h>
 #include <vector>
+#include <atomic>
+#include <chrono>
+#include <thread>
 
 #define GFX_NOT_DEFINED -1
 
@@ -50,11 +53,20 @@ protected:
 // the ledc stand-in keeps its duty, so a test can follow Calibration's window to the panel
 // (/state "panelWindow", 2026-11-15). All -1 = nothing sent yet.
 inline int16_t g_simPanelWindow[4] = { -1, -1, -1, -1 };
+namespace Sim { void espDelay(double typicalMs, double ceilingMs, double rareMin, double rareMax); }   // sim_platform.h
+// A fault for a test (the full simulator's /panel-stuck?ms=N, 2026-12-02): the next frame's send
+// hangs that long - a step of the main loop that doesn't come back, as a hung bus would; the
+// task watchdog then resets the clock (the BOOT line names the step).
+inline std::atomic<long long> g_simPanelStuckMs{0};
 
 class Arduino_NV3041A : public Arduino_GFX {
 public:
     Arduino_NV3041A(Arduino_DataBus* bus, int8_t rst = GFX_NOT_DEFINED, uint8_t r = 0, bool ips = false) : Arduino_GFX(480, 128) {}
     void writeAddrWindow(int16_t x, int16_t y, uint16_t w, uint16_t h) {
+        // the chip's time for a frame (Sim::espDelay, the full simulator only): the wait for the panel's TE
+        // pulse (up to its 15.5 ms refresh) + the window over SPI at 80 MHz (~15 ms for 475 x 97, measured)
+        Sim::espDelay(7.75 + 15.0 * ((double)w * h) / (475.0 * 97.0), 60, 1.3, 1.8);
+        if (long long stuck = g_simPanelStuckMs.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(stuck));
         g_simPanelWindow[0] = x; g_simPanelWindow[1] = y; g_simPanelWindow[2] = (int16_t)w; g_simPanelWindow[3] = (int16_t)h;
     }
 };

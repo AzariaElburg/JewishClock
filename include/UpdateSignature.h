@@ -30,6 +30,10 @@ private:
 
 // The signature (DER) of this hash made with the private half of this public key (DER)?
 // Which key: UpdateKeyState.h (the setting, or one pasted for one install).
-bool verify(const uint8_t hash[32], const uint8_t* sigDer, size_t sigLen, const uint8_t* keyDer, size_t keyLen);
+// why (when given): the reason it did not check out, for the log (2026-12-02) - worded by the caller
+// (Texts.h sig*), code = the crypto library's own (mbedtls on the clock, CNG's status in the simulator).
+enum class Why : uint8_t { Ok, NoKey, KeyUnreadable, SigUnreadable, Mismatch };
+bool verify(const uint8_t hash[32], const uint8_t* sigDer, size_t sigLen, const uint8_t* keyDer, size_t keyLen,
+            Why* why = nullptr, int* code = nullptr);
 
 }  // namespace UpdateSignature

@@ -55,13 +55,21 @@ namespace Updater {
     // Checked with the setting's update key (UpdateKeyState.h) - none: nothing is installed.
     // erase: an OLDER version may be installed - everything of the clock's own is then erased
     // (but Wi-Fi), as an older version can't read a newer one's data (eraseWanted()).
-    void   uploadBegin(const String& filename, size_t totalBytes, bool erase = false);
+    // One upload at a time (2026-12-05: a second one - another browser, or the night's install from the
+    // internet on its own task - wiped the first's state and both failed): owner = whoever sends it (the
+    // request; the online install its own mark). false = another is being received (or installed, its
+    // restart pending): this one is refused - its pieces ignored, uploadEndedEarly(owner) says so at its end.
+    // A first one that stopped arriving (UPLOAD_STALLED_MS) no longer holds it (its end: "stopped").
+    bool   uploadBegin(const void* owner, const String& filename, size_t totalBytes, bool erase = false);
+    // Why this owner's upload is not the one received (a Texts reason), nullptr = it is - asked once, at its end.
+    // busy: true when it was refused because another was being received (the request answers 409).
+    const char* uploadEndedEarly(const void* owner, bool* busy = nullptr);
     bool   eraseWanted();      // after a successful uploadEnd(): erase before the restart
     void   uploadAbort(const String& why);   // the sender gives up (e.g. a download of the wrong size): nothing installed
     // An update area (LogLevel.h Logging::Focus) entered / left: the log at DEBUG while in any,
     // each change said in the log (what = nullptr: quietly). For the A -> B -> C phone test only - remove with it.
     void   debugFocus(uint8_t area, bool on, const char* what);
-    void   uploadChunk(const uint8_t* data, size_t len);
+    void   uploadChunk(const void* owner, const uint8_t* data, size_t len);   // another owner's: ignored
     bool   uploadEnd();        // true = installed; the caller restarts the clock
     bool   uploadInProgress(); // data arriving (or restart pending) - main.cpp shows a still screen
     String uploadMessage();    // plain-language result for the update page

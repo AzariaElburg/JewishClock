@@ -12,10 +12,13 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_screen_edges")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 MOMENT = "2026-11-17 12:00"   # a plain Tuesday, Hebrew date ז׳ כסלו
 fails = []
 
@@ -29,7 +32,7 @@ def check(what, ok, detail=""):
 def run(name, extra, seconds, cfg_extra=None, events=None):
     """jcsim at MOMENT for `seconds`: the slides' texts in order, and what it printed."""
     fs = WORK / name / "fs"
-    shutil.rmtree(WORK / name, ignore_errors=True)
+    web_files.remove_tree(WORK / name)
     shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     cfg = json.loads((fs / "config.json").read_text(encoding="utf-8"))

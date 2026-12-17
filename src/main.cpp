@@ -31,6 +31,8 @@
 
 #include <esp_task_wdt.h>
 #include <esp_system.h>
+#include "Access.h"
+#include "NetHealth.h"
 #include "Config.h"
 #include "Version.h"
 #include "Storage.h"
@@ -41,6 +43,9 @@
 #include "NTPManager.h"
 #include "Uptime.h"
 #include "OnlineUpdate.h"
+#include "Problems.h"
+#include "ServerWaits.h"
+#include "UpdateMail.h"
 #include "UpdateKeyState.h"
 #include "Calendar.h"
 #include "MessageAggregator.h"
@@ -59,8 +64,11 @@
 #include "StringTools.h"
 #include "Font.h"
 #include "Texts.h"
+#include "Restart.h"
 
 // === TUNABLES ===  (rule: see Config.h header)
+static const unsigned long SERIAL_SPEED_BAUD = 115200;   // the serial port's speed
+static const int64_t LOG_LEVEL_CHECK_INTERVAL_MS = 60000;   // the temporary log level's end is looked at this often
 
 // Main-loop task watchdog (why it exists: see setup()). Sized generously
 // above the worst legitimate blocking operation: HTTPClient's default
@@ -119,12 +127,12 @@ void setup() {
     // scrolling text (found 2026-10-17). With a buffer, printf just copies
     // and returns; the UART drains it in the background.
     Serial.setTxBufferSize(SERIAL_TX_BUFFER_BYTES);   // must precede begin()
-    Serial.begin(115200);
+    Serial.begin(SERIAL_SPEED_BAUD);
     // Wait up to 3 seconds for the Serial Monitor to actually connect
     // This ensures you don't miss the first messages.
     // delay(200);
     Serial.print("\n\n");
-    CLOCK_LOG("System", "=== JewishClock %s ===", FIRMWARE_VERSION);
+    CLOCK_LOGF("System", Texts::logStartupBannerWithVersion, FIRMWARE_VERSION);
 
     // Last-resort self-recovery: this build already ships ESP-IDF's default
     // Task Watchdog (CONFIG_ESP_TASK_WDT=1, 5 s), but that one only watches
@@ -148,21 +156,25 @@ void setup() {
     };
     esp_task_wdt_reconfigure(&wdtConfig);
     esp_task_wdt_add(NULL); // NULL = current task = Arduino's setup()/loop() task
-    CLOCK_LOG("System", "Task watchdog armed: %u s timeout on main loop task", (unsigned)WDT_TIMEOUT_SEC);
+    CLOCK_LOGF("System", Texts::logTaskWatchdogArmedMainLoopTimeout, (unsigned)WDT_TIMEOUT_SEC);
 
     // 1. Storage: Must be first, as all other modules depend on the config it loads.
-    // LittleFS already formats itself if it can't mount, so failing here
-    // means the flash itself is in trouble. Not a halt: the wait below never
+    // Storage::begin() tries twice, then erases and opens it empty, so failing
+    // here means the flash itself is in trouble. Not a halt: the wait below never
     // feeds the task watchdog armed above, so it reboots the clock after
     // WDT_TIMEOUT_SEC and the mount is tried again - every boot, until it works.
     if (!Storage::begin()) {
-        CLOCK_LOG("Storage", "[FATAL] Init failed - watchdog will reboot in %u s and retry", (unsigned)WDT_TIMEOUT_SEC);
+        CLOCK_LOGF("Storage", Texts::logFatalInitFailedWatchdogWillRebootAndRetry, (unsigned)WDT_TIMEOUT_SEC);
         while (true) delay(1000);
     }
     // The persistent log first, so the loads below can record their failures in it.
     DiagnosticLog::begin();
-    DiagnosticLog::record("BOOT", "firmware=%s reset_reason=%d", FIRMWARE_VERSION, (int)esp_reset_reason());
+    DiagnosticLog::recordBoot(FIRMWARE_VERSION);   // the reset by name, the step running before it, memory and flash
+    if (const char* m = Storage::mountNote()) DiagnosticLog::record("Storage", "%s", m);   // retried, or erased (Storage::begin())
+    Problems::begin();   // what Settings listed before the restart - before the loads below report anything new
+    ServerWaits::begin();   // servers' waits from before the restart - before anything asks a server
     Storage::loadConfig(g_cfg);
+    Access::begin(&g_cfg);   // who may use the pages (its key from the chip's NVS) - before any route answers
     if (UpdateKeyState::adopt(g_cfg)) Storage::saveConfigSoon();   // a new firmware writes its own update key in
 
     // As early as possible - before anything below has a chance to log -
@@ -177,7 +189,7 @@ void setup() {
     // Event pictures no event uses any more (e.g. after an Excel import) away.
     ImageLibrary::removeUnused(g_events);
     EventsLock::begin(); // Before WebUI::begin()/MessageAggregator::begin() below hand out any reference to g_events.
-    CLOCK_LOG("System", "Config loaded. Project: %s, SSID: %s", g_cfg.projectName, g_cfg.wifiSSID[0] ? g_cfg.wifiSSID : "Not Set"); // Keep this line
+    CLOCK_LOGF("System", Texts::logSettingsLoadedProjectAndNetworkName, g_cfg.projectName, g_cfg.wifiSSID[0] ? g_cfg.wifiSSID : Texts::logNotSet); // Keep this line
 
     // 2. User Interface: registers routes now, right after Storage, rather than
     //    last - WiFiManager's AP-mode captive portal (step 4 below) can start
@@ -193,7 +205,7 @@ void setup() {
     // 3. Display Hardware: Initializes the screen and backlight control pins.
     if (!DisplayManager::begin()) {
         // This is a non-fatal error. The device can still be managed via the Web UI.
-        CLOCK_LOG("Display", "[ERROR] Init failed. Continuing without display.");
+        CLOCK_LOGF("Display", Texts::logErrorInitFailedContinuingWithoutDisplay);
     }
     DisplayManager::setWindow(g_cfg.calibX, g_cfg.calibY, g_cfg.calibW, g_cfg.calibH);
     DisplayManager::setTearUs(g_cfg.calibTearUs);
@@ -205,8 +217,8 @@ void setup() {
     //    It also initializes the AmbientLight sensor internally.
     if (!BrightnessManager::begin(g_cfg)) {
         // Non-fatal: manual brightness is unaffected; automatic brightness
-        // runs on AmbientLight's simulated value (logged there).
-        CLOCK_LOG("Brightness", "[WARN] Light sensor not found - automatic brightness uses a simulated reading.");
+        // holds the fixed level until the sensor is found (BrightnessManager).
+        CLOCK_LOGF("Brightness", Texts::logWarningLightSensorNotFound);
     }
 
     // Initial brightness now that the managers are ready.
@@ -217,7 +229,7 @@ void setup() {
     g_lastCharGap = g_cfg.fontCharGapPx;
     g_lastWordGap = g_cfg.fontWordGapPx;
     g_lastWidthScale = g_cfg.fontWidthScalePct;
-    CLOCK_LOG("main", "Display ready. Brightness %.1f%% (duty %u)", BrightnessManager::currentPct(), (unsigned)BrightnessManager::currentDuty());
+    CLOCK_LOGF("main", Texts::logDisplayReadyBrightness, BrightnessManager::currentPct(), (unsigned)BrightnessManager::currentDuty());
 
     // Show boot splash while WiFi connects
     DisplayManager::setMessage(StringTools::formatProjectName(g_cfg.projectName).c_str(), COLOR_GOLD, g_cfg, (strcmp(g_cfg.language, "he") == 0));
@@ -225,6 +237,14 @@ void setup() {
     // 5. Networking & Time
     WiFiLock::begin(); // Before WiFiManager::begin() - its internal state machine can race against the AP-portal's /save handler as soon as the AP starts serving.
     WiFiManager::begin(g_cfg);
+    // Writes waiting for a still screen: written before any restart (Restart.h writeBeforeRestart)
+    // each also says whether it has something waiting (/api/status writesWaiting); the names are identifiers
+    Restart::writeBeforeRestart([] { WebUI::writeWaiting(); }, [] { return WebUI::writeIsWaiting(); }, "WebUI");   // the page's live changes first: Storage's covers them
+    Restart::writeBeforeRestart([] { Storage::writeWaiting(g_cfg); }, [] { return Storage::writeIsWaiting(); }, "Storage");
+    Restart::writeBeforeRestart([] { Problems::writeWaiting(); }, [] { return Problems::writeIsWaiting(); }, "Problems");
+    Restart::writeBeforeRestart([] { NTPManager::writeWaiting(); }, [] { return NTPManager::writeIsWaiting(); }, "NTPManager");
+    Restart::writeBeforeRestart([] { OnlineUpdate::writeWaiting(); }, [] { return OnlineUpdate::writeIsWaiting(); }, "OnlineUpdate");
+    Restart::writeBeforeRestart([] { ServerWaits::service(true); }, [] { return ServerWaits::writeIsWaiting(); }, "ServerWaits");
     {
         const char* ntp[NTP_SERVER_SLOTS];
         for (int i = 0; i < NTP_SERVER_SLOTS; i++) ntp[i] = g_cfg.ntpServers[i];
@@ -245,7 +265,7 @@ void setup() {
     // Record boot time for boot message display
     g_bootStartMs = Uptime::ms();
 
-    CLOCK_LOG("main", "Setup complete — entering loop");
+    CLOCK_LOGF("main", Texts::logSetupCompleteEnteringLoop);
 }
 
 // =============================================================================
@@ -258,7 +278,7 @@ void setup() {
         char newMsg[128]; \
         snprintf(newMsg, sizeof(newMsg), fmt, ##__VA_ARGS__); \
         if (strcmp(buffer, newMsg) != 0 || doLog) { \
-            CLOCK_LOG("main", "[Trace] %s", newMsg); \
+            CLOCK_LOGF("main", Texts::logTraceMessage, newMsg); \
             StringTools::utf8Copy(buffer, newMsg); \
         } \
     } while (0)
@@ -283,17 +303,22 @@ void loop() {
     // Removed once and the bug it catches came back - keep it. First added
     // in the 2026-09-30 investigation (commit 33bd2f7). Threshold: SLOW_STEP_US.
     int64_t __loopStartUs = Uptime::us();
+    // The step's name goes to RTC memory first: after a watchdog reset or crash the BOOT line
+    // says which step it was in (DiagnosticLog::stepStarted, 2026-12-02).
     #define TIMED_STEP(label, code) do { \
+        DiagnosticLog::stepStarted(label); \
         int64_t __stepStartUs = Uptime::us(); \
         code; \
+        DiagnosticLog::stepEnded(); \
         uint32_t __stepUs = (uint32_t)(Uptime::us() - __stepStartUs); \
-        if (__stepUs > SLOW_STEP_US) DiagnosticLog::record("Timing", "SLOW STEP: %s took %u us", label, __stepUs); \
+        if (__stepUs > SLOW_STEP_US) DiagnosticLog::record("Timing", Texts::logSlowStepTookMicroseconds, label, (unsigned)__stepUs); \
     } while (0)
 
     // 1. Non-blocking NTP step/slew poll
     TIMED_STEP("NTPManager::loop", NTPManager::loop());
     TIMED_STEP("NTPManager::serviceTimeSeen", NTPManager::serviceTimeSeen());
     TIMED_STEP("NTPManager::serviceTroubleFile", NTPManager::serviceTroubleFile());
+    TIMED_STEP("ServerWaits::service", ServerWaits::service());
 
     // 2. Wi-Fi connection state machine (reconnects, connect timeouts)
     TIMED_STEP("WiFiManager::loop", WiFiManager::loop());
@@ -306,10 +331,11 @@ void loop() {
     bool showOverlay = (now - g_bootStartMs < MessageAggregator::BOOT_OVERLAY_MS) || (!hasTime && WiFiManager::isApActive());
 
     static char lastLoopState[128] = "";
-    LOG_IF_CHANGED(lastLoopState, doLog, "Loop State: showOverlay=%s, hasTime=%s, isApActive=%s", showOverlay ? "true" : "false", hasTime ? "true" : "false", WiFiManager::isApActive() ? "true" : "false");
+    LOG_IF_CHANGED(lastLoopState, doLog, Texts::logLoopStateOverlayTimeAndAccessPoint, showOverlay ? "true" : "false", hasTime ? "true" : "false", WiFiManager::isApActive() ? "true" : "false");
 
     // 4. Calendar: check manifest + handle transition engine
     TIMED_STEP("Calendar::update", Calendar::update(g_cfg, g_events));
+    NetHealth::loop(WiFiManager::offlineForMs() == 0 && WiFiManager::connectedSlot() >= 0);   // the internet's checks (NetHealth.h)
 
     // 4b. Font spacing/width: apply live changes (e.g. from the Web UI)
     // immediately, instead of waiting for the currently-shown text to
@@ -345,14 +371,14 @@ void loop() {
     uint32_t msgId = MessageAggregator::getCurrentMessageId();
 
     static char lastAggState[128] = "";
-    LOG_IF_CHANGED(lastAggState, doLog, "Aggregator State: elements=%u, msgId=%u, lastId=%u", (unsigned)elements.size(), (unsigned)msgId, (unsigned)g_lastMessageId);
+    LOG_IF_CHANGED(lastAggState, doLog, Texts::logMessageAggregatorStateElementsAndIds, (unsigned)elements.size(), (unsigned)msgId, (unsigned)g_lastMessageId);
 
     if (msgId != g_lastMessageId) {
         uint16_t color = MessageAggregator::getCurrentColor();
-        CLOCK_LOG("main", "New message ID. Sending %d elements to DisplayManager:", elements.size());
+        CLOCK_LOGF("main", Texts::logNewMessageIdSendingElementsToDisplay, (int)elements.size());
         for(size_t i = 0; i < elements.size(); ++i) {
             const auto& p = elements[i];
-            CLOCK_LOG("main", "  - Element %d: type=%d, content='%s'", i, (int)p.type, p.content.c_str());
+            CLOCK_LOGF("main", Texts::logMessageElementTypeAndContent, (int)i, (int)p.type, p.content.c_str());
         }
         DisplayManager::setMessage(elements, color, g_cfg);
         g_lastMessageId = msgId;
@@ -362,16 +388,19 @@ void loop() {
     // instead of a moving one, which flickers then (see Display::showStill).
     // English in every language: the clock's own system messages are
     // English (decided 2026-10-18), only calendar content is Hebrew.
-    static bool s_updateScreen = false;
+    // The screen code (Access.h) the same way: still, so it can be read at once.
+    static String s_stillShown;
     bool uploading = Updater::uploadInProgress();
-    if (uploading != s_updateScreen) {
-        s_updateScreen = uploading;
-        if (uploading) DisplayManager::showStill(Texts::updating, false);
-        else           DisplayManager::endStill();
+    String still = uploading ? String(Texts::screenUpdating) : Access::codeOnScreen();
+    if (still != s_stillShown) {
+        s_stillShown = still;
+        if (still.length()) DisplayManager::showStill(still.c_str(), false);
+        else                DisplayManager::endStill();
     }
 
     // 9. Advance scroll, redraw (called every loop; internally rate-limited to ~16ms)
     TIMED_STEP("DisplayManager::update", DisplayManager::update(g_cfg));
+    TIMED_STEP("DisplayManager::retryPassingFailures", DisplayManager::retryPassingFailures());
 
     // 10. AsyncWebServer is ISR-driven — this is a no-op heartbeat
     TIMED_STEP("WebUI::loop", WebUI::loop());
@@ -379,20 +408,21 @@ void loop() {
     // 11. Firmware trial (confirm / roll back) and installing waiting web files
     TIMED_STEP("Updater::loop", Updater::loop());
     TIMED_STEP("OnlineUpdate::loop", OnlineUpdate::loop(g_cfg));
+    TIMED_STEP("UpdateMail::loop", UpdateMail::loop(g_cfg));   // update emails: results saved, a queued one sent
 
     // 12. Waiting log lines to their file, in a batch (DiagnosticLog.h)
     TIMED_STEP("DiagnosticLog::loop", DiagnosticLog::loop());
     TIMED_STEP("Storage::loop", Storage::loop(g_cfg));
+    TIMED_STEP("Problems::loop", Problems::loop());   // the problems Settings lists, written on a still screen
 
     // A log level set for a while (Settings > Diagnostic log): back to info
     // when its time is up - checked once a minute, once the real time is known.
     static int64_t lastLogLevelCheckMs = 0;
-    if (g_cfg.logLevelUntil > 0 && now - lastLogLevelCheckMs > 60000 && NTPManager::isSynced()) {
+    if (g_cfg.logLevelUntil > 0 && now - lastLogLevelCheckMs > LOG_LEVEL_CHECK_INTERVAL_MS && NTPManager::isSynced()) {
         lastLogLevelCheckMs = now;
         if ((int64_t)time(nullptr) >= g_cfg.logLevelUntil) {
-            DiagnosticLog::record("Log", "level %s: its time is up - back to info", g_cfg.logLevel);
-            StringTools::utf8Copy(g_cfg.logLevel, "info");
-            g_cfg.logLevelUntil = 0;
+            DiagnosticLog::record("Log", Texts::logLogLevelTimeIsUpBackToInfo, g_cfg.logLevel);
+            { SettingsLock::Guard g; StringTools::utf8Copy(g_cfg.logLevel, "info"); g_cfg.logLevelUntil = 0; }
             Logging::setLevel(LogLevel::INFO);
             Storage::saveConfigSoon();
         }
@@ -402,6 +432,6 @@ void loop() {
 
     // --- Permanent diagnostic: total loop() time, same SLOW_STEP_US threshold.
     uint32_t __loopTotalUs = (uint32_t)(Uptime::us() - __loopStartUs);
-    if (__loopTotalUs > SLOW_STEP_US) DiagnosticLog::record("Timing", "SLOW LOOP: total %u us", __loopTotalUs);
+    if (__loopTotalUs > SLOW_STEP_US) DiagnosticLog::record("Timing", Texts::logSlowLoopTotalMicroseconds, (unsigned)__loopTotalUs);
     #undef TIMED_STEP
 }

@@ -16,11 +16,11 @@
 // so that inner call doesn't try to take it again and deadlock.
 namespace NTPLock {
     void begin();
-    void take();
+    void take(const char* site = __builtin_FUNCTION(), int line = __builtin_LINE());   // site: who wants it - named in a long wait/hold's log line (TimedLock.h)
     void give();
 
     struct Guard {
-        Guard()  { take(); }
+        Guard(const char* site = __builtin_FUNCTION(), int line = __builtin_LINE()) { take(site, line); }
         ~Guard() { give(); }
     };
 }

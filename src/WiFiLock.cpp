@@ -1,29 +1,12 @@
 #include "WiFiLock.h"
 
-#include <freertos/FreeRTOS.h>
-#include <freertos/semphr.h>
+#include "TimedLock.h"
 
 namespace {
-SemaphoreHandle_t s_mutex = nullptr;
+TimedLock s_lock("WiFi");   // a long wait or hold is logged, naming both sides (TimedLock.h)
 }
 
-void WiFiLock::begin() {
-    s_mutex = xSemaphoreCreateMutex();
-}
-
-void WiFiLock::take() {
-    if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
-}
-
-void WiFiLock::give() {
-    if (s_mutex) xSemaphoreGive(s_mutex);
-}
-
-bool WiFiLock::heldByCurrentTask() {
-    // xSemaphoreGetMutexHolder() only works on a real mutex (created via
-    // xSemaphoreCreateMutex(), as s_mutex is) - not a generic counting
-    // semaphore. Treat "not created yet" (startup ordering) as unverifiable
-    // rather than a violation.
-    if (!s_mutex) return true;
-    return xSemaphoreGetMutexHolder(s_mutex) == xTaskGetCurrentTaskHandle();
-}
+void WiFiLock::begin() { s_lock.begin(); }
+void WiFiLock::take(const char* site, int line) { s_lock.take(site, line); }
+void WiFiLock::give() { s_lock.give(); }
+bool WiFiLock::heldByCurrentTask() { return s_lock.heldByCurrentTask(); }

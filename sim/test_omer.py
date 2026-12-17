@@ -12,9 +12,12 @@ import subprocess
 import sys
 from datetime import date, timedelta
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 WORK = Path("C:/pio3/jc_clean/sim/work")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 DAY1 = date(2027, 4, 23)   # 16 Nisan 5787: the Omer's first day (counted the night before)
 
 
@@ -35,7 +38,7 @@ def main():
     if not (base / "config.json").exists():
         sys.exit("run sim/prepare_fs.py first")
     root = WORK / "test_omer"
-    shutil.rmtree(root, ignore_errors=True)
+    web_files.remove_tree(root)
     fs = root / "fs"
     shutil.copytree(base, fs)
     cfg = json.loads((fs / "config.json").read_text(encoding="utf-8"))
@@ -59,7 +62,8 @@ def main():
         out = root / ("day%02d" % d)
         when = (DAY1 + timedelta(days=d - 1)).isoformat() + " 12:00"
         subprocess.run([str(EXE), "--fs", str(fs), "--out", str(out), "--http-cache", str(WORK / "http_cache"),
-                        "--time", when, "--seconds", "30", "--instant-boot"], check=True, capture_output=True)
+                        "--time", when, "--seconds", "120", "--instant-boot"],   # a whole round on a busy day (30 s missed it on 9 days)
+                       check=True, capture_output=True)
         rows = [l.split("\t", 3) for l in (out / "slides.txt").read_text(encoding="utf-8").splitlines()]
         shown = [(int(r[2]), r[3]) for r in rows if len(r) == 4 and r[3] in cands]
         ok = bool(shown) and shown[0][1] == want and shown[0][0] >= 0

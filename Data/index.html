@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-ready="booting">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
@@ -287,9 +287,21 @@ input.txtfield:focus,select.txtfield:focus{outline:none;border-color:var(--accen
 /* Messages: a bubble next to what you were doing, pointing at it, until you
    click it or anywhere else (2026-11-07: at the bottom, gone after a few
    seconds, they were easy to miss altogether). No anchor: bottom centre. */
+/* Clicks go through it (2026-12-03): a click on a control under a message closed the message and
+   did nothing else - the click was lost. Now it reaches the control and closes the message (the
+   document's pointerdown); only its own buttons (Undo) take clicks. */
 #toast{white-space:pre-line;position:fixed;z-index:1000;display:none;max-width:min(380px,calc(100vw - 16px));background:var(--toast-bg);color:var(--on-accent);
-  padding:9px 30px 9px 14px;border-radius:8px;font-size:12.5px;line-height:1.4;box-shadow:var(--shadow-pop);cursor:pointer}
+  padding:9px 30px 9px 14px;border-radius:8px;font-size:12.5px;line-height:1.4;box-shadow:var(--shadow-pop);pointer-events:none}
+#toast button{pointer-events:auto}
+/* Until the clock's data is in (data-ready, setPageState()) the page can't be used - said here */
+#loading-note{display:none;position:fixed;top:8px;left:50%;transform:translateX(-50%);z-index:900;background:var(--toast-bg);color:var(--on-accent);
+  padding:6px 14px;border-radius:8px;font-size:12.5px;box-shadow:var(--shadow-pop)}
+html[data-ready=booting] #loading-note, html[data-ready=error] #loading-note{display:block}
+html[data-ready=booting] #shell, html[data-ready=error] #shell{opacity:.6}
+body.restore-mode #loading-note{display:none}
 #toast.show{display:block;animation:toast-in .15s ease-out}
+.spin{display:inline-block;width:1em;height:1em;vertical-align:-.15em;border:2px solid var(--rule);border-top-color:var(--accent);border-radius:50%;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
 @keyframes toast-in{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}
 #toast::after{content:'✕';position:absolute;right:10px;top:9px;font-size:11px;opacity:.7}
 #toast::before{content:'';position:absolute;left:var(--arrow-x,50%);width:10px;height:10px;background:var(--toast-bg);transform:translateX(-50%) rotate(45deg)}
@@ -529,7 +541,8 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
 </head>
 <body>
 
-<div id="topbar">
+<div id="loading-note">Loading...</div>
+<div id="topbar" inert>
   <div class="brand">🕍 <span id="brand-name">JewishClock</span></div>
   <div class="top-right">
     <span style="font-size:10.5px;color:var(--ink-faint)" id="fw-version"></span>
@@ -542,7 +555,7 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
   </div>
 </div>
 
-<div id="shell">
+<div id="shell" inert>
   <nav id="rail">
     <button class="rail-item active" data-view="calendar"><span class="ic">📅</span>Calendar</button>
     <button class="rail-item" data-view="settings"><span class="ic">⚙</span>Settings</button>
@@ -603,7 +616,7 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
               </div>
             </div>
             <div class="subcluster">
-              <div class="frow" title="Alternating: one message at a time. Single Scroll: all messages scroll by in a row"><span class="k">Message mode</span><div class="seg2" id="seg-rot"><button id="rot-alt" onclick="setRotMode(0); liveSave({ rotationMode: 0 })">Alternating</button><button id="rot-scroll" onclick="setRotMode(1); liveSave({ rotationMode: 1 })">Single Scroll</button></div></div>
+              <div class="frow" title="Alternating: one message at a time. Single Scroll: all messages scroll by in a row"><span class="k">Message mode</span><div class="seg2" id="seg-rot"><button id="rot-alt" onclick="markEdited('seg-rot'); setRotMode(0); liveSave({ rotationMode: 0 })">Alternating</button><button id="rot-scroll" onclick="markEdited('seg-rot'); setRotMode(1); liveSave({ rotationMode: 1 })">Single Scroll</button></div></div>
               <div class="frow-pair">
               <div class="frow" data-dwell-row><span class="k">Dwell time</span><span class="sl-row"><input type="range" id="cfg-dwell-s" data-limit="messageDwellSec" style="width:70px"><span class="v" id="cfg-dwell-lbl"></span></span></div>
               <div class="frow"><span class="k">Scroll speed</span><span class="sl-row"><input type="range" id="cfg-scroll-s" data-limit="scrollSpeed" style="width:70px"><span class="v" id="cfg-scroll-lbl"></span></span></div>
@@ -663,6 +676,19 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
           </div>
         </div>
 
+        <div class="grp" id="grp-access">
+          <div class="glabel"><div class="t">Access</div><div class="d">Who may use these pages</div></div>
+          <div class="gbody">
+            <div class="frow"><span class="k">Page password</span>
+              <select id="access-lock" class="txtfield" style="width:auto" onchange="el('access-pw-row').classList.toggle('hidden', this.value !== 'own')"><option value="off">Off</option><option value="ap">Same as the clock's own Wi-Fi</option><option value="own">Its own</option></select></div>
+            <div class="frow hidden" id="access-pw-row"><span class="k">Password</span>
+              <input type="password" class="txtfield" id="access-pw" autocomplete="new-password"></div>
+            <div class="frow"><span class="k">Code from the clock's screen</span><label class="tgl"><input type="checkbox" id="access-code"><span class="sl"></span></label></div>
+            <div class="frow"><span class="k"></span><span><button class="mbtn mbtn-primary" id="access-save" onclick="saveAccess()">Save access</button>
+              <button class="mbtn mbtn-ghost hidden" id="access-logout" onclick="logOut()">Log out</button></span></div>
+          </div>
+        </div>
+
         <div class="grp">
           <div class="glabel"><div class="t">Export &amp; import</div><div class="d">Events and settings as an Excel file</div></div>
           <div class="gbody">
@@ -710,6 +736,13 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
               <div class="txt"><b>Updates from the internet</b><div id="online-state">—</div></div>
               <div class="btns"><button class="mbtn mbtn-ghost" id="online-check" onclick="onlineUpdate('check')">Check now</button><button class="mbtn mbtn-ghost hidden" id="online-install" onclick="onlineUpdate('install')">Install now</button></div>
             </div>
+            <div class="iorow" id="mail-row">
+              <div class="txt"><b>Update emails</b><div id="mail-state">—</div>
+                <div id="mail-ask" class="hidden" style="margin-top:6px"><div id="mail-for" style="margin-bottom:4px;color:var(--ink-muted)"></div><input type="email" id="mail-address" class="txtfield" placeholder="Email address" autocomplete="email" style="width:100%"></div>
+                <div id="mail-code-row" class="hidden" style="margin-top:6px"><input type="text" id="mail-code" class="txtfield" placeholder="Code" inputmode="numeric" autocomplete="one-time-code" style="width:9em"></div>
+              </div>
+              <div class="btns"><button class="mbtn mbtn-ghost hidden" id="mail-send" onclick="mailSendCode()">Send code</button><button class="mbtn mbtn-ghost hidden" id="mail-confirm" onclick="mailConfirm()">Confirm</button><button class="mbtn mbtn-ghost hidden" id="mail-change" onclick="mailChange()">Change</button><button class="mbtn mbtn-ghost hidden" id="mail-stop" onclick="mailStop()">Stop emails</button></div>
+            </div>
             <div class="iorow">
               <div class="txt"><b>Update key</b><div id="upd-key" style="font-family:var(--mono)">—</div></div>
               <div class="btns"><button class="mbtn mbtn-ghost" id="upd-key-paste" onclick="pasteUpdateKey()">Paste a key</button></div>
@@ -729,10 +762,13 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
         <div class="grp advanced">
           <div class="glabel"><div class="t">Advanced</div><div class="d">Calibration, debug tools</div></div>
           <div class="gbody">
-            <div id="ntp-list" title="Where the clock gets its time. It uses the first one that answers and moves on to the next when it doesn't. A server that fails while the internet works is marked Not recommended and asked last, until it has answered well for enough days. Drag ⠿ to change the order. A server you type in is checked before it's saved; at least one is needed">
+            <div class="subcluster" title="The clock sets its time by asking time servers on the internet - services that tell the exact time (NTP, the internet's standard for it). It asks the first one that answers and moves on to the next when it doesn't. A server that fails while the internet works is marked Not recommended and asked last, until it has answered well for enough days. Drag ⠿ to change the order. A server you type in is checked before it's saved; at least one is needed">
+              <div class="subcap subhead">Time servers<span class="subinfo">where the clock gets the exact time</span></div>
+            <div id="ntp-list">
             <div class="frow ntp-row" data-i="0"><span class="drag-handle">⠿</span><span class="k">NTP server 1</span><input type="text" class="txtfield" id="cfg-ntp0" onchange="ntpChanged(0)"><span class="ntp-note hidden" id="cfg-ntp0-note"></span></div>
             <div class="frow ntp-row" data-i="1"><span class="drag-handle">⠿</span><span class="k">NTP server 2</span><input type="text" class="txtfield" id="cfg-ntp1" onchange="ntpChanged(1)"><span class="ntp-note hidden" id="cfg-ntp1-note"></span></div>
             <div class="frow ntp-row" data-i="2"><span class="drag-handle">⠿</span><span class="k">NTP server 3</span><input type="text" class="txtfield" id="cfg-ntp2" onchange="ntpChanged(2)"><span class="ntp-note hidden" id="cfg-ntp2-note"></span></div>
+            </div>
             </div>
             <div class="subcluster" style="margin-top:8px" title="Test the clock at another date and time: it shows what it would show then, and runs on from there. One at a time - a shift, or a date to start from; each Apply replaces the last.">
               <div class="subcap subhead">Debug time<span class="subinfo">test the clock at another date</span></div>
@@ -774,7 +810,7 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
             </div>
             <div class="subcluster" style="margin-top:8px">
               <div class="subcap subhead">Clock data</div>
-              <div class="frow"><span class="k" title="The holidays, candle-lighting times etc. the clock downloads from Hebcal and keeps - not your own events">Holiday &amp; times data (from Hebcal)</span><span><button class="mbtn mbtn-ghost mbtn-sm" onclick="refreshCalendarData()">Refresh now</button> <button class="mbtn mbtn-ghost mbtn-sm" onclick="clearCalendarCache()">Clear cache</button></span></div>
+              <div class="frow"><span class="k" title="The holidays, candle-lighting times etc. the clock downloads from an online Hebrew calendar service and keeps - not your own events">Holiday &amp; times data (online)</span><span><button class="mbtn mbtn-ghost mbtn-sm" onclick="refreshCalendarData()">Refresh now</button> <button class="mbtn mbtn-ghost mbtn-sm" onclick="clearCalendarCache()">Clear cache</button></span></div>
               <div class="frow"><span class="k" title="Erases everything on the clock - settings, Wi-Fi, events, pictures, log - as if new. A backup file restores it all (the clock's setup page: Restore from backup).">Factory reset</span><button class="mbtn mbtn-danger mbtn-sm" onclick="factoryReset()">Factory reset...</button></div>
             </div>
             <div class="subcluster" style="margin-top:8px">
@@ -865,10 +901,9 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
       <label class="ev-cal"><input type="checkbox" id="ev-has-j" onchange="handleCalendarToggle('h')"> Hebrew</label>
       <div class="row3" id="sect-j">
         <input type="text" id="ev-j-d" placeholder="Day" title="כג, י״ח or 1" oninput="handleHebrewDayInput(this)" onblur="normalizeHebrewDayDisplay(this)">
-        <select id="ev-j-m" onchange="handleFieldInput('h')"><option value="">Month</option><option value="תשרי">תשרי</option><option value="חשוון">חשוון</option><option value="כסלו">כסלו</option><option value="טבת">טבת</option><option value="שבט">שבט</option><option value="אדר">אדר</option><option value="ניסן">ניסן</option><option value="אייר">אייר</option><option value="סיון">סיון</option><option value="תמוז">תמוז</option><option value="אב">אב</option><option value="אלול">אלול</option></select>
+        <select id="ev-j-m" onchange="handleFieldInput('h')"><option value="">Month</option><option value="תשרי">תשרי</option><option value="חשוון">חשוון</option><option value="כסלו">כסלו</option><option value="טבת">טבת</option><option value="שבט">שבט</option><option value="אדר">אדר</option><option value="אדר א׳">אדר א׳</option><option value="אדר ב׳">אדר ב׳</option><option value="ניסן">ניסן</option><option value="אייר">אייר</option><option value="סיון">סיון</option><option value="תמוז">תמוז</option><option value="אב">אב</option><option value="אלול">אלול</option></select>
         <input type="text" id="ev-j-y" placeholder="Year" title="תשמ״ח, 5748 or 748" oninput="handleHebrewYearInput(this)" onblur="normalizeHebrewYearDisplay(this)">
       </div>
-      <label id="row-adar2" class="ev-extra hidden"><input type="checkbox" id="ev-is-adar2" onchange="handleFieldInput('h')"> Adar II</label>
     </div>
 
     <input type="file" id="ev-photo-file" accept="image/*,video/*" class="hidden" onchange="loadPhotoFile(this.files[0]); this.value = ''">
@@ -877,7 +912,7 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
     <div id="ev-gallery" class="gallery hidden"></div>
 
     <div class="modal-footer">
-      <button class="mbtn mbtn-primary" onclick="persistEvent()">Save</button>
+      <button id="btn-save" class="mbtn mbtn-primary" onclick="persistEvent()">Save</button>
       <button class="mbtn mbtn-ghost" onclick="closeModal()">Cancel</button>
       <button id="btn-del" class="mbtn mbtn-danger hidden" onclick="deleteCurrentEvent()">Delete</button>
     </div>
@@ -932,12 +967,54 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
      this page keeps working with no internet access - see CLAUDE.md. -->
 <script src="/sortable.min.js"></script>
 <script>
+// A JavaScript error in this page goes to the clock's log too (2026-12-02): on the family's phone it is
+// otherwise invisible, gone with the tab. What, where, which browser; at most a few per page load.
+(function () {
+  let sent = 0;
+  function report(what) {
+    if (sent >= 5) return;
+    sent++;
+    const msg = ('page error: ' + what + ' | ' + location.pathname + location.hash + ' | ' + navigator.userAgent).slice(0, 200);   // a log line holds ~200
+    try { fetch('/api/debug/diagnostic-log/note', { method: 'POST', body: new URLSearchParams({ msg: msg }) }).catch(function () {}); } catch (e) { /* nowhere to say it */ }
+  }
+  window.addEventListener('error', function (e) {
+    report((e.message || 'error') + ' at ' + (e.filename || '?').split('/').pop() + ':' + (e.lineno || 0) + ':' + (e.colno || 0)
+           + (e.error && e.error.stack ? ' | ' + String(e.error.stack).split('\n').slice(0, 3).join(' < ') : ''));
+  });
+  window.addEventListener('unhandledrejection', function (e) {
+    const r = e.reason;
+    report('unhandled promise: ' + (r && r.stack ? String(r.stack).split('\n').slice(0, 3).join(' < ') : String(r)));
+  });
+})();
+
 // The page's own messages that tests check - defined once, here (the user, 2026-11-20: tests ask,
 // never copy). The page uses them by name through pt(); the tests read PAGE_TEXTS from the page
 // itself (sim/web_ui.py PW()); scripts/check_rules.py stops a build on a test's copy of one.
 // {} = what pt() fills in, in order. The clock's own words are the clock's list (/api/texts).
 const PAGE_TEXTS = {
+  screenCodeTitle: 'Code from the clock',
+  screenCodeAsk: 'Type the code the clock shows on its screen now:',
+  accessSaved: 'Access saved.',
+  accessPwNeeded: 'Type the password first.',
   notSaved: 'Not saved: {}',
+  detectNoAnswerYet: 'No answer yet - the clock keeps asking.',
+  placeSearching: 'Searching...',
+  placeNotTakenYet: 'The clock has not taken the new place yet - look again in a minute.',
+  placeNotFound: 'Not found',
+  placeSearchNoAnswer: 'No answer - try again',
+  placeSearchReplaced: 'Another search was started - search again',
+  updateKeySet: 'Update key set - updates are checked with it.',
+  // Settings' problems (Problems.h): how often and when, put right, the reasons before "OK, seen all"
+  problemTimesMany: '{} times, first {}, last {}',
+  problemTimeOnce: 'Once, {}',
+  problemTimeNotKnown: 'time not known',
+  problemReasonsCount: '{} different reasons',
+  problemPutRight: 'Put right {} - listed until "OK, seen".',
+  problemSeenNote: "Seen - not on the clock's screen",
+  problemReasonsTitle: 'What happened ({} times)',
+  problemReasonMany: '{} - {} times, last {}',
+  problemReasonOnce: '{} - {}',
+  problemSeenAll: 'OK, seen all',
   remindAtMost: 'remind at most {} days before.',
   clockAnsweredError: 'the clock answered with error {}.',
   ntpNotSaved: 'Could not connect to {}: {}. Not saved.',
@@ -947,14 +1024,38 @@ const PAGE_TEXTS = {
   ntpBeforeTime: 'before the clock had the time',
   ntpAnswersSaved: '{} answers - saved.',
   removed: 'Removed.',
-  debugTimeSet: "The clock now thinks it is {} - it fetches that date's calendar",
-  debugTimeBack: 'Back to real time',
+  resetBackupSaved: 'Backup saved - resetting the clock…',
+  resetNotDone: 'The clock was not reset.',
+  exportPicturesNotRead: 'these pictures could not be read from the clock: {} - try again',
+  debugTimeSet: "The clock now thinks it is {} - getting that date's calendar...",
+  debugTimeSetDone: "The clock now thinks it is {} - that date's calendar is loaded",
+  debugTimeBack: "Back to real time - getting today's calendar...",
+  debugTimeBackDone: "Back to real time - today's calendar is loaded",
+  wifiConnectedTo: 'Connected to {}',
+  wifiNotConnected: 'Not connected to {}: {}',
+  calendarRefreshing: 'Refreshing the calendar...',
+  calendarRefreshed: 'Calendar refreshed',
+  calendarNotRefreshed: 'Calendar not refreshed: {}',
+  cacheClearedDownloading: 'Calendar cache cleared - downloading it again...',
+  cacheDownloadedAgain: 'Calendar downloaded again',
+  cacheNotCleared: 'Error: Could not clear cache.',
+  workNotReported: 'The clock has not said it finished, after {} seconds - look again later.',
   notHebrewYear: '"{}" is not a Hebrew year - e.g. 5787, 787 or תשפ״ז',
   looksGregorian: ' ({} looks like a Gregorian year).',
   dateMismatch: 'Date mismatch: {}',
+  // plain Adar with a leap year (askWhichAdar - wording approved by the user, 2026-12-12)
+  whichAdarTitle: 'Which Adar?',
+  whichAdarBody: '{} is a leap year, so it has two months of Adar. Which one did you mean?',
+  whichAdarButton: '⁨{}⁩ — {}',   // the Hebrew day isolated (FSI..PDI): the dash drew on its left side
+  whichAdarNotAsked: 'Not saved - could not ask the clock for the two Adars: {}',
+  excelWhichAdar: '{} in {}: a leap year, so it has two months of Adar - write אדר א or אדר ב (or Yes / No in {}).',
   notMonthName: '{} is not a Hebrew month name (pick one from the dropdown).',
   notOneOf: '{} is not one of {}.',
   nothingChanged: 'Nothing was changed.',
+  notReached: 'The clock is not answering - trying again...',
+  noAnswerInTime: 'No answer from the clock within {} seconds - it may or may not have done it. Look again in a moment.',
+  eventSaving: 'Saving...',
+  discardEvent: 'Close without saving the changes?',
   notExported: '"{}" is not a file exported from this clock ({}).',
   notUpdateKey: 'Not an update key',
   restoredAll: 'Restored: {} events, settings, pictures.',
@@ -965,6 +1066,15 @@ const PAGE_TEXTS = {
   limitToast: '{}: {}.',
   cellTooLong: '{} is too long: {}.',
   settingsRowTooLong: 'Settings row {} ({}): "{}" is too long - {}.',
+  mailNotSet: 'Not set',
+  mailGoesTo: 'Sent to {}',
+  mailSending: 'Sending...',
+  mailChecking: 'Checking the code...',
+  mailCodeWaiting: 'Waiting for the code sent to {}',
+  mailForClock: 'Update emails for the clock "{}":',
+  namePickTitle: 'A name for this clock',
+  namePickUse: 'Use this name',
+  nameNotChecked: 'The name could not be checked - please try again.',
 };
 function pt(name, ...parts) {
   let i = 0;
@@ -982,7 +1092,16 @@ const H_MONTHS = ["תשרי","חשוון","כסלו","טבת","שבט","אדר",
 // The backend is the source of truth for whether a specific year actually
 // has that day; this is only a sane UI cap, not per-year validation.
 const G_MONTH_MAXDAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-const H_MONTH_MAXDAYS = {"תשרי":30,"חשוון":30,"כסלו":30,"טבת":29,"שבט":30,"אדר":30,"ניסן":30,"אייר":29,"סיון":30,"תמוז":29,"אב":30,"אלול":29};
+const H_MONTH_MAXDAYS = {"תשרי":30,"חשוון":30,"כסלו":30,"טבת":29,"שבט":30,"אדר":30,"אדר א׳":30,"אדר ב׳":29,"ניסן":30,"אייר":29,"סיון":30,"תמוז":29,"אב":30,"אלול":29};
+// The event editor's month list has Adar, Adar A and Adar B (2026-12-12, the user: "Adar A stays Adar A; only Adar
+// without A or B becomes Adar B" - the Adar II tick box is gone); events keep jMonth "אדר" + isAdarII, and isAdarI
+// for Adar A by name (it matters without a year: a leap year's first Adar), as the clock stores them.
+const ADAR_A = 'אדר א׳', ADAR_B = 'אדר ב׳';
+const monthPicked = () => v('ev-j-m') === ADAR_B ? { jMonth: 'אדר', isAdarII: true, isAdarI: false }
+  : v('ev-j-m') === ADAR_A ? { jMonth: 'אדר', isAdarII: false, isAdarI: true } : { jMonth: v('ev-j-m'), isAdarII: false, isAdarI: false };
+// The list entry for a saved date: a leap year's Adar is Adar A
+const monthEntry = (jMonth, isAdarII, isAdarI, y) => jMonth !== 'אדר' ? jMonth : isAdarII ? ADAR_B
+  : (isAdarI || (y > 0 && hebrewLeapYear(y))) ? ADAR_A : jMonth;
 
 // Static (not year-specific) month correspondence, used only to pick a
 // sensible starting month when switching Greg<->Heb calendar view - NOT a
@@ -1019,12 +1138,43 @@ function updateWifiGauge(rssi, connected) {
   el('wifi-dbm').textContent = (connected && rssi != null) ? ('[' + rssi + ' dBm]') : '';
 }
 
-// Stays up long enough to read (longer messages longer); a click closes it.
+// Stays until a click anywhere (it goes through the message, to what is under it), Escape, or MESSAGE_SHOW_MS
+// (2026-12-12, the user: a message goes away after a long time or a click).
+const MESSAGE_SHOW_MS = 60000;
 let toastTimer = null;
 function toast(msg) {
   el('toast').textContent = msg;
   showToast();
 }
+// Work the clock goes on doing after it answered (a download): the message says it is under way, then what the clock
+// reports - done, or why not (2026-12-12, the user: "Refreshing" replaced by "Refreshed" when the clock says so).
+// report(status) is null until the clock's status says it finished, then the message to show. No report within
+// WORK_REPORT_MAX_MS: said so plainly - never left at "...ing". Counted only while the page is seen: hidden, it asks
+// the clock nothing, so no report could have come (2026-12-13, the proxy audit: back after two minutes in another
+// app, "not reported" came while the status - asked at once on return - would have said done or why not).
+const WORK_REPORT_MAX_MS = 120000;
+const WORK_REPORT_TICK_MS = 1000;
+function untilReported(doing, report) {
+  toast(doing);
+  return new Promise(resolve => {
+    let waited = 0, last = Date.now();
+    const tick = setInterval(() => {
+      const now = Date.now();
+      if (!document.hidden) waited += now - last;
+      last = now;
+      if (waited >= WORK_REPORT_MAX_MS) finish(pt('workNotReported', WORK_REPORT_MAX_MS / 1000));
+    }, WORK_REPORT_TICK_MS);
+    const finish = text => { statusWatchers.delete(watch); clearInterval(tick); toast(text); resolve(); };
+    const watch = s => { const r = report(s); if (r) finish(r); };
+    statusWatchers.add(watch);
+  });
+}
+// A calendar download asked for (its ask number, from the clock's answer): done or why not, from /api/status
+const calendarReport = (s, ask, doneText) => {
+  const d = s.calendarDownload;
+  if (!d || !ask || d.ask < ask) return null;
+  return d.ok ? doneText : pt('calendarNotRefreshed', d.why);
+};
 // What the user was doing: the last thing clicked or focused (not the message itself).
 let toastAnchor = null, toastShownAt = 0;
 document.addEventListener('pointerdown', e => {
@@ -1045,7 +1195,9 @@ function showToast() {
   t.classList.remove('below', 'above', 'free');
   t.style.left = '0px'; t.style.top = '0px';
   t.classList.add('show');
+  t.dataset.shown = (+t.dataset.shown || 0) + 1;   // how many messages so far: a test tells a new "Saved" from the last one
   toastShownAt = Date.now();
+  toastTimer = setTimeout(hideToast, MESSAGE_SHOW_MS);
   const a = toastAnchor && toastAnchor.isConnected && toastAnchor.closest ? toastAnchor.closest('button,input,select,label,a,.frow,.content-row,.builtin-item,.day-row') || toastAnchor : null;
   const r = a && a.offsetParent !== null ? a.getBoundingClientRect() : null;
   const w = t.offsetWidth, h = t.offsetHeight, vw = window.innerWidth, vh = window.innerHeight;
@@ -1062,7 +1214,6 @@ function showToast() {
   t.style.top = Math.round(below ? r.bottom + 10 : r.top - 10 - h) + 'px';
   t.style.setProperty('--arrow-x', Math.round(Math.max(12, Math.min(w - 12, cx - left))) + 'px');
 }
-el('toast').addEventListener('click', e => { if (!e.target.closest('button')) hideToast(); });
 // Every save*() in Settings just does toast(await apiPost(...)) with no
 // try/catch of its own - this is the one place that handles failure, so
 // every caller gets it for free. Always resolves to a message to show:
@@ -1072,19 +1223,111 @@ el('toast').addEventListener('click', e => { if (!e.target.closest('button')) hi
 // POST: { ok, text } - ok = the clock did it (its status code), text = what it said. Whether it
 // worked is never read from the wording (2026-11-20: the compliance run, every clock text changed,
 // found "Saved" / "Backup restored" compared here - setup, restore and Detect stopped working).
+// Who may use the pages (the clock's Access.h): a refusal is 401 with X-Access - "login": the login page;
+// "screen-code": the clock shows a code, typed in here, then the same request again. Every fetch() of
+// this page goes through it (also the Record button's, the Excel export's...).
+const rawFetch = window.fetch.bind(window);
+let screenCodeAsking = null;   // one question at a time: requests waiting for it share it
+// This page turning the password on: its login comes with the save's answer - a request (the status poll)
+// that met the password before that answer is sent again after it, not taken for "logged out" (found by
+// the night runs, 2026-11-29: the page jumped to the login page right after Save)
+let accessSaving = null, accessSaves = 0;
+// An action gets its answer, or the page says plainly that none came (2026-12-12, the user: like any action, an
+// answer; none within a generous time - a clear message). Each sending waits ACTION_ANSWER_MAX_MS at most (a fresh
+// limit when sent again after a screen code); a file's bytes (FormData: pictures, updates) take longer on a weak
+// link and keep the browser's own. The error carries noAnswer; callers show its words (unreached(), below).
+const ACTION_ANSWER_MAX_MS = 60000;
+const unreached = (e, text) => e && e.noAnswer ? e.message : text;
+async function sendTimed(url, init) {
+  const action = init && init.method && init.method !== 'GET' && !init.signal && !(init.body instanceof FormData);
+  if (!action) return rawFetch(url, init);
+  try { return await rawFetch(url, Object.assign({}, init, { signal: AbortSignal.timeout(ACTION_ANSWER_MAX_MS) })); }
+  catch (e) {
+    if (!e || e.name !== 'TimeoutError') throw e;
+    const err = new Error(pt('noAnswerInTime', ACTION_ANSWER_MAX_MS / 1000));
+    err.noAnswer = true;
+    throw err;
+  }
+}
+window.fetch = async function (url, init) {
+  const sentAt = saveSent(init);
+  try { return await fetchWithAccess(url, init); } finally { saveAnswered(sentAt); }
+};
+async function fetchWithAccess(url, init) {
+  const saving = accessSaving, saves = accessSaves;
+  let r = await sendTimed(url, init);
+  if (r.status !== 401) return r;
+  let need = r.headers.get('X-Access');
+  if (need === 'login' && (saving || accessSaving || saves !== accessSaves)) {
+    await (accessSaving || saving);
+    r = await sendTimed(url, init);
+    if (r.status !== 401) return r;
+    need = r.headers.get('X-Access');
+  }
+  if (need === 'login') { setPageState('reloading'); location.href = '/login'; return new Promise(() => {}); }   // leaving this page
+  if (need === 'screen-code') {
+    screenCodeAsking = screenCodeAsking || askScreenCode().finally(() => { screenCodeAsking = null; });
+    if (await screenCodeAsking) r = await sendTimed(url, init);
+  }
+  return r;
+}
+const accessPost = async (path, obj) => {
+  const init = { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                 body: 'body=' + encodeURIComponent(JSON.stringify(obj)) };
+  const sentAt = saveSent(init);
+  try { return await sendTimed(path, init); } finally { saveAnswered(sentAt); }
+};
+async function askScreenCode() {   // true = typed in right (this browser may for a while)
+  let note = '';
+  try {
+    const r = await accessPost('/api/access/code', { purpose: 'screen' });
+    if (!r.ok) { toast(await r.text()); return false; }   // 429: no new code yet - the clock says when
+  } catch (e) { toast('Could not reach the device - check your connection.'); return false; }
+  for (;;) {
+    const p = document.createElement('div');
+    p.textContent = (note ? note + ' ' : '') + pt('screenCodeAsk');
+    const box = document.createElement('input');
+    box.id = 'screen-code-box'; box.className = 'txtfield'; box.inputMode = 'numeric'; box.autocomplete = 'one-time-code';
+    setTimeout(() => box.focus(), 50);
+    const v = await askBox(pt('screenCodeTitle'), [p, box], [{ label: 'OK', value: 'ok', cls: 'mbtn-primary' }]);
+    if (v !== 'ok') return false;   // the request then says why (the clock's words)
+    const r = await accessPost('/api/access/check', { code: box.value });
+    if (r.ok) return true;
+    note = await r.text();
+  }
+}
+async function logOut() { await accessPost('/api/logout', {}); setPageState('reloading'); location.href = '/login'; }
+
+// keepalive: a save is finished by the browser even if the page is left (a reload, the tab closed) while it waits
+// for a free connection or for its answer - else it is dropped, often unsent (2026-12-04, a live save lost to a
+// reload). Small bodies only: the browser allows 64 KB of them on their way at once, and refuses beyond that.
+const KEEPALIVE_MAX_BYTES = 8192;
 async function apiSend(url, obj) {
   try {
-    const r = await fetch(url, { method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'body=' + encodeURIComponent(JSON.stringify(obj)) });
+    const body = 'body=' + encodeURIComponent(JSON.stringify(obj));
+    const r = await fetch(url, { method: 'POST', keepalive: body.length <= KEEPALIVE_MAX_BYTES,
+                                 headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body });
     const text = await r.text();
     if (r.ok) return { ok: true, text, headers: r.headers };
     console.error('apiPost failed:', url, r.status, text);
     return { ok: false, text: text.trim() || `The clock could not do that (error ${r.status}).`, headers: r.headers };
   } catch (e) {
     console.error('apiPost failed:', url, e);
-    return { ok: false, text: 'Could not reach the device - check your connection.' };
+    return { ok: false, text: unreached(e, 'Could not reach the device - check your connection.') };
   }
 }
 async function apiPost(url, obj) { return (await apiSend(url, obj)).text; }
+// A loader two things may start at once (a button, and an answer arriving): only its newest call's answers are
+// used - an older call answered last showed its older numbers (2026-12-13: Settings' free room, one picture off).
+// const current = newestCall('name'); ... after each await: if (!current()) return;
+const callNumbers = {};
+function newestCall(name) { const n = callNumbers[name] = (callNumbers[name] || 0) + 1; return () => callNumbers[name] === n; }
+// Work that reaches the clock in steps (a reset after its backup; an import or restore: pictures, events,
+// settings): leaving the page midway leaves it half done - while fn runs the browser asks before the page
+// is left (in its own words: a page can't choose them). 2026-12-05.
+let underway = 0;
+addEventListener('beforeunload', e => { if (underway) { e.preventDefault(); e.returnValue = ''; } });
+async function keepPageWhile(fn) { underway++; try { return await fn(); } finally { underway--; } }
 // fetch() + JSON for requests that return data. Throws an Error whose
 // message is plain language, ready to append to a toast: network failure,
 // an HTTP error status (the clock's own text when it sent one), or a reply
@@ -1095,6 +1338,7 @@ async function apiJson(url, opts) {
     r = await fetch(url, opts);
   } catch (e) {
     console.error('Request failed:', url, e);
+    if (e && e.noAnswer) throw e;
     throw new Error('could not reach the clock - check your connection.');
   }
   if (!r.ok) {
@@ -1139,7 +1383,12 @@ const CONTENT_TYPES = {
 // A row may have several (a list).
 const CONTENT_EXTRAS = {
   events: [{ cfg: 'eventDayChange', title: 'When an event on a Hebrew date starts and ends',
-          options: [[0, 'Hebrew-date event message: evening before'], [1, 'Hebrew-date event message: midnight']] }],
+          options: [[0, 'Hebrew-date event message: evening before'], [1, 'Hebrew-date event message: midnight']] },
+        // A yahrzeit from a common year's Adar, in a leap year (Config.h AdarYahrzeit - the family's custom)
+        // (the user, 2026-12-12: the custom's name in each choice; "both" is an Ashkenazi custom)
+        { cfg: 'adarYahrzeit', title: 'A yahrzeit from Adar of a common year, in a leap year: the Sephardi custom (Adar B) or the Ashkenazi one (Adar A, or both)',
+          options: [[1, 'Adar yahrzeit in a leap year: Sephardi, Adar B'], [0, 'Adar yahrzeit in a leap year: Ashkenazi, Adar A'],
+                    [2, 'Adar yahrzeit in a leap year: Ashkenazi, both Adars']] }],
   omer: [{ cfg: 'omerMode', dir: 'rtl', title: 'How the Omer count is worded on the clock (shown for day 23)',
           options: [[1, '23 לעומר'], [4, '23 = 3 שבועות + 2 ימים'], [3, '23 שהם 3 שבועות + 2 ימים לעומר'], [2, 'היום שלושה ועשרים יום, שהם שלושה שבועות ושני ימים לעומר']] }],
   prayerswitch: [{ cfg: 'nusach', dir: 'rtl', title: 'Wording of the rain request',
@@ -1166,9 +1415,22 @@ CONTENT_EXTRAS.parasha = [{ cfg: 'parashaFrom', title: 'When it shows: all week,
 CONTENT_EXTRAS.mevarchim = [{ cfg: 'mevarchimFrom', title: 'When it shows', options: [[3, 'Like Parasha'], [2, 'All week'], ...FROM_SHABBAT] },
   showUntil('mevarchimUntil', 'Havdalah', v => v.mevarchimFrom < 2)];
 const SHOW_KEYS = ['candle', 'havdalah', 'fast', 'parasha', 'mevarchim'];
-const contentExtraValues = { omerMode: 1, prayerSwitchDays: 1, nusach: 0, eventDayChange: 0 };   // + the show keys, from the clock's settings
+const contentExtraValues = { omerMode: 1, prayerSwitchDays: 1, nusach: 0, eventDayChange: 0, adarYahrzeit: 0 };   // + the show keys, from the clock's settings
 const CONTENT_ORDER_DEFAULT = ['events','candle','havdalah','holiday','mevarchim','parasha','omer','dafyomi','mishnayomit','hebrewdate','gregoriandate','fast','prayerswitch'];
 
+// A row's choices: the clock's own range (/api/limits contentFrequency - 0 = Off, N = every Nth round).
+function freqOptions() {
+  const [lo, hi] = (LIMITS && LIMITS.ranges && LIMITS.ranges.contentFrequency) || [0, 1];
+  const out = [];
+  for (let v = lo; v <= hi; v++) out.push(v);
+  return out;
+}
+function freqLabel(v) {
+  if (v === 0) return 'Off';
+  if (v === 1) return 'Every time';
+  const end = v % 100 >= 11 && v % 100 <= 13 ? 'th' : ({ 1: 'st', 2: 'nd', 3: 'rd' })[v % 10] || 'th';
+  return 'Every ' + v + end;
+}
 function renderContentOrder(order, freq) {
   const list = el('content-order-list');
   list.innerHTML = '';
@@ -1188,15 +1450,10 @@ function renderContentOrder(order, freq) {
         ? '<label class="content-check" title="' + x.title + '"><input type="checkbox" class="content-tick" data-cfg="' + x.cfg + '">' + x.check + '</label>'
         : '<select class="content-extra" dir="' + (x.dir || 'ltr') + '" data-cfg="' + x.cfg + '" title="' + x.title + '">' +
           x.options.map(([val, label]) => '<option value="' + val + '">' + label + '</option>').join('') + '</select>').join('') +
-      '<select class="content-freq">' +
-        '<option value="0">Off</option>' +
-        '<option value="1">Every time</option>' +
-        '<option value="2">Every 2nd</option>' +
-        '<option value="3">Every 3rd</option>' +
-        '<option value="4">Every 4th</option>' +
+      '<select class="content-freq">' + freqOptions().map(v => '<option value="' + v + '">' + freqLabel(v) + '</option>').join('') +
       '</select>';
     const f = (freq && freq[key] !== undefined) ? freq[key] : 1;
-    row.querySelector('.content-freq').value = [0,1,2,3,4].indexOf(f) >= 0 ? f : 1;
+    row.querySelector('.content-freq').value = freqOptions().includes(f) ? f : 1;
     row.querySelectorAll('.content-extra').forEach(s => { s.value = String(contentExtraValues[s.dataset.cfg]); });
     row.querySelectorAll('.content-tick').forEach(c => { c.checked = !!contentExtraValues[c.dataset.cfg]; });
     syncContentExtras(row);
@@ -1204,6 +1461,27 @@ function renderContentOrder(order, freq) {
     row.querySelectorAll('select').forEach(fitWidestOption);   // on the page: its font is known only there
   });
   if (el('view-settings').classList.contains('active')) filterSettings();   // a search in progress covers the new rows too
+}
+
+// The drag library is its own file (the script tag above), and a page opened just as the clock restarts can miss
+// it (2026-12-06: the clock's own Wi-Fi page opened at a factory reset's restart - the file's request cut,
+// "Sortable is not defined", the whole page stuck at Loading for good). The page never depends on it: every
+// draggable list is made through here - at once if it is there, else when it arrives, asked again until it does.
+const sortableWaiting = [];
+function makeSortable(list, options) {
+  if (window.Sortable) { Sortable.create(list, options); return; }
+  sortableWaiting.push([list, options]);
+  if (sortableWaiting.length === 1) loadSortable(1000);
+}
+function loadSortable(waitMs) {
+  const s = document.createElement('script');
+  s.src = '/sortable.min.js';
+  s.onload = () => {
+    if (!window.Sortable) { s.onerror(); return; }   // an answer that wasn't the library
+    sortableWaiting.splice(0).forEach(([list, options]) => Sortable.create(list, options));
+  };
+  s.onerror = () => { s.remove(); setTimeout(() => loadSortable(Math.min(2 * waitMs, 30000)), waitMs); };
+  document.head.append(s);
 }
 
 // Created once, on the empty static container (populated later by
@@ -1214,11 +1492,11 @@ function renderContentOrder(order, freq) {
 // which had real bugs (one let the saved order lag the visual drag
 // position on fast drags; a fix for that could still hang) - rather than
 // a third attempt, this is the standard library for exactly this job.
-Sortable.create(el('content-order-list'), {
+makeSortable(el('content-order-list'), {
   handle: '.drag-handle',
   animation: 150,
   chosenClass: 'dragging', // reuses the existing .content-row.dragging{opacity:.5} rule
-  onEnd: () => liveSave({ contentOrder: currentContentOrder() })
+  onEnd: () => { markEdited('content-order-list'); liveSave({ contentOrder: currentContentOrder() }); }
 });
 el('content-order-list').addEventListener('change', e => {
   if (e.target.classList.contains('content-freq')) liveSave({ contentFrequency: currentContentFrequency() });
@@ -1287,6 +1565,7 @@ function setRotMode(mode) {
 // Event types and their default icons: the clock's (/api/limits eventTypes);
 // the last one is an unknown type's.
 function getIconForEventType(type) {
+  if (!LIMITS) return '';   // (limitsReady: the clock's list still on its way)
   const t = LIMITS.eventTypes;
   return (t.find(x => x.type === type) || t[t.length - 1]).icon;
 }
@@ -1329,7 +1608,7 @@ function updateTodayHebrew(s) {
 
 function goToToday() {
   if (state.mode === 'g') {
-    state.monthIdx = new Date().getMonth();
+    state.monthIdx = clockToday().getMonth();
   } else if (todayHebrew) {
     const idx = H_MONTHS.indexOf(todayHebrew.month);
     if (idx >= 0) state.monthIdx = idx;
@@ -1402,7 +1681,8 @@ NARROW_MQ.addEventListener('change', renderStrip);
 function renderDayRow(parent, num, heb) {
   const dayEvents = getEventsForDate(num);
   const row = document.createElement('div'); row.className = 'dayrow';
-  const isToday = (state.mode==='g' && state.monthIdx === new Date().getMonth() && num === new Date().getDate())
+  const t = clockToday();   // the clock's day, like the Hebrew view's (2026-12-05: the computer's here)
+  const isToday = (state.mode==='g' && state.monthIdx === t.getMonth() && num === t.getDate())
     || (state.mode==='h' && todayHebrew && H_MONTHS[state.monthIdx] === todayHebrew.month && num === todayHebrew.day);
   if (isToday) row.classList.add('today');
 
@@ -1558,7 +1838,9 @@ function addHebSpin(id, kind, onChange) {
   const step = async d => {
     let cur = kind === 'day' ? parseHebrewDay(input.value) : parseHebrewYear(input.value);
     if (!cur) {
+      const typed = input.value;
       try { const h = await todayHeb(); cur = kind === 'day' ? h.d : h.y - 5000; } catch (e) { cur = kind === 'day' ? 1 : 787; }
+      if (input.value !== typed) return;   // typed in while today's date was asked: what was typed stays (2026-12-11, a code review)
       d = 0;
     }
     const next = Math.max(1, Math.min(kind === 'day' ? 30 : 999, cur + d));
@@ -1637,15 +1919,15 @@ document.querySelectorAll('[data-cal-resizable]').forEach(container => {
   const left = container.querySelector('[data-cal-left]');
   if (!handle || !left) return;
 
+  // As shares of the width (fr), set at once: no measuring, so no waiting for the first frame - the page is
+  // never "ready" with the old split still showing (2026-12-14: restored a frame later, after data-ready),
+  // and a resized window keeps the ratio. minmax(0, ...) lets a column narrower than its content, as px did.
   function applyRatio(ratio) {
-    const rect = container.getBoundingClientRect();
     const handleW = handle.getBoundingClientRect().width || 14;
-    const totalW = rect.width - handleW;
-    const leftW = totalW * ratio;
-    container.style.gridTemplateColumns = leftW + 'px ' + handleW + 'px ' + (totalW - leftW) + 'px';
+    container.style.gridTemplateColumns = 'minmax(0,' + ratio + 'fr) ' + handleW + 'px minmax(0,' + (1 - ratio) + 'fr)';
   }
   const saved = parseFloat(localStorage.getItem(CAL_RATIO_KEY));
-  if (saved) requestAnimationFrame(() => applyRatio(saved));
+  if (saved > 0 && saved < 1) applyRatio(saved);
 
   handle.addEventListener('mousedown', (e) => {
     e.preventDefault();
@@ -1676,10 +1958,73 @@ document.querySelectorAll('[data-cal-resizable]').forEach(container => {
 });
 
 /* ── Status / config / preview loading ── */
+// What the clock says vs what the user just changed (2026-11-30): a reader of the clock's values (the status
+// poll, the settings load, the page-protection settings) whose answer left the clock BEFORE the user changed a
+// control must not set that control - it would put back what was just changed (found twice: the log level
+// "warn" -> "info" by a late status answer; the protection menu "own" -> "off" by a late settings answer, the
+// password box hidden). Every change the user makes is counted, per control; fromClock() tells a reader whether
+// it may set one. Readers note `const since = userEdits;` before they ask.
+// A change counts until the clock has it (2026-12-10, a QA loop: "warn" chosen, a status ask that left AFTER the
+// change but was answered BEFORE the clock had the change's save put "info" back in the box - and the next
+// choice saved "info"): when a save to the clock is answered, every control changed before it left counts as
+// changed again, so an answer that left before that is "from before" too. While saves are open, each answer
+// does so for every change since the page last had none open (two saves may be answered in either order).
+// And while such a save is still open, no answer may set a control changed since then (2026-12-11, a QA loop: the
+// same "warn" -> "info", by a status ask answered BEFORE the save was - the clock may answer it first).
+let userEdits = 0;
+const editedAt = {};   // control id -> userEdits at its last change, or at the last answer of a save carrying it
+const byUser = {};     // control id -> userEdits at the user's own last change of it
+// A control without an id of its own (a range's handle, a content row's choice) counts as a change of the
+// nearest container with one ('dr-bright', 'content-order-list') - 2026-12-11, a code review: those were never
+// marked, and a settings answer from before put them back. Clicked choices (no input event) call markEdited().
+function markEdited(id) { if (id) byUser[id] = editedAt[id] = ++userEdits; }
+['input', 'change'].forEach(t => document.addEventListener(t, e => {
+  const t2 = e.target;
+  if (t2 && t2.id) markEdited(t2.id);
+  else if (t2 && t2.closest) { const box = t2.closest('[id]'); if (box) markEdited(box.id); }
+}, true));
+const fromClock = (id, since) => (editedAt[id] || 0) <= since && !(savesOpen > 0 && (byUser[id] || 0) > idleMark);
+let savesOpen = 0, idleMark = 0;   // saves sent, not yet answered; userEdits when none was open
+function saveSent(init) {   // a request that changes something on the clock: its moment (null: a read)
+  if (!init || !init.method || init.method === 'GET') return null;
+  savesOpen++;
+  return userEdits;
+}
+function saveAnswered(sentAt) {
+  if (sentAt === null) return;
+  for (const id in byUser) if (byUser[id] > idleMark && byUser[id] <= sentAt) editedAt[id] = ++userEdits;
+  if (--savesOpen === 0) idleMark = userEdits;
+}
+function setFromClock(id, prop, value, since) {   // the control's value/checked from the clock - unless changed since
+  const e = el(id);
+  if (!e || !fromClock(id, since)) return false;
+  e[prop] = value;
+  return true;
+}
+let statusFromBefore = false;   // the status answer is older than a change of one of its controls
+// Updates from the internet: the clock's count of installs that didn't happen, as last seen; and as it was when
+// Install was pressed (null: none pressed) - a higher count after it = that Install refused, the message says why
+let onlineFailedSeen = 0, onlineInstallFrom = null;
+// The status asks never pile up, and an answer older than one already shown is dropped (2026-12-11, a code review:
+// on a weak link a new ask left every second while the last was still out - they took the browser's few connections
+// from the saves, and could be answered in any order). The every-second ask skips while one is out (statusOpen).
+let statusAsked = 0, statusShown = 0, statusOpen = 0;
+const statusWatchers = new Set();   // called with each status answer: work waiting for the clock's report (untilReported())
 async function loadStatus() {
+  const mine = ++statusAsked;
+  statusOpen++;
+  try { return await statusRound(mine); } finally { statusOpen--; }
+}
+async function statusRound(mine) {
   try {
+    const since = userEdits, mailAsked = mailAsks;
     const s = await apiJson('/api/status');
+    if (mine < statusShown) return true;   // a newer answer is already shown
+    statusShown = mine;
+    statusWatchers.forEach(w => w(s));   // work waiting for the clock's report (untilReported())
+    statusFromBefore = !['cfg-log-level', 'cfg-log-keep', 'dl-freeze'].every(id => fromClock(id, since)) || demoToggles !== demoToggles0(since);
     el('fw-version').textContent = 'v' + (s.firmware || '1.0.0');
+    if ((s.date || '') !== clockDate) { clockDate = s.date || ''; if (state.mode === 'g') renderStrip(); }   // its today row moves with it
     el('wifi-ssid').textContent = s.ssid || '(none)';
     if (connectedSsid !== (s.ssid || '')) { connectedSsid = s.ssid || ''; markConnectedWifi(); }
     clockApSsid = s.apSsid || clockApSsid;
@@ -1695,17 +2040,28 @@ async function loadStatus() {
       const word = { checking: 'Checking...', downloading: 'Downloading...', installing: 'Installing...', restarting: 'Installed - restarting...' }[o.state];
       el('online-state').textContent = word || ((o.message || 'Not checked yet') + (o.lastCheck ? ' (checked ' + o.lastCheck + ')' : ''));
       el('online-state').style.color = o.feedMissingSince ? 'var(--danger)' : '';
-      // What the clock found wrong by itself, at the top of Settings at once (the screen says
-      // "Error - see Settings" after some days) - the user, 2026-11-15
-      const probs = o.feedMissingSince
-        ? ['The update feed is not there since ' + o.feedMissingSince + ' - the clock can get no updates from the internet. ' +
-           'Tell whoever maintains the clock. (' + (o.message || '') + ')'] : [];
-      el('clock-problems').innerHTML = probs.length ? '<b>Something is wrong:</b><br>' + probs.map(htmlEsc).join('<br>') + seenLine('feed', o.feedMissingSeen) : '';
-      el('clock-problems').classList.toggle('hidden', !probs.length);
       el('online-install').classList.toggle('hidden', !o.available || busy);
       if (o.available) el('online-install').textContent = 'Install ' + o.available;
       el('online-check').disabled = busy;
+      // Install pressed and the clock didn't install: its reason replaces "Installing..." (2026-12-06: that stayed up
+      // beside "The download failed" until a click)
+      onlineFailedSeen = o.installsFailed || 0;
+      if (onlineInstallFrom !== null && onlineFailedSeen > onlineInstallFrom && !busy) {
+        onlineInstallFrom = null;
+        toast(o.message);
+      }
     }
+    if (s.mail) showMailStatus(s.mail, mailAsked);
+    // What the clock found wrong by itself (Problems.h), at the top of Settings at once (the screen says
+    // "Error - see Settings") - the user, 2026-11-15; each with how many times and when, and one "OK, seen" for
+    // every time the page shows (2026-12-06). The texts too long have their own box (their fields marked).
+    const probs = s.problems || [];
+    shownProblems = {};
+    probs.forEach(p => { shownProblems[p.which] = p; });
+    const box = probs.filter(p => p.which !== 'texts');
+    setHtmlIfChanged('clock-problems', box.length ? '<b>Something is wrong:</b>' + box.map(p => '<div data-problem="' + p.which + '">' + htmlEsc(p.text) + problemLine(p) + '</div>').join('') : '');
+    el('clock-problems').classList.toggle('hidden', !box.length);
+    showKeptTexts(s.textNotes || [], shownProblems.texts);
     // The update key (UpdateKeyState.h): its short id, or - none - in red what that means
     if (s.updateKeyId !== undefined) {
       const k = el('upd-key');
@@ -1725,13 +2081,15 @@ async function loadStatus() {
       if (s.roomDarkPct != null) roomRange.set(s.roomDarkPct, s.roomLightPct);
     }
     syncDisplayLink(s);
-    syncDemo(s);
+    if (!statusFromBefore) syncDemo(s);   // (toggleDemo() calls it with its own new state)
     // Used to be baked into the HTML server-side on every page load via a
     // %TOKEN% scan; now read from here, which is already polled every
     // second - saveWifi() has no reason to touch the title/brand
     // itself, so a rename still shows up within a second via this poll
     // instead of needing a reload.
     if (s.projectNameText) {
+      clockNameText = s.projectNameText;
+      el('mail-for').textContent = pt('mailForClock', clockNameText);   // the emails name the clock: the user sees which name goes out
       document.title = s.projectNameText;
       const bn = el('brand-name');
       if (bn) bn.textContent = s.projectNameText;
@@ -1741,7 +2099,7 @@ async function loadStatus() {
     // set for a while or always, so this poll is its one source of truth,
     // but skip the instant right after the user's own change until this
     // round-trips.
-    if (ll && s.logLevel && document.activeElement !== ll) ll.value = s.logLevel;
+    if (ll && s.logLevel && !statusFromBefore && document.activeElement !== ll) ll.value = s.logLevel;
     showLogKeep(s);
     updateTodayHebrew(s);
   } catch (e) {
@@ -1750,14 +2108,16 @@ async function loadStatus() {
     // before anyone noticed. Console only, not a toast: a toast every
     // second during a brief connectivity blip would be its own kind of bug.
     console.error('loadStatus failed:', e);
+    return false;
   }
+  return true;
 }
 
 /* ── Screen connection test (Advanced) ──
    Freeze is applied live and never saved. */
 function syncDisplayLink(s) {
   const fz = el('dl-freeze');
-  if (fz && document.activeElement !== fz) fz.checked = !!s.displayFrozen;
+  if (fz && !statusFromBefore && document.activeElement !== fz) fz.checked = !!s.displayFrozen;
   const bl = el('dl-blit');
   if (bl) bl.textContent = s.displayFrozen ? '(frozen - nothing sent)' : `${(s.displayBlitUs / 1000).toFixed(1)} ms`;
 }
@@ -1774,7 +2134,11 @@ function syncDemo(s) {
   const b = el('demo-btn');
   if (b) b.textContent = demoRunning ? 'Stop demo' : 'Start demo';
 }
+let demoToggledAt = 0;
+const demoToggles0 = since => demoToggledAt > since ? -1 : demoToggles;
+let demoToggles = 0;
 async function toggleDemo() {
+  demoToggledAt = ++userEdits; demoToggles++;
   const on = !demoRunning;
   toast(await apiPost('/api/demo', { on }));
   syncDemo({ demo: on });
@@ -1791,10 +2155,10 @@ async function setLogLevel() {
   toast(await apiPost('/api/debug/log-level', { level, persist: keep === 'always' ? '1' : '0', hours: keep === 'always' ? '0' : keep }));
   loadStatus();
 }
-const logKeepKb = () => 2 * LIMITS.logFileMaxBytes / 1024;   // the log file and its previous one
+const logKeepKb = () => LIMITS ? 2 * LIMITS.logFileMaxBytes / 1024 : 0;   // the log file and its previous one
 function showLogKeep(s) {
   const keep = el('cfg-log-keep');
-  if (!keep || document.activeElement === keep) return;
+  if (!keep || statusFromBefore || document.activeElement === keep) return;
   if (s.logLevelKeep === 'restart') keep.value = '0';
   else if (s.logLevelKeep === 'always') keep.value = 'always';
   else if (s.logLevelKeep === 'until' && (keep.value === '0' || keep.value === 'always')) keep.value = '24';
@@ -1839,6 +2203,7 @@ function utf8Fit(s, max) {
 // How a text limit is said, everywhere (typing, Excel import, kept texts).
 const TEXT_LIMIT_LABEL = { name: 'Event name', projectName: 'Clock name', wifiSSID: 'Network name', wifiPassword: 'Wi-Fi password', separator: 'Separator' };
 function textLimitText(key) {
+  if (!LIMITS) return '';
   const max = LIMITS.textBytes[key];
   if (key === 'projectName') return pt('limitLetters', max);
   if (key === 'wifiPassword' || key === 'wifiSSID') return pt('limitChars', max);   // plain characters only (the clock refuses others)
@@ -1852,33 +2217,62 @@ document.addEventListener('input', e => {
   inp.classList.remove('field-missing');
 }, true);
 // Texts too long in the clock's own files - an older version's, or edited by
-// hand (2026-11-13). The clock keeps what fits and says so (/api/config
+// hand (2026-11-13). The clock keeps what fits and says so (/api/status and /api/config
 // "textNotes", Storage.h); listed at the top of Settings, their fields marked,
-// until each is saved again.
-function checkKeptTexts(cfg) {
-  const notes = cfg.textNotes || [];
+// until each is saved again - refreshed with the status (2026-12-06).
+function checkKeptTexts(notes) {   // the fields marked
+  notes = notes || [];
   const has = key => notes.some(n => n.key === key);
   el('cfg-name').classList.toggle('field-missing', has('projectName'));
   for (let n = 1; n <= WIFI_SLOTS; n++) el('cfg-ssid-display-' + n).classList.toggle('field-missing', has(wifiKey('wifiSSID', n)));
-  el('kept-texts').innerHTML = notes.length
-    ? '<b>Too long for this version - please change:</b><br>' + notes.map(n => htmlEsc(n.text)).join('<br>') + seenLine('texts', cfg.textNotesSeen) : '';
-  el('kept-texts').classList.toggle('hidden', !notes.length);
 }
-// Under each problem the clock found by itself (the user, 2026-11-15): "OK, seen" takes it off the
-// clock's screen ("Error - see Settings" goes when every one is seen or put right); it stays listed
-// here until put right.
-function seenLine(which, seen) {
-  return '<div style="margin-top:6px">' + (seen
-    ? '<span style="color:var(--muted)">Seen - not on the clock\'s screen</span>'
-    : '<button class="mbtn mbtn-ghost" id="seen-' + which + '" onclick="problemSeen(\'' + which + '\')">OK, seen</button>') + '</div>';
+function showKeptTexts(notes, p) {   // p: their problem (count, times, "OK, seen") - kept until seen after they are put right
+  checkKeptTexts(notes);
+  const show = notes.length || p;
+  setHtmlIfChanged('kept-texts', show ? '<div data-problem="texts"><b>Too long for this version - please change:</b><br>' +
+    (notes.length ? notes.map(n => htmlEsc(n.text)).join('<br>') : htmlEsc(p.text)) + problemLine(p) + '</div>' : '');
+  el('kept-texts').classList.toggle('hidden', !show);
+}
+// A box rebuilt every second only when its contents changed: a click in it isn't lost to a rebuild under the pointer.
+function setHtmlIfChanged(id, html) { const e = el(id); if (e.dataset.html !== html) { e.dataset.html = html; e.innerHTML = html; } }
+// Each problem the clock found by itself (the user, 2026-11-15 / 2026-12-06): how many times since the last "OK,
+// seen", first and last; its different reasons; "put right" if it went before anyone saw it. "OK, seen" takes it off
+// the clock's screen ("Error - see Settings" goes when every one is seen or put right) - for every time this page
+// shows: one that happened since is refused by the clock, and shown. With several reasons they are listed first,
+// each on its own line, and "OK, seen all" covers them.
+let shownProblems = {};   // which -> the record this page shows (its "OK, seen" names that one)
+const whenText = t => t || pt('problemTimeNotKnown');
+function problemWhen(p) {
+  let s = p.count > 1 ? pt('problemTimesMany', p.count, whenText(p.first), whenText(p.last)) : pt('problemTimeOnce', whenText(p.last));
+  if (p.reasons && p.reasons.length > 1) s += ' - ' + pt('problemReasonsCount', p.reasons.length);
+  return s;
+}
+function problemLine(p) {
+  if (!p) return '';
+  let h = '<div data-when style="margin-top:4px;color:var(--muted)">' + htmlEsc(problemWhen(p)) + '</div>';
+  if (p.putRight && !p.seen) h += '<div data-put-right style="margin-top:4px;color:var(--muted)">' + htmlEsc(pt('problemPutRight', whenText(p.fixed))) + '</div>';
+  return h + '<div style="margin-top:6px">' + (p.seen
+    ? '<span style="color:var(--muted)">' + htmlEsc(pt('problemSeenNote')) + '</span>'
+    : '<button class="mbtn mbtn-ghost" id="seen-' + p.which + '" data-tag="' + (Number(p.tag) || 0) + '" onclick="problemSeen(\'' + p.which + '\')">OK, seen</button>') + '</div>';
 }
 async function problemSeen(which) {
-  const reply = await apiPost('/api/problems/seen', { which });
-  if (reply !== 'OK') { toast(reply); return; }
-  if (which === 'texts') refreshTextNotes(); else loadStatus();
+  const p = shownProblems[which];   // as shown now: a later refresh doesn't change what this click covers
+  if (!p) return;
+  if (p.reasons && p.reasons.length > 1) {
+    const lines = p.reasons.map(r => {
+      const d = document.createElement('div');
+      d.dataset.reason = '';
+      d.textContent = r.count > 1 ? pt('problemReasonMany', r.text, r.count, whenText(r.last)) : pt('problemReasonOnce', r.text, whenText(r.last));
+      return d;
+    });
+    if (!await askBox(pt('problemReasonsTitle', p.count), lines, [{ label: pt('problemSeenAll'), value: true, cls: 'mbtn-primary' }])) return;
+  }
+  const reply = await apiSend('/api/problems/seen', { which, tag: p.tag });
+  if (!reply.ok) toast(reply.text);   // refused: the clock's reason - and the problems shown as they are now
+  loadStatus();
 }
-// Only the notes (an event saved or deleted may have fixed one) - not the fields.
-function refreshTextNotes() { apiJson('/api/config').then(checkKeptTexts).catch(() => {}); }
+// After a change that may have put a text right (an event saved or deleted): the problems asked at once.
+function refreshTextNotes() { loadStatus(); }
 // The window's height changed: how tall pictures are made follows it.
 let limitsTimer = null;
 function refreshLimitsSoon() {
@@ -1886,82 +2280,118 @@ function refreshLimitsSoon() {
   limitsTimer = setTimeout(async () => { try { LIMITS = await apiJson('/api/limits'); applyLimits(); } catch (e) { /* the next change asks again */ } }, 1200);
 }
 
-async function loadConfig() {
+// Two loads may overlap (a save's, a wait's, the page's own): only the newest one's answer is shown - an older
+// answer arriving last put back settings from before a change (2026-12-13, the proxy audit). An older call answers
+// with the newest one's result, so its caller still reads the settings as they are now.
+let configLoading = null;
+function loadConfig(sinceArg) {   // true = the clock's settings are in the page
+  const current = newestCall('config');
+  return configLoading = loadConfigOnce(sinceArg, current);
+}
+async function loadConfigOnce(sinceArg, current) {
+  // (fromClock: what the user changed while this was asked stays - or since sinceArg, a caller that waited first)
+  const since = sinceArg === undefined ? userEdits : sinceArg;
   let cfg;
   await limitsReady;   // the sliders' ranges first: a value outside a slider's range would be cut
   try {
     cfg = await apiJson('/api/config');
   } catch (e) {
+    if (!current()) return configLoading;
     console.error('loadConfig failed:', e);
     toast('Could not load settings: ' + e.message);
-    return;
+    return false;
   }
+  if (!current()) return configLoading;   // a newer load shows the settings
   // Every value below comes from the firmware, which always sends all of
   // them (defaults live in Config.h, nowhere else) - no fallbacks here, so
   // the page can never show a default that differs from the clock's.
-  el('cfg-name').value = cfg.projectName;
+  setFromClock('cfg-name', 'value', cfg.projectName, since);
   el('cfg-name').classList.remove('field-missing');
   // A clock that made its own Wi-Fi password (the clean copy) says it here - the
   // only other place is its setup screen.
   el('cfg-ap-row').classList.toggle('hidden', !cfg.apPassword);
   if (cfg.apPassword) el('cfg-ap').textContent = (cfg.projectName || '').slice(0, 32) + ' · password ' + cfg.apPassword;
-  showWifiNetworks(cfg);
-  checkKeptTexts(cfg);
+  showWifiNetworks(cfg, since);
+  checkKeptTexts(cfg.textNotes);   // the fields marked now; the box comes with the status
+  mailCfg = { to: cfg.mailTo || '', pending: cfg.mailPending || '' };
+  renderMail();
+  loadAccess();
 
-  el('cfg-24h').checked = cfg.use24Hour;
-  el('cfg-autoupdate').checked = cfg.autoUpdate !== false;
+  setFromClock('cfg-24h', 'checked', cfg.use24Hour, since);
+  setFromClock('cfg-autoupdate', 'checked', cfg.autoUpdate !== false, since);
   ntpSaved = NTP_IDS.map((id, i) => cfg.ntpServers[i] || '');
-  NTP_IDS.forEach((id, i) => { if (document.activeElement !== el(id)) el(id).value = ntpSaved[i]; });
+  NTP_IDS.forEach((id, i) => { if (document.activeElement !== el(id)) setFromClock(id, 'value', ntpSaved[i], since); });
   showNtpTrouble(ntpTrouble);
 
-  el('cfg-bright-n').value = cfg.brightPct;
-  el('cfg-bright-s').value = cfg.brightPct;
-  el('cfg-scroll-s').value = cfg.scrollSpeed;
-  el('cfg-scroll-lbl').textContent = cfg.scrollSpeed + '/' + el('cfg-scroll-s').max;   // the clock's own top (data-limit)
+  setFromClock('cfg-bright-n', 'value', cfg.brightPct, since);
+  setFromClock('cfg-bright-s', 'value', cfg.brightPct, since);
+  setFromClock('cfg-scroll-s', 'value', cfg.scrollSpeed, since);
+  // Labels say what their control shows (it may hold a change made meanwhile - fromClock), never the answer itself
+  el('cfg-scroll-lbl').textContent = el('cfg-scroll-s').value + '/' + el('cfg-scroll-s').max;   // the clock's own top (data-limit)
 
-  el('cfg-use-sensor').checked = cfg.useLightSensor;
-  brightRange.set(cfg.nightPct, cfg.dayPct, true);
-  roomRange.set(cfg.roomDarkPct, cfg.roomLightPct, true);
-  el('cfg-learn-room').checked = cfg.learnRoomLight;
+  setFromClock('cfg-use-sensor', 'checked', cfg.useLightSensor, since);
+  if (fromClock('dr-bright', since)) brightRange.set(cfg.nightPct, cfg.dayPct, true);
+  if (fromClock('dr-room', since)) roomRange.set(cfg.roomDarkPct, cfg.roomLightPct, true);
+  setFromClock('cfg-learn-room', 'checked', cfg.learnRoomLight, since);
 
-  el('cfg-cal-x').value = cfg.calibX;
-  el('cfg-cal-y').value = cfg.calibY;
-  el('cfg-cal-w').value = cfg.calibW;
-  el('cfg-cal-h').value = cfg.calibH;
+  setFromClock('cfg-cal-x', 'value', cfg.calibX, since);
+  setFromClock('cfg-cal-y', 'value', cfg.calibY, since);
+  setFromClock('cfg-cal-w', 'value', cfg.calibW, since);
+  setFromClock('cfg-cal-h', 'value', cfg.calibH, since);
   setPictureSize();
-  el('cfg-cal-tear-s').value = Math.round(cfg.calibTearUs / 100);
-  el('cfg-cal-tear-lbl').textContent = (cfg.calibTearUs / 1000).toFixed(1);
+  setFromClock('cfg-cal-tear-s', 'value', Math.round(cfg.calibTearUs / 100), since);
+  el('cfg-cal-tear-lbl').textContent = (n('cfg-cal-tear-s') / 10).toFixed(1);
 
-  setRotMode(cfg.rotationMode);
-  el('cfg-dwell-s').value = cfg.messageDwellSec;
-  el('cfg-dwell-lbl').textContent = cfg.messageDwellSec + ' s';
+  if (fromClock('seg-rot', since)) setRotMode(cfg.rotationMode);
+  setFromClock('cfg-dwell-s', 'value', cfg.messageDwellSec, since);
+  el('cfg-dwell-lbl').textContent = el('cfg-dwell-s').value + ' s';
   showDebugTime(cfg.debugTimeOffset || 0);
 
-  el('t-heb-year').checked = cfg.showHebrewYear;
+  setFromClock('t-heb-year', 'checked', cfg.showHebrewYear, since);
   // Shown by renderContentOrder below, in their rows.
   contentExtraValues.prayerSwitchDays = Math.max(0, Math.min(2, cfg.prayerSwitchDays));
   contentExtraValues.omerMode = [1, 2, 3, 4].includes(cfg.omerMode) ? cfg.omerMode : 1;
   contentExtraValues.nusach = cfg.nusach === 1 ? 1 : 0;
   contentExtraValues.eventDayChange = cfg.eventDayChange === 1 ? 1 : 0;
+  contentExtraValues.adarYahrzeit = [1, 2].includes(cfg.adarYahrzeit) ? cfg.adarYahrzeit : 0;
   SHOW_KEYS.forEach(k => ['From', 'Until', 'Tomorrow'].forEach(p => { contentExtraValues[k + p] = cfg[k + p]; }));
-  renderContentOrder(cfg.contentOrder, cfg.contentFrequency);
+  if (fromClock('content-order-list', since)) renderContentOrder(cfg.contentOrder, cfg.contentFrequency);
 
   syncBrightnessBlocks();
   syncManualBrightness();
+  return true;
 }
 
+// One save at a time: a second click while the first is on its way did the same again
+// (the audit, 2026-12-01) - a rename restarted the clock twice.
+let savingWifi = false;
 async function saveWifi() {
+  if (savingWifi) return;
+  savingWifi = true;
+  try { await saveWifiNow(); } finally { savingWifi = false; }
+}
+async function saveWifiNow() {
   const obj = { projectName: v('cfg-name') };
   Object.assign(obj, wifiChanges());
   const viaAp = clockViaAp, home = connectedSsid;
-  let uptimeBefore = null;
-  try { uptimeBefore = (await apiJson('/api/status')).uptimeMs; } catch (e) {}
-  const { ok, text: reply, headers } = await apiSend('/api/config', obj);
+  const before = await clockStart();
+  // A new name is checked against the Wi-Fi networks around (WiFiManager::nameProblem()): while that
+  // scan runs the clock answers Retry-After - its words shown with a spinner, asked again then
+  let ok, reply, headers;
+  for (let tries = 0; ; tries++) {
+    ({ ok, text: reply, headers } = await apiSend('/api/config', obj));
+    const again = !ok && headers && Number(headers.get('Retry-After'));
+    if (!again) break;
+    if (tries >= 15) { reply = pt('nameNotChecked'); break; }   // the clock's scan never finished (30 s)
+    showDataBox('<span class="spin"></span> ' + htmlEsc(reply), 'ask');
+    await new Promise(res => setTimeout(res, again * 1000));
+  }
+  if (!ok || !(headers && headers.get('X-Clock-Restarts'))) closeDataBox();
   if (ok && headers && headers.get('X-Clock-Restarts')) {   // a new name: its own Wi-Fi and .local are renamed by a restart (WebUI.cpp)
     const ap = (await apiJson('/api/config').catch(() => ({}))).projectName || obj.projectName;
     showDataBox('<b>Saved</b> - the clock restarts with its new name.', 'ask');
-    await followRestart('/api/status', () => showDataBox(htmlEsc(restartingText(viaAp, ap, home)), 'ask'), uptimeBefore);
-    location.reload();
+    await followRestart('/api/status', () => showDataBox(htmlEsc(restartingText(viaAp, ap, home)), 'ask'), before);
+    reloadPage();
     return;
   }
   toast(reply);
@@ -2002,6 +2432,22 @@ async function flushLiveSave() {
     if (Object.keys(liveSavePending).length && !liveSaveTimer) liveSaveTimer = setTimeout(flushLiveSave, 0);
   }
 }
+// Leaving the page (a reload, the tab closed or put away) with a change still waiting for its turn:
+// sent at once, in a request the browser finishes after the page is gone (2026-12-03: a slider moved
+// and the page reloaded within LIVE_SAVE_MS - the change was lost).
+function sendLiveSaveNow(leaving) {
+  // Only hidden (the page runs on): a save still out goes first, this one after it as usual - sent beside it,
+  // the two could reach the clock in either order (2026-12-11, a code review). Leaving: now or never.
+  if (leaving !== true && liveSaveBusy) return;
+  clearTimeout(liveSaveTimer); liveSaveTimer = null;
+  if (!Object.keys(liveSavePending).length) return;
+  const body = liveSavePending;
+  liveSavePending = {};
+  rawFetch('/api/config', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                            body: 'body=' + encodeURIComponent(JSON.stringify(body)) }).catch(() => {});
+}
+addEventListener('pagehide', () => sendLiveSaveNow(true));
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') sendLiveSaveNow(); });
 const onLive = (id, evt, build) => el(id).addEventListener(evt, () => liveSave(build()));
 onLive('cfg-use-sensor', 'change', () => ({ useLightSensor: b('cfg-use-sensor') }));
 el('cfg-dwell-s').addEventListener('input', () => {
@@ -2061,7 +2507,7 @@ const NTP_IDS = ['cfg-ntp0', 'cfg-ntp1', 'cfg-ntp2'];
 // Drag ⠿ to change the order (the user, 2026-11-14) - like the content order. The order is
 // the preference: the clock uses the first that answers (a new first at once). The rows go
 // back to their places right away - box 1 stays "NTP server 1" - and the servers move.
-Sortable.create(el('ntp-list'), {
+makeSortable(el('ntp-list'), {
   handle: '.drag-handle', animation: 150, chosenClass: 'dragging',
   onEnd: async () => {
     const box = el('ntp-list'), rows = Array.from(box.children);
@@ -2114,9 +2560,12 @@ async function ntpChanged(i) {
     box.disabled = false;
     if (why) { box.focus(); toast(pt('ntpNotSaved', val, why)); box.value = ntpSaved[i]; return; }
   }
-  const { ok, text: reply } = await apiSend('/api/config', { ntpServers: list });
+  // The list as saved NOW, this box changed: another box saved during the check (up to 20 s) stays
+  // (2026-12-11, a code review: the list made before the check put it back on the clock)
+  const sent = ntpSaved.map((s, k) => k === i ? val : s);
+  const { ok, text: reply } = await apiSend('/api/config', { ntpServers: sent });
   if (!ok) { toast(reply); box.value = ntpSaved[i]; return; }
-  ntpSaved = list;
+  ntpSaved = sent;
   toast(val ? pt('ntpAnswersSaved', val) : pt('removed'));
 }
 [['cfg-cal-x', 'calibX'], ['cfg-cal-y', 'calibY'], ['cfg-cal-w', 'calibW'], ['cfg-cal-h', 'calibH']].forEach(([id, key]) => {
@@ -2205,12 +2654,13 @@ async function debugTime(body) {
   try {
     r = await fetch('/api/debug/time', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                                          body: 'body=' + encodeURIComponent(JSON.stringify(body)) });
-  } catch (e) { toast('Could not reach the clock.'); return; }
+  } catch (e) { toast(unreached(e, 'Could not reach the clock.')); return; }
   const text = await r.text();
   if (!r.ok) { toast(text || 'Error ' + r.status); return; }
   const res = JSON.parse(text);
   showDebugTime(res.offset);
-  toast(res.offset ? pt('debugTimeSet', res.now) : pt('debugTimeBack'));
+  untilReported(res.offset ? pt('debugTimeSet', res.now) : pt('debugTimeBack'),
+                s => calendarReport(s, res.calendarAsk, res.offset ? pt('debugTimeSetDone', res.now) : pt('debugTimeBackDone')));
 }
 async function debugShift() {
   const s = (n('dbg-d') || 0) * 86400 + (n('dbg-h') || 0) * 3600 + (n('dbg-m') || 0) * 60;
@@ -2250,8 +2700,15 @@ async function debugSetHebrew() {
 }
 // Today's Hebrew date (its daytime), converted by the clock; kept for the day.
 let todayHebCache = null;
+// The clock's date (/api/status "date" - its time zone, its debug time), not this computer's
+// (2026-12-03: "+" started a new event on the computer's day); the computer's only until known.
+let clockDate = '';
+function clockToday() {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(clockDate);
+  return m ? new Date(+m[1], m[2] - 1, +m[3]) : new Date();
+}
 async function todayHeb() {
-  const t = new Date(), key = t.toDateString();
+  const t = clockToday(), key = t.toDateString();
   if (!todayHebCache || todayHebCache.key !== key)
     todayHebCache = { key, h: await convertDate({ from: 'g', y: t.getFullYear(), m: t.getMonth() + 1, d: t.getDate() }) };
   return todayHebCache.h;
@@ -2296,9 +2753,28 @@ function restartingText(viaAp, ap, home) {
 // retry a broken one, update.html), true once it answers again after having
 // restarted (stopped answering, or a lower uptime than before). path: a route
 // that answers in setup mode too where needed. Gives up after RESTART_FOLLOW_MS.
-const RESTART_POLL_MS = 2000, RESTART_PROBE_MS = 4000, RESTART_FOLLOW_MS = 180000;
-async function followRestart(path, onAway, uptimeBefore) {
-  let away = false, lastUptime = uptimeBefore;
+// One check at a time, the next RESTART_POLL_MS after the last ended: about ten a second while the clock answers
+// or refuses at once (2026-12-14, the user: every 2 s left a page up to 2 s behind a clock already back). A check
+// unanswered within RESTART_PROBE_MS is dropped and the next one sent: a clock that is starting lets a request hang.
+// update.html follows an install the same way (its POLL_MS).
+const RESTART_POLL_MS = 100, RESTART_PROBE_MS = 1000, RESTART_FOLLOW_MS = 180000;
+// The clock's start before an action that restarts it: its answer on `path`
+// (startId: a number drawn anew at every start - WebUI.cpp startId()), or null.
+async function clockStart(path) {
+  try { return await apiJson(path || '/api/status'); } catch (e) { return null; }
+}
+async function followRestart(path, onAway, before) {
+  setPageState('reloading');   // nothing to do on a page whose clock is restarting
+  const back = await followRestartNow(path, onAway, before);
+  if (!back) setPageState('1');   // given up: the page is usable again (its message says why)
+  return back;
+}
+// before: clockStart()'s answer. Restarted = a different startId than before. Only
+// when there is none to compare (an older clock, or not read): the old signs -
+// it stopped answering, or its uptime went down.
+async function followRestartNow(path, onAway, before) {
+  const idBefore = before && before.startId ? before.startId : null;
+  let away = false, lastUptime = before && typeof before.uptimeMs === 'number' ? before.uptimeMs : null;
   const t0 = Date.now();
   while (Date.now() - t0 < RESTART_FOLLOW_MS) {
     await new Promise(r => setTimeout(r, RESTART_POLL_MS));
@@ -2306,6 +2782,7 @@ async function followRestart(path, onAway, uptimeBefore) {
     try {
       const s = await (await fetch(path, { cache: 'no-store', signal: ctl.signal })).json();
       clearTimeout(timer);
+      if (idBefore && s.startId) { if (s.startId !== idBefore) return true; continue; }
       const up = typeof s.uptimeMs === 'number' ? s.uptimeMs : null;
       if (away || (up !== null && lastUptime != null && up < lastUptime)) return true;
       if (up !== null) lastUptime = up;
@@ -2364,6 +2841,7 @@ document.addEventListener('click', e => { if (!e.target.closest('.rowmenu-wrap')
 function toggleWifiFields(n) {
   const f = el('cfg-wifi-fields-' + n);
   f.style.display = f.style.display === 'none' ? '' : 'none';
+  editedAt[f.id] = ++userEdits;   // opened or closed by the user: a settings answer from before leaves it so (fromClock)
   showWifiPass(n, false);   // opens hidden again
   if (f.style.display === '') scanWifi(n, false);
 }
@@ -2405,7 +2883,10 @@ function pickWifi(n) {
   el('cfg-ssid-' + n).value = other ? '' : (opt ? opt.value : '');
   if (other) el('cfg-ssid-' + n).focus();
 }
-function showWifiNetworks(cfg) {
+// since: the reader's userEdits mark - a network's fields opened or typed in after it stay as the user left them
+// (2026-12-06: a place chosen reloads the settings when the clock has it; "Change network" opened meanwhile was
+// closed under the user, anything typed in it gone).
+function showWifiNetworks(cfg, since) {
   for (let n = 1; n <= WIFI_SLOTS; n++) {
     const ssid = cfg[wifiKey('wifiSSID', n)] || '';
     el('cfg-ssid-display-' + n).textContent = ssid || '(empty)';
@@ -2413,11 +2894,11 @@ function showWifiNetworks(cfg) {
     el('cfg-wifi-remove-' + n).dataset.ssid = ssid;
     el('cfg-wifi-change-' + n).textContent = ssid ? 'Change network' : 'Add network';
     el('place-change-' + n).classList.toggle('hidden', !ssid);
-    el('cfg-ssid-' + n).value = ''; el('cfg-pass-' + n).value = '';
-    el('cfg-wifi-fields-' + n).style.display = 'none';
+    setFromClock('cfg-ssid-' + n, 'value', '', since); setFromClock('cfg-pass-' + n, 'value', '', since);
+    setFromClock('cfg-wifi-fields-' + n, 'style', 'display:none', since);
   }
   markConnectedWifi();
-  showPlaces(cfg);
+  showPlaces(cfg, since);
 }
 // The network the clock is on now: a green dot, and no "Connect" for it.
 // Run by both the settings and the status reply - whichever comes last.
@@ -2435,7 +2916,15 @@ async function connectWifi(n) {
   const ssid = el('cfg-wifi-remove-' + n).dataset.ssid;
   if (!confirm('Move the clock to "' + ssid + '" now?\n\nIf this computer is on another network, this page loses the clock ' +
                'until the computer is on "' + ssid + '" too (or on the clock\'s own Wi-Fi).')) return;
-  toast(await apiPost('/api/wifi/connect', { network: n }));
+  const { ok, text, headers } = await apiSend('/api/wifi/connect', { network: n });
+  if (!ok) { toast(text); return; }
+  // "Connecting to ..." (the clock's words) until its status reports this ask: on that network, or why not
+  const ask = +(headers.get('X-Work-Ask') || 0);
+  untilReported(text, s => {
+    const c = s.wifiConnect;
+    if (!c || !ask || c.ask < ask) return null;
+    return c.ok ? pt('wifiConnectedTo', ssid) : pt('wifiNotConnected', ssid, c.why);
+  });
 }
 async function removeWifi(n) {
   const ssid = el('cfg-wifi-remove-' + n).dataset.ssid;
@@ -2467,17 +2956,21 @@ function isBrokenEvent(e) { return e.hasJ && e.jMonth === 'Unknown'; }
 // calendars - no Hebrew month-ordering/Adar-leap-year logic needed here at
 // all, since the conversion already happened server-side.
 function computeAge(gy, gm, gd) {
-  const now = new Date(), nowM = now.getMonth() + 1, nowD = now.getDate();
+  // the clock's date, as the rows and Today use (2026-12-11, a code review: the PC's - ages differed around
+  // midnight and with the debug time)
+  const now = clockToday(), nowM = now.getMonth() + 1, nowD = now.getDate();
   let age = now.getFullYear() - gy;
   if (nowM < gm || (nowM === gm && nowD < gd)) age--;
   return age;
 }
 
-async function loadEvents() {
+async function loadEvents() {   // true = the clock's list is in
+  let ok = true;
   await apiJson('/api/events/list').then(d => { events = d; }).catch(e => {
     console.error('loadEvents failed:', e);
     toast('Could not load personal events: ' + e.message);
     events = [];
+    ok = false;
   });
   // Hebrew-only events' Gregorian-equivalent age (gAgeY/gAgeM/gAgeD) now
   // arrives pre-computed in the list response itself (see /api/events/list
@@ -2496,6 +2989,7 @@ async function loadEvents() {
   if (broken.length) toast(`${broken.length} event(s) have an incomplete Hebrew date - search by name to find and fix them.`);
   // An event opened from Settings > Pictures and icons: its names there follow.
   if (el('view-settings').offsetParent !== null) loadEventPictures();
+  return ok;
 }
 
 /* ── Event modal ── */
@@ -2505,7 +2999,7 @@ function openAddDialog(d) {
   el('ev-name').value = ''; el('ev-has-g').checked = false; el('ev-has-j').checked = false;
   el('ev-g-d').value = ''; el('ev-g-y').value = ''; el('ev-g-m').value = state.monthIdx + 1;
   setHebDay(0); el('ev-j-y').value = ''; el('ev-j-m').value = H_MONTHS[state.monthIdx];
-  el('ev-is-adar2').checked = false;
+  el('ev-j-m').classList.remove('field-missing');
   el('ev-type').value = 'birthday';
   selectIcon('🎂');
   el('ev-warn').value = 0;
@@ -2513,7 +3007,7 @@ function openAddDialog(d) {
   el('modal-title').textContent = "New Event"; el('btn-del').classList.add('hidden');
   // The date starts filled in (2026-11-07): a day clicked in the calendar, in
   // this year; the + button: today. The other calendar follows by itself.
-  const t = new Date();
+  const t = clockToday();
   if (d && state.mode === 'h') {
     el('ev-has-j').checked = true; setHebDay(d);
     todayHeb().then(h => {
@@ -2525,9 +3019,9 @@ function openAddDialog(d) {
     el('ev-g-d').value = d || t.getDate(); el('ev-g-y').value = t.getFullYear();
     handleAutoConvert('g');
   }
-  el('row-adar2').classList.toggle('hidden', el('ev-j-m').value !== 'אדר');
+  adarAnswered = '';
   updateDayMax('g'); updateDayMax('h'); el('ev-j-y').dataset.num = '';
-  el('modal-event').classList.add('open');
+  openEventModal();
 }
 
 function editEvent(idx) {
@@ -2549,15 +3043,14 @@ function editEvent(idx) {
   yNum = parseInt(yNum || 0);
 
   if (ev.hasJ) {
-    setHebDay(ev.jD); el('ev-j-m').value = ev.jMonth;
+    setHebDay(ev.jD); el('ev-j-m').value = monthEntry(ev.jMonth, ev.isAdarII, ev.isAdarI, ev.jYNum);
     const displayY = (yNum > 0) ? (yNum >= 5000 ? yNum - 5000 : yNum) : 0;
     el('ev-j-y').value = (displayY > 0) ? hebNum(displayY) : '';
     el('ev-j-y').dataset.num = displayY;
-    el('ev-is-adar2').checked = ev.isAdarII;
-  } else { setHebDay(0); el('ev-j-m').value = ''; el('ev-j-y').value = ''; el('ev-is-adar2').checked = false; }
-  el('row-adar2').classList.toggle('hidden', v('ev-j-m') !== 'אדר');
+  } else { setHebDay(0); el('ev-j-m').value = ''; el('ev-j-y').value = ''; }
+  adarAnswered = adarKey();   // a saved event's Adar is the one it was saved with - not asked again
   updateDayMax('g'); updateDayMax('h');
-  el('modal-event').classList.add('open');
+  openEventModal();
 }
 
 function updateDayMax(type) {
@@ -2609,8 +3102,12 @@ function handleHebrewYearInput(input) {
 function normalizeHebrewYearDisplay(input) {
   const num = parseInt(input.dataset.num || '', 10);
   if (num > 0) input.value = hebNum(num);
-  if (gregorianLikeYear(input.value)) { offerHebrewYear(input, v('ev-j-m'), handleHebrewYearInput, { d: n('ev-g-d'), m: n('ev-g-m') }); return; }
+  if (gregorianLikeYear(input.value)) {
+    offerHebrewYear(input, v('ev-j-m'), handleHebrewYearInput, { d: n('ev-g-d'), m: n('ev-g-m') }).then(yes => yes && askWhichAdar());
+    return;
+  }
   flagHebField(input, hebYearProblem(input.value));
+  if (!hebYearProblem(input.value)) askWhichAdar();
 }
 // A Gregorian year typed into a Hebrew year box (2027): offer the Hebrew one
 // (2026-11-07) - Yes puts it in, Cancel leaves the box red to fix by hand.
@@ -2648,15 +3145,69 @@ function offerHebrewYear(input, month, onYes, gDate) {
   return p;
 }
 
+// Plain Adar with a leap year (2026-12-12, the wording approved by the user): which of its two Adars was meant -
+// asked once per date typed, with both days shown - on leaving the year box and on Save, never on picking the month
+// (the year box starts with today's year: picking Adar asked about a year about to be typed over). The 30th has only
+// Adar A: nothing to ask. The answer moves the month list to Adar A or Adar B.
+// Resolves to false on Cancel (Save then saves nothing).
+let adarAnswered = '';   // the date the question was answered for (adarKey())
+const hebrewLeapYear = y => (7 * y + 1) % 19 < 7;
+function adarKey() {
+  const ys = parseInt(el('ev-j-y').dataset.num || 0, 10) || 0;
+  return jDayNum() + '/' + (ys > 0 && ys < 1000 ? 5000 + ys : ys);
+}
+function adarUnasked() {
+  const [d, y] = adarKey().split('/').map(Number);
+  return b('ev-has-j') && v('ev-j-m') === 'אדר' && y > 0 && hebrewLeapYear(y) && d > 0 && d < 30 && adarAnswered !== adarKey();
+}
+function askWhichAdar() {
+  if (!adarUnasked()) return Promise.resolve(true);
+  if (offersOpen.has('adar')) return offersOpen.get('adar');
+  const p = (async () => {
+    const key = adarKey(), [d, y] = key.split('/').map(Number);
+    const gregText = g => new Date(Date.UTC(g.y, g.m - 1, g.d)).toLocaleDateString('en-US', { weekday: 'long', timeZone: 'UTC' })
+      + ', ' + g.d + ' ' + G_MONTHS[g.m - 1] + ' ' + g.y;
+    let a, bDay;
+    try {
+      [a, bDay] = await Promise.all([convertDate({ from: 'h', y, month: 'אדר', isAdarII: false, d }),
+                                     convertDate({ from: 'h', y, month: 'אדר', isAdarII: true, d })]);
+    } catch (e) {
+      toast(pt('whichAdarNotAsked', e.message));
+      return false;
+    }
+    const answer = await askBox(pt('whichAdarTitle'), [document.createTextNode(pt('whichAdarBody', hebNum(y - 5000)))], [
+      { label: pt('whichAdarButton', hebNum(d) + ' אדר א׳', gregText(a)), value: 'A', cls: 'mbtn-primary', mark: 'adar-a' },
+      { label: pt('whichAdarButton', hebNum(d) + ' אדר ב׳', gregText(bDay)), value: 'B', cls: 'mbtn-primary', mark: 'adar-b' }]);
+    if (!answer) { el('ev-j-m').classList.add('field-missing'); el('ev-j-m').focus(); return false; }
+    el('ev-j-m').classList.remove('field-missing');
+    el('ev-j-m').value = answer === 'B' ? ADAR_B : ADAR_A;
+    adarAnswered = key;
+    handleFieldInput('h');
+    return true;
+  })();
+  offersOpen.set('adar', p);
+  p.finally(() => offersOpen.delete('adar'));
+  return p;
+}
+
 function handleFieldInput(type) {
   updateDayMax(type);
-  if (type === 'h') el('row-adar2').classList.toggle('hidden', v('ev-j-m') !== 'אדר');
+  if (type === 'h') el('ev-j-m').classList.remove('field-missing');   // being put right (askWhichAdar's Cancel marks it)
   if (type === 'g' && (n('ev-g-d') > 0 || n('ev-g-y') > 0)) el('ev-has-g').checked = true;
   if (type === 'h' && (jDayNum() > 0 || v('ev-j-y') !== '')) el('ev-has-j').checked = true;
   handleAutoConvert(type);
 }
 
+// One save at a time (2026-12-03): a double click on Save sent the new event twice - two events.
+let eventSaving = false;
 async function persistEvent() {
+  if (eventSaving) return;
+  eventSaving = true;
+  el('btn-save').disabled = true;
+  try { await persistEventNow(); } finally { eventSaving = false; el('btn-save').disabled = false; }
+}
+async function persistEventNow() {
+  await limitsReady;   // the clock's limits before anything is checked against them (LIMITS can still be on its way)
   // Fields are gated by their own checkbox, not read unconditionally: the
   // day/month/year inputs keep whatever was last typed into them even
   // after their checkbox is unchecked (e.g. the popup pre-fills one side
@@ -2668,7 +3219,7 @@ async function persistEvent() {
   const yNumFull = (yNumInput > 0 && yNumInput < 1000) ? 5000 + yNumInput : yNumInput;
   const ev = {
     name: v('ev-name'), hasG, hasJ,
-    isAdarII: hasJ ? b('ev-is-adar2') : false,
+    isAdarII: hasJ ? monthPicked().isAdarII : false,
     afterSunset: hasG ? b('ev-as') : false,
     icon: v('ev-icon'), type: v('ev-type'),
     jY: yNumInput ? hebNum(yNumInput) : '', jYNum: yNumFull,
@@ -2678,14 +3229,14 @@ async function persistEvent() {
   ev.gM = hasG ? n('ev-g-m') : 0;
   ev.gY = hasG ? n('ev-g-y') : 0;
   ev.jD = hasJ ? jDayNum() : 0;
-  ev.jMonth = hasJ ? v('ev-j-m') : '';
+  ev.jMonth = hasJ ? monthPicked().jMonth : '';
 
   ev.name = ev.name.trim();
   if (!ev.name) {
     const nameInput = el('ev-name');
-    toast("Enter a name");
     nameInput.classList.add('field-missing');
-    nameInput.focus();
+    nameInput.focus();   // first: the message points at the box to fill in, as for the other missing fields (2026-12-12)
+    toast("Enter a name");
     return;
   }
 
@@ -2713,6 +3264,10 @@ async function persistEvent() {
   // empty month, corrupting the record.
   if (ev.hasG && !gValid) { toast("Gregorian date is enabled but incomplete - provide both day and month, or turn it off."); return; }
   if (ev.hasJ && !jValid) { toast("Hebrew date is enabled but incomplete - provide both day and month, or turn it off."); return; }
+  if (ev.hasJ) {   // plain Adar with a leap year: which one (Cancel = nothing saved)
+    if (!(await askWhichAdar())) return;
+    Object.assign(ev, monthPicked());
+  }
 
   // Both dates given: a year on either side fixes the other side's day and
   // month (and year), so check it - with one year the other side isn't filled
@@ -2732,7 +3287,7 @@ async function persistEvent() {
         if (!ok && !ev.afterSunset) okAS = same(await convertDate({ from: 'g', y: ev.gY, m: ev.gM, d: ev.gD, afterSunset: true }));
         expected = 'Gregorian converts to Hebrew ' + hebText(h.d, h.month, h.isAdarII, ev.jYNum ? h.y : 0) + ', but you entered ' + hebText(ev.jD, ev.jMonth, ev.isAdarII, ev.jYNum);
       } else {           // only the Hebrew year: the Hebrew date gives the Gregorian one
-        const g = await convertDate({ from: 'h', y: ev.jYNum, month: ev.jMonth, isAdarII: ev.isAdarII, d: ev.jD });
+        const g = await convertDate({ from: 'h', y: ev.jYNum, month: ev.jMonth, isAdarII: ev.isAdarII, isAdarI: ev.isAdarI, d: ev.jD });
         const eve = dayBefore(g.y, g.m, g.d);   // after sunset = the evening before that day
         const want = ev.afterSunset ? eve : g;
         ok = want.m === ev.gM && want.d === ev.gD;
@@ -2767,13 +3322,13 @@ async function persistEvent() {
     r = await fetch('/api/events/upsert', { method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'body=' + encodeURIComponent(JSON.stringify(ev)) });
   } catch (e) {
     console.error('Event save failed:', e);
-    toast('Not saved - could not reach the clock. Check the connection and try again.');
+    toast(unreached(e, 'Not saved - could not reach the clock. Check the connection and try again.'));
     return;
   }
   if (!r.ok) { toast(pt('notSaved', (await r.text().catch(() => '')).trim() || pt('clockAnsweredError', r.status))); return; }
   const resp = await r.json().catch(() => ({}));
   if (resp.saved === false) { reportEventWarnings(resp.warnings, 'Not saved.'); return; }
-  closeModal();
+  closeModalNow();
   await loadEvents();
   refreshTextNotes();
   // A picture the clock already had is just used - said, not asked, and
@@ -2827,6 +3382,7 @@ function askBox(title, what, buttons) {
     el('cf-buttons').replaceChildren(...[...buttons, { label: 'Cancel', value: null }].map(b => {
       const e = document.createElement('button');
       e.className = 'mbtn ' + (b.cls || 'mbtn-ghost'); e.textContent = b.label; e.onclick = () => answer(b.value);
+      if (b.mark) e.dataset.choice = b.mark;   // what the button is, for tests (never its place or words)
       return e;
     }));
     el('modal-confirm').classList.add('open');
@@ -2841,6 +3397,7 @@ function canvasCopy(src) {
 async function deleteCurrentEvent() {
   const ev = events.find(e => e.id === state.editingId);
   if (!ev) return;
+  const id = ev.id;   // taken now: state.editingId changes if another event is opened while this waits
   // ⁨..⁩ isolate the name's direction: a Hebrew name kept the
   // quotes and "?" on the wrong side.
   // "Mom's Birthday", "Joe's Anniversary"; an "other" event is just its name.
@@ -2850,17 +3407,16 @@ async function deleteCurrentEvent() {
   // On failure the dialog stays open, so it's clear nothing was deleted.
   let r;
   try {
-    r = await fetch('/api/events/delete', { method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'id=' + encodeURIComponent(state.editingId) });
+    r = await fetch('/api/events/delete', { method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'id=' + encodeURIComponent(id) });
   } catch (e) {
     console.error('Event delete failed:', e);
-    toast('Not deleted - could not reach the clock. Check the connection and try again.');
+    toast(unreached(e, 'Not deleted - could not reach the clock. Check the connection and try again.'));
     return;
   }
   if (!r.ok) { toast("Not deleted: " + ((await r.text().catch(() => '')).trim() || `the clock answered with error ${r.status}.`)); return; }
   el('modal-event').classList.remove('open');
   await loadEvents();
   refreshTextNotes();
-  const id = state.editingId;
   toastAction('Deleted "' + '⁨' + ev.name + '⁩' + '".', 'Undo', () => restoreEvent(id));
   loadBin();
 }
@@ -2879,7 +3435,7 @@ async function restoreEvent(id) {
   try {
     const r = await fetch('/api/events/restore', { method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: 'id=' + encodeURIComponent(id) });
     msg = r.ok ? (await r.text()).trim() + '.' : pt('notRestored', (await r.text()).trim() || 'error ' + r.status);
-  } catch (e) { msg = 'Could not reach the device - check your connection.'; }
+  } catch (e) { msg = unreached(e, 'Could not reach the device - check your connection.'); }
   toast(msg);
   await loadEvents();
   loadBin();
@@ -2890,8 +3446,10 @@ function binEventDate(e) {
   return [g, h ? '<bdi>' + h + '</bdi>' : ''].filter(Boolean).join(' · ');
 }
 async function loadBin() {
+  const current = newestCall('bin');
   let bin;
-  try { bin = await apiJson('/api/events/deleted'); } catch (e) { el('bin-list').textContent = 'Could not load: ' + e.message; return; }
+  try { bin = await apiJson('/api/events/deleted'); } catch (e) { if (current()) el('bin-list').textContent = 'Could not load: ' + e.message; return; }
+  if (!current()) return;
   el('bin-empty').disabled = el('bin-restore-all').disabled = !bin.length;
   el('bin-restore-sel').disabled = true;
   if (!bin.length) { el('bin-list').innerHTML = '<div class="help-text">Empty.</div>'; return; }
@@ -2916,7 +3474,25 @@ async function emptyBin() {
   toast(await apiPost('/api/events/empty-bin', {}));
   loadBin();
 }
-function closeModal() { el('modal-event').classList.remove('open'); clearInterval(photoTimer); clearPhotoVideo(); }
+// Cancel / ✕: closed - but not while a save is on its way (it would close and save anyway).
+// Escape and a click beside it can be slips: they ask first when something was changed by hand
+// (2026-12-03 - a typed event was gone with one key).
+let eventTouched = false;
+['input', 'change'].forEach(t => el('modal-event').addEventListener(t, e => { if (e.isTrusted) eventTouched = true; }, true));
+el('icon-quick-picker').addEventListener('click', e => { if (e.isTrusted && e.target.closest('.icon-option')) eventTouched = true; }, true);
+function openEventModal() { eventTouched = false; el('modal-event').classList.add('open'); }
+function closeModal() {
+  if (eventSaving) { toast(pt('eventSaving')); return; }
+  closeModalNow();
+}
+async function closeModalAsk() {
+  if (!el('modal-event').classList.contains('open') || el('modal-confirm').classList.contains('open')) return;
+  if (eventSaving) { toast(pt('eventSaving')); return; }
+  if ((eventTouched || photo.changed) &&
+      !await askBox(pt('discardEvent'), null, [{ label: 'Close without saving', value: true, cls: 'mbtn-danger' }])) return;
+  closeModalNow();
+}
+function closeModalNow() { el('modal-event').classList.remove('open'); clearInterval(photoTimer); clearPhotoVideo(); }
 
 /* ── Pictures from any file: a picture, or a moment / a part of a video ──
    Shared by the event picture (one still - a moment of the video) and
@@ -3029,6 +3605,9 @@ function createTrimmer(box, mode, opts) {
     note(msg);
   }
   function changed(keep) { fitPart(keep); showPart(); opts.onChange && opts.onChange(); }
+  // play() whose start a pause() cuts short (a seek, Clear, play pressed twice) rejects with AbortError - the browser
+  // saying "not started after all", nothing wrong; any other rejection still reaches the page's error report (2026-12-16)
+  function playSafe() { const p = video.play(); if (p && p.catch) p.catch(e => { if (!e || e.name !== 'AbortError') throw e; }); }
   function seek(s) {
     video.pause(); t.looping = false;
     s = Math.max(0, Math.min(dur(), s));
@@ -3057,12 +3636,12 @@ function createTrimmer(box, mode, opts) {
     if (!b || !t.video) return;
     const a = b.dataset.a;
     if (b.dataset.fps) { t.fps = +b.dataset.fps; changed(); }
-    else if (a === 'play') { t.looping = false; if (video.paused) video.play(); else video.pause(); }
+    else if (a === 'play') { t.looping = false; if (video.paused) playSafe(); else video.pause(); }
     else if (a === 'start') { t.start = video.currentTime; if (t.end <= t.start) t.end = t.start + 2; changed('start'); }
     else if (a === 'end') { t.end = video.currentTime; if (t.end <= t.start) t.start = Math.max(0, t.end - 2); changed('end'); }
     else if (a === 'gostart') seek(t.start);
     else if (a === 'goend') seek(Math.max(t.start, t.end - 1 / t.fps));   // the part's last frame
-    else if (a === 'loop') { video.currentTime = t.start; t.looping = true; video.play(); requestAnimationFrame(loop); }
+    else if (a === 'loop') { video.currentTime = t.start; t.looping = true; playSafe(); requestAnimationFrame(loop); }
     else if (a) seek(video.currentTime + parseFloat(a));
   });
   return {
@@ -3151,8 +3730,13 @@ function showPhotoControls() {
   el('ev-photo-zoom').classList.toggle('hidden', !photo.img);
   el('ev-photo-zoom').value = photo.zoom;
 }
+// Counts every replacement of the editor's picture: a picture that arrives from the clock after the editor moved on
+// (another event opened, another picture chosen) is dropped (2026-12-11, a code review: event A's picture, answered
+// late, landed in event B's editor - and B's Save kept it).
+let photoGen = 0;
 function resetPhoto(imageId) {
   clearPhotoVideo();
+  photoGen++;
   photo = blankPhoto();
   photo.imageId = imageId || '';   // kept even if Save comes before the preview has loaded
   el('ev-gallery').classList.add('hidden');
@@ -3162,9 +3746,12 @@ function resetPhoto(imageId) {
 // A picture from the clock's library, as it is (already the picture size). `chosen` =
 // picked in "From the clock..." (replaces whatever was there).
 async function useLibraryImage(id, chosen) {
+  if (chosen) photoGen++;
+  const gen = photoGen;
   let bmp;
   try { bmp = decodeBmp(await (await fetch('/api/images/get?id=' + encodeURIComponent(id))).arrayBuffer()); }
-  catch (e) { toast('Could not load that picture from the clock.'); return; }
+  catch (e) { if (gen === photoGen) toast('Could not load that picture from the clock.'); return; }
+  if (gen !== photoGen) return;           // the editor moved on meanwhile (photoGen)
   if (photo.changed && !chosen) return;   // a new picture was chosen meanwhile
   if (chosen) clearPhotoVideo();
   photo = blankPhoto();
@@ -3196,6 +3783,7 @@ async function loadPhotoFile(file) {
   clearPhotoVideo();
   let m;
   try { m = await openMediaFile(file); } catch (e) { showEditorMsg('ev-photo-msg', e.message); return; }
+  photoGen++;
   photo = blankPhoto(); photo.changed = true;
   if (m.img) { photo.img = m.img; URL.revokeObjectURL(m.img.src); }
   showPhotoControls(); startPhotoAnimation();
@@ -3203,6 +3791,7 @@ async function loadPhotoFile(file) {
 }
 function removePhoto() {
   clearPhotoVideo();
+  photoGen++;
   photo = blankPhoto();
   showPhotoControls(); startPhotoAnimation();
 }
@@ -3342,6 +3931,7 @@ async function uploadImageOnce(blob) {
 // Before the event is saved: a new picture goes to the library first.
 // Resolves to { id } (the event's picture, '' = none), maybe alreadyThere, or { error }.
 async function savePicture() {
+  await limitsReady;   // the clock's limits before anything is checked against them (LIMITS can still be on its way)
   if (!photo.changed) return { id: photo.imageId };   // unchanged, chosen from the clock, or none
   return uploadImageOnce(photoBmp());
 }
@@ -3408,7 +3998,7 @@ async function openImageGallery() {
   box.innerHTML = '<div class="gallery-head">Library</div>';
   for (const im of list) {
     const b = document.createElement('button');
-    b.type = 'button'; b.className = 'gal-item';
+    b.type = 'button'; b.className = 'gal-item'; b.dataset.picture = im.id;
     const c = document.createElement('canvas'); c.width = PHOTO_W; c.height = PHOTO_H;
     b.append(c, document.createTextNode((im.usedBy ? im.usedBy + (im.usedBy > 1 ? ' events' : ' event') : 'not used') + ' · ' + Math.ceil(im.bytes / 1024) + ' KB'));
     b.onclick = () => useLibraryImage(im.id, true);
@@ -3432,9 +4022,10 @@ const BUILTIN_LABELS = {
 };
 let builtinTimer = null, builtinFrames = [];   // [{ canvas, frames, frameMs }] being animated in the grid
 async function loadBuiltinGrid() {
-  const grid = el('builtin-grid');
+  const grid = el('builtin-grid'), current = newestCall('builtinGrid');
   let list;
-  try { list = await apiJson('/api/builtin/list'); } catch (e) { grid.textContent = 'Could not load the pictures from the clock.'; return; }
+  try { list = await apiJson('/api/builtin/list'); } catch (e) { if (current()) grid.textContent = 'Could not load the pictures from the clock.'; return; }
+  if (!current()) return;
   const mine = list.pictures.filter(p => p.custom).length;
   el('bi-room').textContent = mine + ' of ' + list.pictures.length + ' replaced';
   storage.icons = list.usedBytes; storage.iconsMax = list.maxBytes;
@@ -3497,11 +4088,12 @@ function renderStorage() {
 // deleted events keep theirs while in the recycle bin - so no Delete here.
 const eventPictureBytes = () => PHOTO_W * PHOTO_H * 2 + 66;   // one picture's file: 16-bit pixels + BMP header
 async function loadEventPictures() {
-  const grid = el('evpic-grid');
+  const grid = el('evpic-grid'), current = newestCall('eventPictures');
   let list, bin = [], left = null;
-  try { list = await apiJson('/api/images/list'); } catch (e) { grid.textContent = 'Could not load the pictures from the clock.'; return; }
+  try { list = await apiJson('/api/images/list'); } catch (e) { if (current()) grid.textContent = 'Could not load the pictures from the clock.'; return; }
   try { bin = await apiJson('/api/events/deleted'); } catch (e) { /* names of deleted events just missing */ }
   try { left = (await apiJson('/api/images/room')).leftBytes; } catch (e) { /* room just not shown */ }
+  if (!current()) return;   // a newer call draws it
   const kb = b => Math.ceil(b / 1024) + ' KB';
   const total = list.reduce((s, x) => s + x.bytes, 0);
   el('evpic-room').textContent = list.length + (list.length === 1 ? ' picture' : ' pictures');
@@ -3515,14 +4107,13 @@ async function loadEventPictures() {
     const names = events.filter(uses).map(e => icon(e) + '<a href="#" data-open-event="' + htmlEsc(e.id) + '" title="Open this event"><bdi>' + htmlEsc(e.name) + '</bdi></a>')
       .concat(bin.filter(uses).map(e => icon(e) + '<bdi>' + htmlEsc(e.name) + '</bdi> (deleted)'));
     const item = document.createElement('div');
-    item.className = 'builtin-item';
+    item.className = 'builtin-item'; item.dataset.picture = im.id;
     const c = document.createElement('canvas'); c.width = PHOTO_W; c.height = PHOTO_H;
     item.append(c);
     item.insertAdjacentHTML('beforeend', '<div class="bi-name ev-links">' + (names.join('<br>') || 'not used') + '</div><div class="bi-state">' + kb(im.bytes) + '</div>');
     item.querySelectorAll('[data-open-event]').forEach(a => a.addEventListener('click', ev => {
       ev.preventDefault();
-      const i = events.findIndex(e => e.id === a.dataset.openEvent);
-      if (i >= 0) editEvent(i);
+      openEventById(a.dataset.openEvent);
     }));
     grid.append(item);
     try { drawWhole(c, decodeBmp(await (await fetch('/api/images/get?id=' + im.id)).arrayBuffer()).frames[0]); }
@@ -3738,10 +4329,17 @@ async function biSave() {
   loadBuiltinGrid();
 }
 
-function pickSearchResult(i) {
+// An event opened from a link drawn earlier (search results, Settings > Pictures): by its id, looked up at the
+// click - the list may have been loaded again since (2026-12-13, the proxy audit: a search result kept its place
+// in the list as it was drawn and could open another event). Gone since: nothing opens.
+function openEventById(id) {
+  const i = events.findIndex(e => e.id === id);
+  if (i >= 0) editEvent(i);
+}
+function pickSearchResult(id) {
   el('search-results').style.display = 'none';
   el('search-input').value = '';
-  editEvent(i);
+  openEventById(id);
 }
 function handleSearch() {
   const q = v('search-input').toLowerCase(); const res = el('search-results'); if (!q) { res.style.display='none'; return; }
@@ -3756,7 +4354,7 @@ function handleSearch() {
     // day in the strip in the first place, so that navigation would be a dead
     // end for exactly the events search is most needed for.
     const warn = isBrokenEvent(e) ? '<span class="search-warn">⚠️ incomplete Hebrew date</span>' : '';
-    return `<div class="search-item" onclick="pickSearchResult(${events.indexOf(e)})"><b>${htmlEsc(e.icon || '')} <bdi>${htmlEsc(e.name)}</bdi></b><span class="sd">${datePart}</span>${warn}</div>`;
+    return `<div class="search-item" data-event-id="${htmlEsc(e.id)}" onclick="pickSearchResult(this.dataset.eventId)"><b>${htmlEsc(e.icon || '')} <bdi>${htmlEsc(e.name)}</bdi></b><span class="sd">${datePart}</span>${warn}</div>`;
   }).join('') || '<div class="search-item">No matches</div>';
 }
 // Briefly highlights fields that were just set by code rather than typed,
@@ -3792,7 +4390,8 @@ async function handleAutoConvert(source) {
     // dataset.num, not the visible text: the field shows gematria letters,
     // and parseInt() of letters is NaN - so this conversion never ran.
     const yNum = parseInt(el('ev-j-y').dataset.num || '', 10);
-    if (!isNaN(yNum) && yNum > 0 && jm && jd > 0) body = { from: 'h', y: yNum < 1000 ? yNum + 5000 : yNum, month: jm, isAdarII: jm === 'אדר' && b('ev-is-adar2'), d: jd, afterSunset: as };
+    // plain Adar of a leap year not yet answered (askWhichAdar): no guess filled in on the Gregorian side
+    if (!isNaN(yNum) && yNum > 0 && jm && jd > 0 && !adarUnasked()) body = { from: 'h', y: yNum < 1000 ? yNum + 5000 : yNum, month: jm === ADAR_B || jm === ADAR_A ? 'אדר' : jm, isAdarII: jm === ADAR_B, isAdarI: jm === ADAR_A, d: jd, afterSunset: as };
     else return;
   } else return;
 
@@ -3803,11 +4402,11 @@ async function handleAutoConvert(source) {
     // one (2026-11-16, under load: 14 Mar 1990 showed 25 Adar 5786 = 14 Mar 2026).
     if (asked !== autoConvertAsked) return;
     if (source === 'g') {
-      setHebDay(d.d); el('ev-j-m').value = d.month; el('ev-is-adar2').checked = d.isAdarII;
+      setHebDay(d.d); el('ev-j-m').value = monthEntry(d.month, d.isAdarII, false, d.y);
       const displayY = (d.y >= 5000 && d.y < 6000) ? (d.y - 5000) : d.y;
       el('ev-j-y').value = displayY > 0 ? hebNum(displayY) : '';
       el('ev-j-y').dataset.num = displayY;
-      el('row-adar2').classList.toggle('hidden', d.month !== 'אדר');
+      adarAnswered = adarKey();   // the Gregorian date says which Adar
       updateDayMax('h');
       flashFields(['ev-j-d', 'ev-j-m', 'ev-j-y']);
     } else {
@@ -3880,18 +4479,17 @@ function filterDiagLog() {
 }
 
 function clearCalendarCache() {
-  if (!confirm('Clear the calendar cache? This forces a fresh download from Hebcal.')) return;
-  fetch('/api/calendar/clear-cache', { method: 'POST' })
-    .then(r => { if (!r.ok) throw new Error('bad'); return r.text(); })
-    .then(t => { toast('Success: ' + t); setTimeout(() => location.reload(), 1500); })
-    .catch(e => { console.error('clearCalendarCache failed:', e); toast('Error: Could not clear cache.'); });
+  if (!confirm('Clear the calendar cache? This forces a fresh download from the online Hebrew calendar service.')) return;
+  // its download followed as Refresh now's (its ask number) - not a reload after a fixed 1.5 s (2026-12-13)
+  apiJson('/api/calendar/clear-cache', { method: 'POST' })
+    .then(r => untilReported(pt('cacheClearedDownloading'), s => calendarReport(s, r.calendarAsk, pt('cacheDownloadedAgain'))))
+    .catch(e => { console.error('clearCalendarCache failed:', e); toast(unreached(e, pt('cacheNotCleared'))); });
 }
 
 function refreshCalendarData() {
-  fetch('/api/calendar/refresh', { method: 'POST' })
-    .then(r => { if (!r.ok) throw new Error(`error ${r.status}`); return r.text(); })
-    .then(t => toast(t))
-    .catch(e => { console.error('refreshCalendarData failed:', e); toast('Refresh failed.'); });
+  apiJson('/api/calendar/refresh', { method: 'POST' })
+    .then(r => untilReported(pt('calendarRefreshing'), s => calendarReport(s, r.calendarAsk, pt('calendarRefreshed'))))
+    .catch(e => { console.error('refreshCalendarData failed:', e); toast(pt('calendarNotRefreshed', e.message)); });
 }
 
 /* ── Each network's place (Location.h on the clock) ──
@@ -3900,7 +4498,7 @@ function refreshCalendarData() {
    changed here: the clock searches by name (the browser may have no
    internet - the clock's own Wi-Fi) and keeps the choice for that network. */
 let placesCfg = [];
-function showPlaces(cfg) {
+function showPlaces(cfg, since) {   // since: as showWifiNetworks() - a place box opened after it stays open
   placesCfg = cfg.places || [];
   for (let n = 1; n <= WIFI_SLOTS; n++) {
     const p = placesCfg[n - 1] || {}, ssid = cfg[wifiKey('wifiSSID', n)] || '';
@@ -3910,7 +4508,7 @@ function showPlaces(cfg) {
     el('place-warn-' + n).classList.toggle('hidden', !p.set || p.ruleKnown);
     el('place-detected-' + n).classList.toggle('hidden', !p.set || p.confirmed);
     el('place-ok-' + n).classList.toggle('hidden', !p.set || p.confirmed);
-    el('place-edit-' + n).classList.add('hidden');
+    if (fromClock('place-edit-' + n, since)) el('place-edit-' + n).classList.add('hidden');
   }
 }
 // UTC offset of a zone now, from the browser's own zone data (only used by
@@ -3924,25 +4522,33 @@ function zoneOffsetSec(tz) {
 // A change the clock carries out on its own loop (a place, a lookup): its settings asked every
 // half second until `done(settings)`, at most `maxMs`, then the page shows them - never one
 // reload after a fixed wait, which a busier clock missed (2026-11-20: Detect after 6 s, a
-// confirmed place after 1.5 s - the row went on saying "detected").
+// confirmed place after 1.5 s - the row went on saying "detected"). True when done; false = not by
+// then (the caller says so - never ending silently).
 async function untilConfig(done, maxMs) {
-  for (const end = Date.now() + maxMs; Date.now() < end; ) {
+  const since = userEdits;   // what the user changes while this waits stays (2026-12-06: a box opened then was closed)
+  let met = false;
+  for (const end = Date.now() + maxMs; !met && Date.now() < end; ) {
     await new Promise(r => setTimeout(r, 500));
-    try { if (done(await apiJson('/api/config'))) break; } catch (e) { /* asked again */ }
+    try { met = !!done(await apiJson('/api/config')); } catch (e) { /* asked again */ }
   }
-  loadConfig();
+  loadConfig(since);
+  return met;
 }
 async function savePlace(n, p) {
   let off = 0;
   try { off = zoneOffsetSec(p.tzid); } catch (e) { /* unknown to this browser: the clock's table decides */ }
   const { ok, text: reply } = await apiSend('/api/location/place', { slot: n - 1, city: p.city, country: p.country, lat: p.lat, lon: p.lon, tzid: p.tzid, offsetSec: off });
   if (!ok) { toast(reply); return; }
-  await untilConfig(c => { const q = (c.places || [])[n - 1] || {}; return q.confirmed && q.city === p.city; }, 20000);
+  // the place asked for, whole - a city of the same name elsewhere is not it
+  const isIt = q => q.confirmed && q.city === p.city && q.country === p.country && q.tzid === p.tzid
+    && Math.abs(q.lat - p.lat) < 1e-3 && Math.abs(q.lon - p.lon) < 1e-3;   // the clock keeps them as floats
+  if (!await untilConfig(c => isIt((c.places || [])[n - 1] || {}), 20000)) toast(pt('placeNotTakenYet'));
 }
 function confirmPlace(n) { savePlace(n, placesCfg[n - 1]); }
 function editPlace(n) {
   const box = el('place-edit-' + n);
   box.classList.toggle('hidden');
+  editedAt[box.id] = ++userEdits;   // opened or closed by the user (showPlaces: a settings answer from before leaves it)
   // The network it's on now (the status poll) - the settings' connectedSlot is
   // from the page's load, stale after a Connect (2026-11-07).
   const ssid = el('cfg-wifi-remove-' + n).dataset.ssid;
@@ -3950,29 +4556,42 @@ function editPlace(n) {
   el('place-results-' + n).textContent = '';
   if (!box.classList.contains('hidden')) el('place-q-' + n).focus();
 }
-// The clock looks it up in the background: until this network's place changes, up to 40 s
-// (untilConfig()).
+// The clock looks it up in the background: until its result for this ask, up to 40 s.
 async function detectPlace(n) {
-  const before = JSON.stringify(placesCfg[n - 1] || {});
+  const since = userEdits;   // what the user changes meanwhile stays
   const d = await apiJson('/api/location/detect').catch(e => ({ started: false }));
   if (!d.started) { toast('The clock is not on this network'); return; }
   const out = el('place-results-' + n);
   out.textContent = 'Detecting...';
-  await untilConfig(c => JSON.stringify((c.places || [])[n - 1] || {}) !== before, 40000);
-  out.textContent = '';
+  // the result of THIS ask (its number), never an earlier lookup's - a failure said with the clock's reason
+  for (const end = Date.now() + 40000; Date.now() < end; ) {
+    await new Promise(r => setTimeout(r, 500));
+    let r;
+    try { r = await apiJson('/api/location/detect-result'); } catch (e) { continue; }
+    if (!d.ask || r.ask < d.ask) continue;
+    if (!r.ok) { out.textContent = r.text; return; }
+    // ok for this ask = the place is in the settings already (Calendar.cpp: applied, then the result set) -
+    // shown now; waiting for it to differ from before missed a lookup that found the same place
+    await loadConfig(since);
+    out.textContent = '';
+    return;
+  }
+  out.textContent = pt('detectNoAnswerYet');
 }
 async function searchPlace(n) {
   const q = v('place-q-' + n).trim(), out = el('place-results-' + n);
   const { ok, text: reply } = await apiSend('/api/location/search', { q });
   if (!ok) { out.textContent = reply; return; }
-  out.textContent = 'Searching...';
+  const ask = JSON.parse(reply).ask;   // the result is this search's once the clock's "ask" is this one
+  out.textContent = pt('placeSearching');
   for (let i = 0; i < 40; i++) {   // the clock looks it up in the background: up to ~20 s
     await new Promise(r => setTimeout(r, 500));
     let s;
     try { s = await apiJson('/api/location/search-result'); } catch (e) { continue; }
-    if (s.state === 'waiting') continue;
-    if (s.state !== 'done') { out.textContent = 'Search failed - try again'; return; }
-    if (!s.results.length) { out.textContent = 'Not found'; return; }
+    if (s.ask > ask) { out.textContent = pt('placeSearchReplaced'); return; }   // another tab's search since
+    if (s.ask < ask || s.state === 'waiting') continue;
+    if (s.state !== 'done') { out.textContent = s.text; return; }   // the clock's words, with the reason
+    if (!s.results.length) { out.textContent = pt('placeNotFound'); return; }
     out.textContent = '';
     for (const r of s.results) {
       const b = document.createElement('button');
@@ -3984,7 +4603,7 @@ async function searchPlace(n) {
     }
     return;
   }
-  out.textContent = 'No answer - try again';
+  out.textContent = pt('placeSearchNoAnswer');
 }
 async function confirmForget() {
   if (!confirm("Reset WiFi?")) return;
@@ -4025,7 +4644,9 @@ function closeDataBox() { excelUndoList = null; pendingImport = null; el('data-r
 const dataBtn = (label, fn, primary) => '<button class="mbtn ' + (primary ? 'mbtn-primary' : 'mbtn-ghost') + ' mbtn-sm" onclick="' + fn + '">' + label + '</button>';
 const dataBtns = (...b) => '<div class="data-result-btns">' + b.join('') + '</div>';
 const notChanged = why => showDataBox('<b>' + pt('nothingChanged') + '</b><br>' + why + dataBtns(dataBtn('Close', 'closeDataBox()')), 'err');
-const today = () => new Date().toISOString().slice(0, 10);
+// the person's own date (toISOString() is UTC's: in Israel the day before until 2-3 am - 2026-12-05)
+const today = () => { const d = new Date(), two = n => String(n).padStart(2, '0');
+                      return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()); };
 function saveBlob(blob, name) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -4062,21 +4683,15 @@ const RECORD_REQUESTS = {
 // body unpacked and the headers as a set: the comparison takes them so (compare_web.py).
 async function recordAnswers() {
   const btn = el('rec-btn'), label = btn.textContent, out = [];
-  const b64 = buf => {
-    const u = new Uint8Array(buf);
-    let s = '';
-    for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
-    return btoa(s);
-  };
   const one = async (path, init, accept) => {
     const t0 = performance.now();
     try {
       const r = await fetch(path, Object.assign({ cache: 'no-store' }, init));
-      const body = await r.arrayBuffer();
+      const buf = await r.arrayBuffer();
       const headers = {};
       r.headers.forEach((v, k) => { headers[k] = v; });
-      out.push({ path, method: (init && init.method) || 'GET', accept, status: r.status, headers, bytes: body.byteLength,
-                 ms: Math.round(performance.now() - t0), body: b64(body) });
+      out.push({ path, method: (init && init.method) || 'GET', accept, status: r.status, headers,
+                 ms: Math.round(performance.now() - t0), buf });
       return headers;
     } catch (e) {
       out.push({ path, method: (init && init.method) || 'GET', accept, error: String(e) });
@@ -4088,7 +4703,7 @@ async function recordAnswers() {
     const total = RECORD_REQUESTS.gets.length + RECORD_REQUESTS.posts.length;
     let n = 0;
     for (const path of RECORD_REQUESTS.gets) {
-      btn.textContent = 'Recording ' + (++n) + '/' + total;
+      btn.textContent = 'Recording ' + (++n) + '/' + total;   // (the bodies: b64 after recordLeaveOut())
       const h = await one(path, {}, 'browser');
       if (h.etag) await one(path, { headers: { 'If-None-Match': h.etag } }, 'browser+If-None-Match');   // the page files' quick 304
     }
@@ -4096,6 +4711,7 @@ async function recordAnswers() {
       btn.textContent = 'Recording ' + (++n) + '/' + total;
       await one(path, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body }, 'browser');
     }
+    recordLeaveOut(out);
     const file = { recorded: new Date().toISOString(), via: 'browser', page: location.origin, userAgent: navigator.userAgent, requests: out };
     saveBlob(new Blob([JSON.stringify(file)], { type: 'application/json' }), 'JewishClock-answers-' + today() + '.json');
     toast('Recorded: ' + out.length + ' answers' + (out.some(x => x.error) ? ' (' + out.filter(x => x.error).length + ' failed)' : '') + '.');
@@ -4105,7 +4721,97 @@ async function recordAnswers() {
   }
 }
 
+// Settings > Access (Access.h): the page password and the screen code, from /api/access
+async function loadAccess() {
+  try {
+    const since = userEdits;
+    const a = await apiJson('/api/access');
+    setFromClock('access-lock', 'value', a.lock, since);
+    setFromClock('access-code', 'checked', !!a.screenCode, since);
+    setFromClock('access-pw', 'value', '', since);
+    if (LIMITS) el('access-pw').maxLength = LIMITS.pagePasswordMaxChars;
+    el('access-pw-row').classList.toggle('hidden', el('access-lock').value !== 'own');   // as the menu shows now
+    el('access-logout').classList.toggle('hidden', a.lock === 'off');
+  } catch (e) { /* the group stays as it was */ }
+}
+async function saveAccess() {
+  const lock = el('access-lock').value, pw = el('access-pw').value;
+  const a = await apiJson('/api/access').catch(() => ({}));
+  const body = { screenCode: el('access-code').checked };
+  if (lock !== 'own' || pw) { body.lock = lock; if (lock === 'own') body.password = pw; }
+  else if (a.lock !== 'own') { toast(pt('accessPwNeeded')); return; }   // "own" kept as it is: no new password needed
+  accessSaving = apiSend('/api/access/settings', body).finally(() => { accessSaving = null; accessSaves++; });
+  const r = await accessSaving;
+  toast(r.ok ? pt('accessSaved') : r.text);
+  if (r.ok) loadAccess();   // refused: what was typed stays, to be corrected
+}
+
 let updateKeyId = '';   // the clock's key's short id ('' = none), from /api/status
+
+// Update emails (UpdateMail.h, 2026-11-27): an address confirmed with a code the mail service sends
+// there. mailCfg: the confirmed address and one waiting for its code (/api/config); mailStatus: a
+// request out and the last result, in the clock's words (/api/status "mail").
+let clockNameText = '';
+let mailCfg = { to: '', pending: '' }, mailStatus = { state: 'idle', message: '', ok: true }, mailChanging = false;
+function renderMail() {
+  const busy = mailStatus.state && mailStatus.state !== 'idle';
+  const { to, pending } = mailCfg;
+  const asking = !to || mailChanging || !!pending;
+  el('mail-ask').classList.toggle('hidden', !asking);
+  el('mail-send').classList.toggle('hidden', !asking);
+  el('mail-code-row').classList.toggle('hidden', !pending);
+  el('mail-confirm').classList.toggle('hidden', !pending);
+  el('mail-change').classList.toggle('hidden', !to || asking);
+  el('mail-stop').classList.toggle('hidden', !to && !pending);
+  const box = el('mail-address');
+  if (asking && !box.value && document.activeElement !== box) box.value = pending || '';
+  if (LIMITS) { box.maxLength = LIMITS.mailAddressMaxChars; el('mail-code').maxLength = LIMITS.mailCodeDigits; }
+  ['mail-send', 'mail-confirm', 'mail-change', 'mail-stop'].forEach(id => { el(id).disabled = busy; });
+  const line = el('mail-state');
+  line.textContent = busy ? pt(mailStatus.state === 'confirming' ? 'mailChecking' : 'mailSending')
+    : mailStatus.message || (pending ? pt('mailCodeWaiting', pending) : to ? pt('mailGoesTo', to) : mailStatus.stopped || pt('mailNotSet'));
+  line.style.color = !busy && ((mailStatus.message && !mailStatus.ok) || (!mailStatus.message && !to && !pending && mailStatus.stopped)) ? 'var(--danger)' : '';
+}
+// asked: mailAsks when the status was asked for (loadStatus). An answer to a question asked before the last mail
+// request was answered is from before it - "idle" there is not that request's answer (2026-12-10: taken as the
+// Confirm's, the page re-read the settings too early and kept "waiting for the code" with Change hidden for good).
+let mailAsks = 0;
+async function showMailStatus(m, asked) {
+  if (asked !== undefined && asked !== mailAsks) return;   // the next poll brings a current one
+  const wasBusy = mailStatus.state && mailStatus.state !== 'idle';
+  mailStatus = m;
+  if (m.stopped && mailCfg.to && !wasBusy) mailCfg.to = '';   // stopped elsewhere: the clock forgot the address
+  if (wasBusy && m.state === 'idle') {   // an answer came: the addresses may have changed
+    try { const c = await apiJson('/api/config'); mailCfg = { to: c.mailTo || '', pending: c.mailPending || '' }; } catch (e) { /* next poll */ }
+    if (m.ok && mailCfg.to && !mailCfg.pending) { mailChanging = false; el('mail-code').value = ''; el('mail-address').value = ''; }
+  }
+  renderMail();
+}
+async function mailAsk(url, obj) {   // a request; a refusal is said in the row, in the clock's words
+  const r = await apiSend(url, obj);
+  mailAsks++;   // status asked for before this answer: from before the request (showMailStatus)
+  if (!r.ok) mailStatus = { state: 'idle', message: r.text, ok: false };
+  else mailStatus = { state: url.endsWith('/confirm') ? 'confirming' : 'sending', message: '', ok: true };
+  renderMail();
+  return r.ok;
+}
+async function mailSendCode() {
+  if (await mailAsk('/api/mail/code', { address: el('mail-address').value.trim() })) {
+    mailCfg.pending = el('mail-address').value.trim().toLowerCase();
+    renderMail();
+  }
+}
+async function mailConfirm() { await mailAsk('/api/mail/confirm', { code: el('mail-code').value.trim() }); }
+function mailChange() { mailChanging = true; mailStatus.message = ''; el('mail-address').value = ''; renderMail(); el('mail-address').focus(); }
+async function mailStop() {
+  const r = await apiSend('/api/mail/stop', {});
+  if (!r.ok) { toast(r.text); return; }
+  mailCfg = { to: '', pending: '' };
+  mailChanging = false;
+  el('mail-address').value = ''; el('mail-code').value = '';
+  try { mailStatus = (await apiJson('/api/status')).mail || mailStatus; } catch (e) { /* the row says it at the next poll */ }
+  renderMail();
+}
 
 // The clock's own Wi-Fi password: Change (2026-11-15). The clock checks it (/api/ap-password),
 // saves it and restarts with it; the page follows the restart.
@@ -4129,15 +4835,14 @@ async function changeApPassword() {
   box.focus();
   if (!await ask) return;
   const pw = box.value, viaAp = clockViaAp, ap = clockApSsid, home = connectedSsid;
-  let uptimeBefore = null;
-  try { uptimeBefore = (await apiJson('/api/status')).uptimeMs; } catch (e) {}
-  const reply = await apiPost('/api/ap-password', { password: pw });
-  if (reply !== 'OK') { toast(reply); return; }
+  const before = await clockStart();
+  const reply = await apiSend('/api/ap-password', { password: pw });
+  if (!reply.ok) { toast(reply.text); return; }
   showDataBox('<b>Password changed</b> - the clock restarts with it.', 'ask');
   await followRestart('/api/status', () => showDataBox(htmlEsc(viaAp && ap
     ? 'The clock is restarting with its new Wi-Fi password. Join the Wi-Fi "' + ap + '" again with the password ' + pw + ' - this page carries on by itself.'
-    : restartingText(viaAp, ap, home)), 'ask'), uptimeBefore);
-  location.reload();
+    : restartingText(viaAp, ap, home)), 'ask'), before);
+  reloadPage();
 }
 
 // "Paste a key": a new signing key (sent by whoever maintains the clock) replaces the one there -
@@ -4170,31 +4875,87 @@ async function pasteUpdateKey() {
   el('cf-buttons').firstChild.disabled = true;
   box.focus();
   if (!await ask || !good) return;
-  const reply = await apiPost('/api/update/key-set', { key: good });
-  toast(reply === 'OK' ? 'Update key set - updates are checked with it.' : reply);
+  const reply = await apiSend('/api/update/key-set', { key: good });
+  toast(reply.ok ? pt('updateKeySet') : reply.text);
 }
 
 async function onlineUpdate(what) {   // Settings: Check now / Install now (OnlineUpdate.h)
-  const reply = await apiPost('/api/update/' + what, {});
-  if (reply !== 'OK') toast(reply);
-  else if (what === 'install') toast('Installing - the clock restarts by itself; the page comes back in a few minutes.');
+  const from = onlineFailedSeen;
+  const reply = await apiSend('/api/update/' + what, {});
+  if (!reply.ok) toast(reply.text);
+  else if (what === 'install') {
+    onlineInstallFrom = from;
+    toast('Installing - the clock restarts by itself; the page comes back in a few minutes.');
+  }
 }
 
 async function failedUpdateSeen() {
-  const reply = await apiPost('/api/update/failed-seen', {});
-  if (reply !== 'OK') { toast(reply); return; }
+  const reply = await apiSend('/api/update/failed-seen', {});
+  if (!reply.ok) { toast(reply.text); return; }
   el('fwupd-failed-row').classList.add('hidden');
   toast('The clock stops showing it.');
 }
 
+// The problem report says "no passwords" - and it goes by email: the clock's own Wi-Fi password and the
+// update emails' addresses stay out (2026-11-28: /api/config has carried the Wi-Fi password since 2026-11-14).
+// What leaves the clock in a file meant to be emailed (Get log's problem report, Web answers > Record):
+// never a password, the update-email key or an address (the user, 2026-11-28 - the recording carried the
+// backup as it is). Any depth: the backup holds the settings under "config", the status the mail state.
+const SECRET_KEY = /^(apPassword|mailKey|mailTo|mailPending|pagePwHash|pagePwSalt|wifiPassword\d?)$/;
+function reportSafe(v, parent) {
+  if (Array.isArray(v)) return v.map(x => reportSafe(x));
+  if (!v || typeof v !== 'object') return v;
+  const c = {};
+  for (const [k, x] of Object.entries(v))
+    c[k] = (SECRET_KEY.test(k) || (parent === 'mail' && (k === 'message' || k === 'stopped')))   // status: they name the address
+      ? (x ? '(left out)' : x) : reportSafe(x, k);
+  return c;
+}
+// The recording's secrets left out, once every answer is in (the backup comes after the screen's text):
+// the JSON answers by key (recordSafe), then every value of a secret key of the backup wherever else it
+// shows (the screen's text says the clock's Wi-Fi password for minutes after a start - found 2026-11-28),
+// and the screen's picture never (it can show that too; the comparison doesn't use it).
+function recordLeaveOut(out) {
+  const b64 = buf => {
+    const u = new Uint8Array(buf);
+    let s = '';
+    for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000));
+    return btoa(s);
+  };
+  const secrets = [];
+  const bk = out.find(x => x.path === '/api/backup' && x.buf);
+  try {
+    const c = JSON.parse(new TextDecoder().decode(bk.buf)).config || {};
+    for (const [k, v] of Object.entries(c)) if (SECRET_KEY.test(k) && typeof v === 'string' && v.length >= 4) secrets.push(v);
+  } catch (e) { /* no backup answer: the keys' rule still applies */ }
+  for (const x of out) {
+    if (!x.buf) continue;
+    let buf = x.path.startsWith('/api/debug/screenshot') ? new ArrayBuffer(0) : recordSafe(x.path, x.buf);
+    try {
+      let t = new TextDecoder('utf-8', { fatal: true }).decode(buf), was = t;
+      for (const v of secrets) t = t.split(v).join('(left out)');
+      if (t !== was) buf = new TextEncoder().encode(t).buffer;
+    } catch (e) { /* not text: as it is */ }
+    x.bytes = buf.byteLength;
+    x.body = b64(buf);
+    delete x.buf;
+  }
+}
+// A recorded answer's body, its secrets left out by key (JSON only; others as they came)
+const RECORD_MASKED = ['/api/backup', '/api/config', '/api/status'];
+function recordSafe(path, buf) {
+  if (!RECORD_MASKED.includes(path)) return buf;
+  try { return new TextEncoder().encode(JSON.stringify(reportSafe(JSON.parse(new TextDecoder().decode(buf))))).buffer; }
+  catch (e) { return buf; }   // not JSON (a refusal's text): recordLeaveOut's search for the values still covers it
+}
 async function downloadProblemReport() {
   try {
     const [status, config, log] = await Promise.all([
       apiJson('/api/status'), apiJson('/api/config'),
       fetchWholeLog().catch(e => '(log unavailable: ' + e.message + ')')]);
     const text = 'JewishClock problem report - ' + new Date().toString() + '\n\n' +
-                 '== Status ==\n' + JSON.stringify(status, null, 2) + '\n\n' +
-                 '== Settings ==\n' + JSON.stringify(config, null, 2) + '\n\n' +
+                 '== Status ==\n' + JSON.stringify(reportSafe(status), null, 2) + '\n\n' +
+                 '== Settings ==\n' + JSON.stringify(reportSafe(config), null, 2) + '\n\n' +
                  '== Diagnostic log ==\n' + log + '\n';
     saveBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), 'JewishClock-report-' + today() + '.txt');
   } catch (e) {
@@ -4290,14 +5051,15 @@ function sheetPath(files, sheetName) {
 const G_MONTH_ABBR = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const G_MONTH_NUM = { jan:1, january:1, feb:2, february:2, mar:3, march:3, apr:4, april:4, may:5, jun:6, june:6, jul:7, july:7,
   aug:8, august:8, sep:9, sept:9, september:9, oct:10, october:10, nov:11, november:11, dec:12, december:12 };
-const eventTypes = () => LIMITS.eventTypes.map(x => x.type);
+const eventTypes = () => LIMITS ? LIMITS.eventTypes.map(x => x.type) : [];
 // Hebrew month as typed -> [month name as the clock uses it, Adar II yes/no/unspecified].
 function normHebMonth(text) {
   const t = String(text || '').trim().replace(/['"׳״]/g, '');
-  if (/^אדר ?ב$/.test(t)) return ['אדר', true];
-  if (/^אדר ?א$/.test(t)) return ['אדר', false];
+  // [month, Adar II (null = not said), Adar I by name]
+  if (/^אדר ?ב$/.test(t)) return ['אדר', true, false];
+  if (/^אדר ?א$/.test(t)) return ['אדר', false, true];
   const alias = { 'חשון': 'חשוון', 'מרחשון': 'חשוון', 'מרחשוון': 'חשוון', 'סיוון': 'סיון' }[t] || t;
-  return H_MONTHS.includes(alias) ? [alias, null] : [null, null];
+  return H_MONTHS.includes(alias) ? [alias, null, false] : [null, null, false];
 }
 
 // Same rules as the old Import-Events.ps1, plus number/month checks. Rows
@@ -4364,13 +5126,20 @@ function checkExcelRows(rows) {
     const [gy0, gy1] = LIMITS.ranges.gYear, [hy0, hy1] = LIMITS.ranges.hYear, [w0, w1] = LIMITS.ranges.warn;
     if (g.y) { ev.gY = intOf(g.y); if (!(ev.gY >= gy0 && ev.gY <= gy1)) problems.push(where + cell('E', g.y) + ' should be a year from ' + gy0 + ' to ' + gy1 + '.'); }
     if (h.m) {
-      const [m, adar2] = normHebMonth(h.m);
+      const [m, adar2, adar1] = normHebMonth(h.m);
       if (!m) problems.push(pt('notMonthName', where + cell('G', h.m)));
       ev.jMonth = m || '';
       if (adar2 !== null) ev.isAdarII = adar2;
+      ev.isAdarI = adar1 && !ev.isAdarII;   // "אדר א": a leap year's first Adar (the clock refuses it with a common year)
     }
     if (h.d) { ev.jD = intOf(h.d); if (!(ev.jD >= 1 && ev.jD <= 30)) problems.push(where + cell('H', h.d) + ' should be a number from 1 to 30.'); }
     if (h.y) { ev.jYNum = intOf(h.y); if (!(ev.jYNum >= hy0 && ev.jYNum <= hy1)) problems.push(where + cell('I', h.y) + ' should be a year from ' + hy0 + ' to ' + hy1 + ', like 5785.'); }
+    // Plain Adar with a leap year and no answer which (no א / ב, the Adar II column empty): the page would ask
+    // "Which Adar?" (askWhichAdar) - a file can't be asked, so the row is refused saying how to write it (2026-12-12).
+    // The clock's own exports always fill the Adar II column: they come back in as they went out.
+    if (h.m && ev.jMonth === 'אדר' && normHebMonth(h.m)[1] === null && !/^(yes|no)$/i.test(String(cells.J || '').trim())
+        && ev.jYNum > 0 && hebrewLeapYear(ev.jYNum))
+      problems.push(pt('excelWhichAdar', where + cell('G', h.m), ev.jYNum, H('J')));
     if (cells.K && !(ev.warn >= w0 && ev.warn <= w1)) problems.push(where + cell('K', cells.K) + ' should be a number of days from ' + w0 + ' to ' + w1 + '.');
     out.push(ev);
     raw.push(cells);
@@ -4408,7 +5177,8 @@ function diffExcelEvents(incoming) {
     if (ev.icon && (cur.icon || '').replace(/️/g, '') !== ev.icon.replace(/️/g, '')) return false;
     // A side the clock filled in itself (Both from one date + year) isn't a change.
     if (ev.hasG && ev.gD && (cur.gD !== ev.gD || cur.gM !== ev.gM || (cur.gY || 0) !== ev.gY || !!cur.afterSunset !== ev.afterSunset)) return false;
-    if (ev.hasJ && ev.jD && (cur.jD !== ev.jD || normHebMonth(cur.jMonth)[0] !== ev.jMonth || !!cur.isAdarII !== ev.isAdarII || (cur.jYNum || 0) !== ev.jYNum)) return false;
+    if (ev.hasJ && ev.jD && (cur.jD !== ev.jD || normHebMonth(cur.jMonth)[0] !== ev.jMonth || !!cur.isAdarII !== ev.isAdarII || (cur.jYNum || 0) !== ev.jYNum
+                                || (!ev.jYNum && !!cur.isAdarI !== !!ev.isAdarI))) return false;   // with a year the year says it
     return true;
   };
   const res = { added: [], changed: [], unchanged: [], removed: [] };
@@ -4467,7 +5237,10 @@ function fillEventsSheet(sheet, list, keepExamples) {
     const num = (col, v) => '<c r="' + col + r + '"><v>' + v + '</v></c>';
     let x = txt('A', e.name) + (e.type ? txt('B', e.type) : '');
     if (e.hasG) x += txt('C', G_MONTH_ABBR[e.gM - 1] || '') + num('D', e.gD) + (e.gY ? num('E', e.gY) : '') + txt('F', e.afterSunset ? 'Yes' : 'No');
-    if (e.hasJ) x += txt('G', e.jMonth) + num('H', e.jD) + (e.jYNum ? num('I', e.jYNum) : '') + txt('J', e.isAdarII ? 'Yes' : 'No');
+    // Adar written as the import reads it (the user, 2026-12-12): Adar A / Adar B named in every leap year, Adar B
+    // always - never a plain Adar the import would have to ask about. The Adar II column stays (older pages read it).
+    const jMonthText = monthEntry(e.jMonth, e.isAdarII, e.isAdarI, e.jYNum);   // as the editor's list names it - and the import reads it
+    if (e.hasJ) x += txt('G', jMonthText) + num('H', e.jD) + (e.jYNum ? num('I', e.jYNum) : '') + txt('J', e.isAdarII ? 'Yes' : 'No');
     if (e.warn) x += num('K', e.warn);
     x += txt('L', e.hasG && e.hasJ ? 'Both' : (e.hasG ? 'Greg' : 'Heb'));
     if (e.image) x += txt('M', e.image);   // the picture's id - the picture itself is on the Pictures sheet
@@ -4530,7 +5303,7 @@ function addSettingsSheet(files, config) {
 // The clock software version that made the file (2026-11-15): a defined name in the
 // workbook, which Excel keeps when the file is saved again. The clock decides whether
 // it can read a file of that version (/api/data/readable, VersionRule.h) - one without
-// (exported before) too: read for now, refused from a later release (ACCEPT_UNSTAMPED).
+// (exported before 2.2.0) too: refused since 2.2.2.
 const MADE_BY_NAME = 'JewishClockVersion';
 function stampMadeBy(files, version) {
   const wb = new TextDecoder().decode(files['xl/workbook.xml']).replace(/<definedName name="JewishClockVersion"[^>]*>[^<]*<\/definedName>/, '');
@@ -4588,7 +5361,7 @@ async function picturePng(id) {
   const url = id.startsWith(BUILTIN_PREFIX) ? '/api/builtin/get?which=custom&name=' + encodeURIComponent(id.slice(BUILTIN_PREFIX.length))
                                             : '/api/images/get?id=' + encodeURIComponent(id);
   const r = await fetch(url);
-  if (!r.ok) throw new Error('error ' + r.status);
+  if (!r.ok) { const e = new Error('error ' + r.status); e.status = r.status; throw e; }
   const bmp = decodeBmp(await r.arrayBuffer());
   const c = document.createElement('canvas');
   c.width = bmp.w * bmp.frames.length; c.height = bmp.h;
@@ -4745,14 +5518,18 @@ async function downloadData() {
     const evs = wantE ? (Array.isArray(list) ? list : (list.events || [])) : [];
     files[path] = new TextEncoder().encode(fillEventsSheet(new TextDecoder().decode(files[path]), evs, wantE));
     if (wantE) {   // the events' pictures, each once
-      const pics = [];
-      for (const id of [...new Set(evs.map(e => e.image).filter(Boolean))]) {
-        try { pics.push(await picturePng(id)); } catch (e) { console.warn('picture ' + id + ' not exported:', e); }
-      }
-      const builtin = await apiJson('/api/builtin/list').catch(() => ({ pictures: [] }));
-      for (const b of builtin.pictures.filter(b => b.custom)) {
-        try { pics.push(await picturePng(BUILTIN_PREFIX + b.name)); } catch (e) { console.warn('picture ' + b.name + ' not exported:', e); }
-      }
+      // A picture that could not be read stops the export, named (2026-12-11, a code review: it was left out
+      // with a console note only - and "Export backup & Reset" then erased it). One the clock doesn't have (404):
+      // nothing of it to lose - left out, as before.
+      const pics = [], failed = [];
+      const take = async (id, name) => {
+        try { pics.push(await picturePng(id)); }
+        catch (e) { if (e.status !== 404) failed.push(name + ' (' + e.message + ')'); else console.warn('picture ' + name + ' not on the clock'); }
+      };
+      for (const id of [...new Set(evs.map(e => e.image).filter(Boolean))]) await take(id, id);
+      const builtin = await apiJson('/api/builtin/list');
+      for (const b of builtin.pictures.filter(b => b.custom)) await take(BUILTIN_PREFIX + b.name, b.name);
+      if (failed.length) throw new Error(pt('exportPicturesNotRead', failed.join(', ')));
       addPicturesSheet(files, pics);
     }
     if (wantS) addSettingsSheet(files, backup.config);
@@ -4776,9 +5553,11 @@ async function postExcelImport(list, madeBy) {   // madeBy: the file's version (
 
 async function importEventsNow(incoming, pics, madeBy) {
   const before = events.slice();
-  const picProblems = await uploadImportPictures(incoming, pics || {});   // first: the events refer to them
   const d = diffExcelEvents(incoming);
-  const { res, error } = await postExcelImport(incoming, madeBy);
+  const { picProblems, res, error } = await keepPageWhile(async () => {
+    const picProblems = await uploadImportPictures(incoming, pics || {});   // first: the events refer to them
+    return { picProblems, ...(await postExcelImport(incoming, madeBy)) };
+  });
   if (error || !res || !res.saved) {
     const why = res && res.problems ? [res.error || 'Not imported.'].concat(res.problems.map(p => p.text)).join('\n') : error;
     notChanged(htmlLines(why || 'The clock did not save the import.')); return;
@@ -4801,7 +5580,10 @@ async function importEventsNow(incoming, pics, madeBy) {
 
 async function undoExcelImport() {
   if (!excelUndoList) return;
-  const { res, error } = await postExcelImport(excelUndoList);
+  // the list came from this clock: its own version (since 2.2.2 a list naming none is refused - VersionRule.h)
+  let mine = '';
+  try { mine = (await apiJson('/api/data/readable')).version || ''; } catch (e) { /* the clock says why below */ }
+  const { res, error } = await postExcelImport(excelUndoList, mine);
   if (error || !res || !res.saved) {
     showDataBox('<b>Undo failed.</b> ' + htmlEsc(error || 'The clock did not save it.') + ' Upload a file you downloaded earlier to put the events back.' + dataBtns(dataBtn('Close', 'closeDataBox()')), 'err');
     return;
@@ -4818,6 +5600,7 @@ async function undoExcelImport() {
 // settings (or both) -> replaces settings incl. Wi-Fi and restarts.
 let pendingImport = null;
 async function handleDataUpload(e) {
+  await limitsReady;   // the clock's limits before anything is checked against them (LIMITS can still be on its way)
   const f = e.target.files[0];
   e.target.value = '';
   if (!f) return;
@@ -4856,20 +5639,54 @@ async function handleDataUpload(e) {
   showDataBox(html, choices.length ? 'ask' : 'err');
 }
 
+// A restore names the clock (its Wi-Fi too): not a name another network nearby has - clock A's backup
+// on clock B next to it (the user, 2026-11-28). Asked of the clock (/api/name/check, the networks it
+// hears); taken = the user picks another, here, before anything changes. Not heard = kept: a
+// replacement, or a clock far from the other. Returns the name to use, or null = cancelled.
+async function settleClockName(name, say) {
+  for (let fresh = true; ; fresh = false) {
+    let r = {};
+    for (let i = 0; i < 15; i++) {
+      // the first ask against a new scan (the other clock may have just been switched off), then its result
+      try { r = await apiJson('/api/name/check?name=' + encodeURIComponent(name) + (i === 0 && fresh ? '&rescan=1' : '')); } catch (e) { return name; }   // the clock checks again by itself
+      if (!r.retryS) break;
+      if (say) say(r.problem);   // the clock's words: making sure the name is available
+      await new Promise(res => setTimeout(res, r.retryS * 1000));
+    }
+    if (r.retryS) { if (say) say(pt('nameNotChecked')); return null; }   // its scan never finished: nothing changed
+    if (!r.problem) return r.name || name;
+    const said = document.createElement('div'); said.textContent = r.problem;
+    const box = document.createElement('input');
+    box.type = 'text'; box.id = 'name-pick-box'; box.className = 'txtfield'; box.value = name; box.style.marginTop = '8px';
+    box.dataset.limitBytes = 'projectName';   // the same limit as Settings' Clock name box
+    const v = await askBox(pt('namePickTitle'), [said, box], [{ label: pt('namePickUse'), value: 'use', cls: 'mbtn-primary cf-main' }]);
+    if (!v) return null;
+    name = box.value.trim();
+  }
+}
+
 async function runImport(what) {
   if (!pendingImport) return;
   const { incoming, config, pics, madeBy } = pendingImport;
   pendingImport = null;
   if (what === 'events') { await importEventsNow(incoming, pics, madeBy); return; }
-  showDataBox('<b>Importing…</b> Keep this page open.', 'ask');
-  if (what === 'both') {   // events first: if that fails, nothing has restarted yet
-    await uploadImportPictures(incoming, pics || {});
-    const { res, error } = await postExcelImport(incoming, madeBy);
-    if (error || !res || !res.saved) { notChanged(htmlLines(error || 'The clock did not save the events.')); return; }
+  if (config && config.projectName) {
+    const name = await settleClockName(config.projectName, t => showDataBox('<span class="spin"></span> ' + htmlEsc(t), 'ask'));
+    if (name === null) { notChanged(''); return; }
+    config.projectName = name;
   }
-  let uptimeBefore = null;
-  try { uptimeBefore = (await apiJson('/api/status')).uptimeMs; } catch (e) {}
-  const { ok, text: reply } = await apiSend('/api/restore', madeBy ? { version: madeBy, config } : { config });
+  showDataBox('<b>Importing…</b> Keep this page open.', 'ask');
+  const steps = await keepPageWhile(async () => {
+    if (what === 'both') {   // events first: if that fails, nothing has restarted yet
+      await uploadImportPictures(incoming, pics || {});
+      const { res, error } = await postExcelImport(incoming, madeBy);
+      if (error || !res || !res.saved) return { failed: error || 'The clock did not save the events.' };
+    }
+    const before = await clockStart();
+    return { before, ...(await apiSend('/api/restore', madeBy ? { version: madeBy, config } : { config })) };
+  });
+  if (steps.failed) { notChanged(htmlLines(steps.failed)); return; }
+  const { ok, text: reply, before } = steps;
   if (!ok) {
     showDataBox('<b>The settings were not imported.</b>' + (what === 'both' ? ' (The events were already imported.)' : '') + '<br>' + htmlLines(reply) + dataBtns(dataBtn('Close', 'closeDataBox()')), 'err');
     return;
@@ -4879,8 +5696,8 @@ async function runImport(what) {
   const ap = (config && config.projectName) || clockApSsid, viaAp = clockViaAp, home = connectedSsid;
   // Reload only once the clock is back - a fixed delay often reloaded
   // mid-restart and showed an unreachable page.
-  await followRestart('/api/status', () => showDataBox(htmlEsc(restartingText(viaAp, ap, home)), 'ask'), uptimeBefore);
-  location.reload();
+  await followRestart('/api/status', () => showDataBox(htmlEsc(restartingText(viaAp, ap, home)), 'ask'), before);
+  reloadPage();
 }
 
 
@@ -4901,14 +5718,21 @@ async function factoryReset() {
     const ok = await downloadData();
     dataScope = was;
     if (!ok) return;   // no backup, no reset (the error is shown)
-    await new Promise(r => setTimeout(r, 1500));   // let the download start before the clock goes
   }
-  const reply = await apiPost('/api/factory-reset', {});
+  // after a backup: its download started before the clock goes - leaving meanwhile = no reset
+  const { ok, text: reply } = choice !== 'export' ? await apiSend('/api/factory-reset', {}) : await keepPageWhile(async () => {
+    showDataBox('<span class="spin"></span> ' + htmlEsc(pt('resetBackupSaved')), 'ask');
+    await new Promise(r => setTimeout(r, 1500));
+    return apiSend('/api/factory-reset', {});
+  });
+  // Refused (a screen code, a save under way, ...): said as such - never the "to restore" box (2026-12-11, a code review)
+  if (!ok) { showDataBox('<b>' + htmlEsc(pt('resetNotDone')) + '</b><br>' + htmlLines(reply) + dataBtns(dataBtn('Close', 'closeDataBox()')), 'err'); return; }
   showDataBox('<b>' + htmlEsc(reply) + '.</b> To restore: join the clock\'s own Wi-Fi (shown on its screen), open 192.168.4.1, choose <b>Restore from backup</b>.', 'ok');
   toast(reply);
 }
 
 async function restoreFromBackup(file) {
+  await limitsReady;   // the clock's limits before anything is checked against them (LIMITS can still be on its way)
   const msg = el('restore-msg'), say = t => { msg.textContent = t; };
   if (!file) return;
   let files;
@@ -4921,48 +5745,83 @@ async function restoreFromBackup(file) {
   const st = hasSheet(files, 'Settings') ? readSettingsSheet(files) : null;
   if (!st || st.problems.length) { say('This file has no usable settings - export with "Both".'); return; }
   if (ev.problems.length) { say('Damaged event rows:\n' + ev.problems.join('\n')); return; }
-  say('Restoring pictures...');
-  const picProblems = await uploadImportPictures(ev.events, readPictures(files));
-  say('Restoring ' + ev.events.length + ' events...');
-  const { res, error } = await postExcelImport(ev.events, madeBy);
-  if (error || !res || !res.saved) { say('Events not restored: ' + (error || 'the clock did not save them')); return; }
-  say('Restoring settings...');
-  const { ok, text: reply } = await apiSend('/api/restore', madeBy ? { version: madeBy, config: st.config } : { config: st.config });
-  if (!ok) { say('Settings not restored: ' + reply); return; }
+  if (st.config.projectName) {
+    const name = await settleClockName(st.config.projectName, t => { msg.innerHTML = '<span class="spin"></span> ' + htmlEsc(t); });
+    if (name === null) { say(pt('nothingChanged')); return; }
+    st.config.projectName = name;
+  }
+  const steps = await keepPageWhile(async () => {
+    say('Restoring pictures...');
+    const picProblems = await uploadImportPictures(ev.events, readPictures(files));
+    say('Restoring ' + ev.events.length + ' events...');
+    const { res, error } = await postExcelImport(ev.events, madeBy);
+    if (error || !res || !res.saved) return { failed: 'Events not restored: ' + (error || 'the clock did not save them') };
+    say('Restoring settings...');
+    const before = await clockStart('/api/limits');
+    const { ok, text: reply } = await apiSend('/api/restore', madeBy ? { version: madeBy, config: st.config } : { config: st.config });
+    return ok ? { picProblems, res, before } : { failed: 'Settings not restored: ' + reply };
+  });
+  if (steps.failed) { say(steps.failed); return; }
+  const { picProblems, res, before } = steps;
   const done = pt('restoredAll', res.count) + (picProblems.length ? '\n' + pt('notRestored', picProblems.join('; ')) : '');
   say(done + '\nThe clock restarts and joins its Wi-Fi - keep this page open.');
   // The setup page is always on the clock's own Wi-Fi; afterwards that Wi-Fi
   // is named as in the backup. /api/limits answers in setup mode too.
-  const back = await followRestart('/api/limits', () => say(done + '\n' + restartingText(true, st.config.projectName, '')));
-  if (back) location.href = '/';   // the clock's page, with everything restored
+  const back = await followRestart('/api/limits', () => say(done + '\n' + restartingText(true, st.config.projectName, '')), before);
+  if (back) { setPageState('reloading'); location.href = '/'; }   // the clock's page, with everything restored
 }
+
+/* ── Ready: the page can be used only with its data in (2026-12-03) ──
+   Controls live before the clock's settings came in saved what they showed meanwhile (Save
+   Wi-Fi with an empty name, the audit of 2026-12-01). #topbar and #shell start inert (the HTML)
+   and <html data-ready> says where the page is: booting -> 1 (usable) | error (the clock not
+   reached - asked again) ; reloading = leaving (a restart followed, a reload, the login page).
+   The tests act on "1" only (sim/web_ui.py UI.ready()). */
+const READY_RETRY_MS = 2000;
+function setPageState(s) {
+  document.documentElement.dataset.ready = s;
+  ['topbar', 'shell'].forEach(id => { el(id).inert = s !== '1'; });
+}
+function reloadPage() { setPageState('reloading'); location.reload(); }
 
 const RESTORE_MODE = location.pathname === '/restore';
 if (RESTORE_MODE) {
   document.body.classList.add('restore-mode');
   el('restore-view').classList.remove('hidden');
+  // Usable at once: its one button waits for the clock's limits itself (restoreFromBackup()) - waiting
+  // here kept a just-reset clock's page locked ~2 s for nothing (2026-12-03, the tests' 1 s limit)
+  setPageState('1');
 }
 
 if (!RESTORE_MODE) (() => {
   populateMonthSelect();
   renderStrip();
-  // loadConfig/loadStatus/loadEvents are fully independent (each only
-  // touches its own part of the page) - fired together instead of awaited
-  // one after another, which used to stack three serial network round-trips
-  // before the page was fully populated. Each one just fills in its own UI
-  // whenever its own request resolves.
-  loadConfig();
-  loadStatus();
-  loadEvents();
-  setInterval(loadStatus, 1000);
+  // Settings, events and status are independent - asked together (one after another stacked three
+  // round trips); the page is usable when all three are in, each failed one asked again.
+  (async () => {
+    const loads = [loadConfig, loadEvents, loadStatus];
+    while (loads.length) {
+      const ok = await Promise.all(loads.map(f => f()));
+      for (let i = loads.length - 1; i >= 0; i--) if (ok[i]) loads.splice(i, 1);
+      if (!loads.length) break;
+      setPageState('error');
+      el('loading-note').textContent = pt('notReached');
+      await new Promise(r => setTimeout(r, READY_RETRY_MS));
+    }
+    setPageState('1');
+    // The status every second while the page is in view; none while its tab is hidden or minimized (no need to
+    // keep the clock and the network busy for nobody - the user, 2026-12-06), asked at once when it is back
+    setInterval(() => { if (!document.hidden && !statusOpen) loadStatus(); }, 1000);
+    document.addEventListener('visibilitychange', () => { if (!document.hidden) loadStatus(); });
+  })();
 
   // A click beside the dialog closes it - only one that also STARTED there: a drag
   // (moving the picture, selecting text) let go beside it counts as a click on
   // the backdrop too, and closed the dialog with everything typed (2026-11-10).
   let downBeside = false;
   el('modal-event').addEventListener('pointerdown', (e) => { downBeside = e.target === el('modal-event'); });
-  el('modal-event').addEventListener('click', (e) => { if (e.target === el('modal-event') && downBeside) closeModal(); });
-  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+  el('modal-event').addEventListener('click', (e) => { if (e.target === el('modal-event') && downBeside) closeModalAsk(); });
+  window.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModalAsk(); });
 })();
 </script>
 </body>

@@ -7,15 +7,26 @@
 #include "sim_platform.h"
 
 namespace Sim {
-    // The clock's main loop and every web request run one at a time under
-    // this lock: on the clock they run side by side (core 1 / core 0), and
-    // its own locks keep them apart - those really lock here too.
+    // The clock's main loop runs under this lock (and the simulator's own control port, which reads the
+    // clock's memory between passes). Web requests do NOT (2026-12-04, the user: "split the simulator's
+    // locks to be like the clock"): on the clock the web server's task runs beside the main loop (core 0 /
+    // core 1), kept apart only by the clock's own locks (Display/Events/NTP/WiFi), which really lock here.
+    // Until then every request waited for the main loop's pass - and, the main loop taking this lock again
+    // at once whenever it ran behind, a request could wait seconds with no slow step anywhere.
     std::recursive_mutex& clockLock();
+    // The web server's one task (AsyncTCP's "async_tcp"): every request's handler, upload pieces and
+    // answer filling run one at a time under this lock, as on the clock - one task, side by side with loop().
+    std::recursive_mutex& webTaskLock();
 
     // Ports on the PC for the clock's two network sides (sim_clock_main.cpp
     // options): the home network (STA, the address the clock got there) and
     // its own access point (192.168.4.1).
     extern int homePort, apPort;
+    // The work clock (sim/start_clock.py dev, option --work-clock; the user, 2026-12-12): the only clock on the
+    // plain address (port 80), and its home side reachable from every device on the home network, as the real
+    // clock is. Every other clock: the PC only, never port 80 (sim_clock_main.cpp refuses it).
+    extern bool workClock;
+    const int WORK_CLOCK_PORT = 80;
     void startWebListeners();          // sim_web.cpp
 
     // Wi-Fi (sim_wifi.cpp)
@@ -26,6 +37,7 @@ namespace Sim {
     void wifiPumpEvents();             // driver events to the clock's handler - main loop, before loop()
     bool wifiInternet();               // the joined network reaches the internet
     bool serviceBlocked(const std::string& what);   // the world's "blocked": "ntp", or a download's URL
+    bool worldBlocks(const std::string& word);      // the world's "blocked" holds exactly this word ("dns", "ping")
     bool fakeAnswer(const std::string& url, std::string& body);   // fake keywords: sets body for the fake answer
     int  fakeStatus(const std::string& url);                      // "retry429:": 429, else 200
     bool fakeHdr(const std::string& url, const std::string& name, std::string& value);  // "ratelimit:"/"retry429:": fake headers

@@ -31,7 +31,6 @@ PY = sys.executable
 NUDGE_RULES = {
     "SAME_SERVER_MIN_MS": ("up", "RFC 4330: never sooner than 15 s to the same server"),
     "OWN_ROUNDING_MS": ("keep", "the sum of the clock's own three roundings - measured, not chosen"),
-    "AUTO_INSTALL_HOUR": ("pm1", "an hour of the night: 2 or 4"),
     # "with:OTHER" = the same way as OTHER (its own draw still made, so every other nudge of a seed stays)
     "PENDING_FLUSH_BYTES": ("with:PENDING_BYTES", "DiagnosticLog.cpp static_assert: written out before the "
                             "waiting room is full - 2048 x5/4 is above 3072 x4/5"),
@@ -48,14 +47,16 @@ ALL_KEEP = {
     "COLON_SIDE_PAD_PX": "drawing: the screen tests compare pixels with recordings",
     "SERIAL_TX_BUFFER_BYTES": "a buffer size, no behaviour",
     "MAX_LOG_BYTES": "DiagnosticLog::MAX_FILE_BYTES - its own place",
-    "LINE_MAX_BYTES": "a buffer size",
+    "LINE_MAX_BYTES": "a sum of two others",
+    "MESSAGE_MAX_BYTES": "a buffer size",
+    "LINE_START_MAX_BYTES": "the longest line start: a fact of its format",
     "WDT_TIMEOUT_SEC": "the watchdog: longer than any blocking step by design",
     "MDNS_STALE_MS": "a sum of two others (nudged themselves)",
     # facts of a protocol or a file format that live in a TUNABLES block (2026-11-21: nudged, they
     # broke time sync and every update outright - nothing learned)
     "NTP_PACKET_SIZE": "NTP: 48 bytes (RFC 5905)",
     "NTP_PORT": "NTP: port 123",
-    "NTP_LOCAL_PORT": "the port the simulator's time servers answer",
+    "NTP_LOCAL_PORT": "the port the simulator's time servers answer",  # copy-ok: a description of the value, not the clock's words
     "NTP_EPOCH_OFFSET": "NTP: seconds 1900 -> 1970",
     "NTP_ERA_PIVOT_UNIX": "NTP era reading - a date, not a setting",
     "ESP_IMAGE_MAGIC": "ESP32 firmware image: first byte 0xE9",
@@ -150,8 +151,10 @@ def main():
     for old in [TREE] + list(TREE.parent.glob("tree_old_*")):
         if old.exists():
             shutil.rmtree(old, onerror=writable_then_again)
+    # --src DIR: the code to nudge comes from there (quick_build.py --variant both: the scrambled tree), else this project
+    src_root = Path(sys.argv[sys.argv.index("--src") + 1]) if "--src" in sys.argv else ROOT
     for sub in ("src", "include"):
-        shutil.copytree(ROOT / sub, TREE / sub)
+        shutil.copytree(src_root / sub, TREE / sub)
     done = []
     names = tunable_names() + (unshared_names() if "--all" in sys.argv else [])
     for name, src in names:

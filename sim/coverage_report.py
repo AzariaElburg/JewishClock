@@ -23,10 +23,12 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
 
 ROOT = Path(__file__).resolve().parent.parent
 LLVM = Path(os.environ.get("LLVM_MINGW", "C:/pio3/llvm-mingw/llvm-mingw-20261104-ucrt-x86_64")) / "bin"
-BUILD = Path("C:/pio3/jc_clean/sim/build")
+BUILD = SIM_BUILD
 OBJECTS = [BUILD / "jcclock.exe", BUILD / "jcsim.exe",
            # tests with programs of their own, built with counting in a measuring run (2026-11-18 -
            # before, their lines counted as never run although these tests check them)

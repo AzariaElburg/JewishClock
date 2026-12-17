@@ -18,6 +18,10 @@
 // code already checks for, so this never needs to throw (unlike
 // PsramAllocator in PsramVector.h, which uses std::allocator's throwing
 // contract because std::vector requires it).
+// reallocate() to a SMALLER size must never fail: ArduinoJson relies on it ("realloc to smaller
+// can't fail" - MemoryPoolList::shrinkToFit, StringBuilder::save) and uses the answer unchecked.
+// ESP-IDF's heap_caps_realloc trims the block in place; the simulator's stand-in failed it when
+// PSRAM was full and the clock crashed there, in the simulator only (sim/sim_heap.cpp, 2026-11-30).
 class PsramJsonAllocator : public ArduinoJson::Allocator {
 public:
     void* allocate(size_t size) override {

@@ -27,6 +27,7 @@ nothing is put back automatically). Results: local_dirs.LOCAL/ap_tests/<time>/.
 import argparse
 import gzip
 import json
+import os
 import re
 import struct
 import subprocess
@@ -91,7 +92,7 @@ def use_simulator(home_port, ap_port):
             time.sleep(1)
         raise RuntimeError("%s did not answer within %d s" % (ssid, limit_s))
     _join = sim_join
-OUT = LOCAL / "ap_tests" / time.strftime("%Y%m%d_%H%M%S")
+OUT = LOCAL / "ap_tests" / (time.strftime("%Y%m%d_%H%M%S") + "_%d" % os.getpid())   # + the process (as resilience.py)
 results = []   # (stage, ok, detail)
 
 
@@ -649,7 +650,7 @@ def main():
             except Exception as e:
                 result("empty clock", False, "%s: %s" % (type(e).__name__, e))
                 log(traceback.format_exc())
-            compare(start, "after_restore", "home: everything back after factory reset + restore")
+            compare(start, "after_restore", "home: everything back after factory reset + restore")   # copy-ok: the check's own name for the step, not compared with the clock's words
     fails = [r for r in results if not r[1]]
     log("== %d checks, %d failed ==" % (len(results), len(fails)))
     sys.exit(1 if fails else 0)

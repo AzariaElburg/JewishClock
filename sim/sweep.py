@@ -16,6 +16,7 @@ from datetime import date, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
 from local_dirs import SIM_WORK, SIM_EXE  # noqa: E402 - outside the OneDrive folder
 ROOT = Path(__file__).resolve().parent.parent
 WORK = SIM_WORK
@@ -32,7 +33,7 @@ def main():
     args.exe = str(Path(args.exe).resolve())
     out = WORK / "sweep"
     fs = out / "fs"
-    shutil.rmtree(fs, ignore_errors=True)
+    web_files.remove_tree(fs)
     shutil.copytree(WORK / "fs", fs, dirs_exist_ok=True)
     (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
     rows = []

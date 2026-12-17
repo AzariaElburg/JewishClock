@@ -41,16 +41,21 @@ static bool derInt(const uint8_t*& p, const uint8_t* end, uint8_t out[32]) {
     return true;
 }
 
-bool verify(const uint8_t hash[32], const uint8_t* sigDer, size_t sigLen, const uint8_t* keyDer, size_t keyLen) {
+// why: the same reasons as the clock's (src/UpdateSignature.cpp); code = CNG's status in place of mbedtls'
+// (0 where the stand-in itself found the bytes unreadable).
+bool verify(const uint8_t hash[32], const uint8_t* sigDer, size_t sigLen, const uint8_t* keyDer, size_t keyLen,
+            Why* why, int* code) {
+    auto res = [&](Why w, long st) { if (why) *why = w; if (code) *code = (int)st; return w == Why::Ok; };
+    if (!keyLen) return res(Why::NoKey, 0);
+    // The key: a P-256 SubjectPublicKeyInfo ends in 04 || X || Y
+    const size_t n = keyLen;
+    if (n < 65 || keyDer[n - 65] != 0x04) return res(Why::KeyUnreadable, 0);
     // The signature: SEQUENCE { INTEGER r, INTEGER s } -> r || s
-    if (sigLen < 8 || sigDer[0] != 0x30 || sigDer[1] + 2u != sigLen) return false;
+    if (sigLen < 8 || sigDer[0] != 0x30 || sigDer[1] + 2u != sigLen) return res(Why::SigUnreadable, 0);
     const uint8_t* p = sigDer + 2;
     const uint8_t* end = sigDer + sigLen;
     uint8_t rs[64];
-    if (!derInt(p, end, rs) || !derInt(p, end, rs + 32) || p != end) return false;
-    // The key: a P-256 SubjectPublicKeyInfo ends in 04 || X || Y
-    const size_t n = keyLen;
-    if (n < 65 || keyDer[n - 65] != 0x04) return false;
+    if (!derInt(p, end, rs) || !derInt(p, end, rs + 32) || p != end) return res(Why::SigUnreadable, 0);
     std::vector<uint8_t> blob(sizeof(BCRYPT_ECCKEY_BLOB) + 64);
     auto* hdr = reinterpret_cast<BCRYPT_ECCKEY_BLOB*>(blob.data());
     hdr->dwMagic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
@@ -58,13 +63,16 @@ bool verify(const uint8_t hash[32], const uint8_t* sigDer, size_t sigLen, const 
     memcpy(blob.data() + sizeof(BCRYPT_ECCKEY_BLOB), keyDer + n - 64, 64);
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_KEY_HANDLE key = nullptr;
-    bool ok = false;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0) == 0 &&
-        BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, blob.data(), (ULONG)blob.size(), 0) == 0)
-        ok = BCryptVerifySignature(key, nullptr, (PUCHAR)hash, 32, rs, 64, 0) == 0;
+    NTSTATUS st = BCryptOpenAlgorithmProvider(&alg, BCRYPT_ECDSA_P256_ALGORITHM, nullptr, 0);
+    if (st == 0) st = BCryptImportKeyPair(alg, nullptr, BCRYPT_ECCPUBLIC_BLOB, &key, blob.data(), (ULONG)blob.size(), 0);
+    bool keyOk = st == 0;
+    if (keyOk) st = BCryptVerifySignature(key, nullptr, (PUCHAR)hash, 32, rs, 64, 0);
     if (key) BCryptDestroyKey(key);
     if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-    return ok;
+    if (!keyOk) return res(Why::KeyUnreadable, st);
+    if (st == (NTSTATUS)0xC000A000L) return res(Why::Mismatch, st);   // STATUS_INVALID_SIGNATURE = mbedtls' VERIFY_FAILED
+    if (st != 0) return res(Why::SigUnreadable, st);
+    return res(Why::Ok, 0);
 }
 
 }  // namespace UpdateSignature

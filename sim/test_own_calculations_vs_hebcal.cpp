@@ -3,7 +3,8 @@
 // (JewishDateEngine - dates every event, and today when there is no download), sunset and
 // צאת הכוכבים for 8 extreme places (SunTimes - used when Hebcal has no time for today),
 // the reading of Hebcal's own date text (parseHebcalDate - what the clock now uses), and 25 years of
-// yahrzeits / Hebrew birthdays for the hard cases (30 Cheshvan, 30 Kislev, Adar I/II).
+// yahrzeits / Hebrew birthdays for the hard cases (30 Cheshvan, 30 Kislev, Adar I/II); and every
+// date from Hebcal's own library offline (sim/hebcal_dates.mjs, 2026-12-12 - see everyDate()).
 // Built and run by sim/test_own_calculations_vs_hebcal.py.
 #include <Arduino.h>
 #include <ArduinoJson.h>
@@ -11,6 +12,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <string>
+#include "DateRules.h"
 #include "JewishDateEngine.h"
 #include "SunTimes.h"
 
@@ -155,26 +157,115 @@ static void anniversaries(JsonArray cases) {
                      d[1].as<const char*>(), d[0].as<const char*>(), mine.day, mine.month, mine.year, gs);
             check(want.year > 0 && mine.year == want.year && mine.month == want.month && mine.day == want.day && strcmp(gs, d[0]) == 0, what);
             n++;
+            // The same date without its year (an event saved with no year), where the date itself says what its
+            // year was - it must land where Hebcal puts it with its year:
+            //  - Adar II (Adar B): only a leap year has it (2026-12-11: a birthday went a month late, to Nisan);
+            //  - 30 Adar: only a leap year's Adar A has a 30th (2026-12-12, the user: "like Hebcal");
+            //  - plain Adar of a common year: what "Adar" without a year means (birthday -> Adar B in leap years,
+            //    yahrzeit -> Adar A);
+            //  - a birthday on 30 Cheshvan / 30 Kislev: its rule needs only the target year.
+            // (A yahrzeit on 30 Cheshvan / Kislev depends on its first anniversary - no year, nothing to compare.)
+            bool yearSaysItself = orig.month == HebrewMonths::ADAR_II
+                || (orig.month == HebrewMonths::ADAR && (orig.day == 30 || !JewishDateEngine::isHebrewLeapYear(orig.year)))
+                || (!yahrzeit && orig.day == 30 && (orig.month == HebrewMonths::CHESHVAN || orig.month == HebrewMonths::KISLEV));
+            if (yearSaysItself) {
+                HebrewDate noYear = yahrzeit ? JewishDateEngine::resolveYahrzeit(want.year, HebrewDate{0, orig.month, orig.day})
+                                             : JewishDateEngine::resolveBirthdayOrAnniversary(want.year, HebrewDate{0, orig.month, orig.day});
+                snprintf(what, sizeof(what), "%s of %s without its year, in %d: Hebcal %s, own %d/%d/%d",
+                         c["type"].as<const char*>(), c["case"].as<const char*>(), want.year, d[1].as<const char*>(),
+                         noYear.day, noYear.month, noYear.year);
+                check(noYear.year == want.year && noYear.month == want.month && noYear.day == want.day, what);
+                n++;
+            }
         }
     }
     printf("Yahrzeits / Hebrew birthdays: %d dates of %u cases\n", n, (unsigned)cases.size());
 }
 
-int main(int argc, char** argv) {
-    if (argc < 2) { printf("usage: test_own_calculations_vs_hebcal REFERENCE.json\n"); return 2; }
-    FILE* f = fopen(argv[1], "rb");
-    if (!f) { printf("no %s\n", argv[1]); return 2; }
+// One anniversary case of the every-date file: its results in years first.. ("month.day" each, "-" = none),
+// against the clock's own rule for the original date (year 0 = saved without its year).
+static int compareYears(const char* type, HebrewDate orig, const char* results, int first, const char* label) {
+    bool yahrzeit = type[0] == 'y';
+    int n = 0;
+    const char* p = results;
+    for (int t = first; *p; t++) {
+        const char* comma = strchr(p, ',');
+        std::string one(p, comma ? (size_t)(comma - p) : strlen(p));
+        p = comma ? comma + 1 : p + strlen(p);
+        if (one == "-") continue;
+        int wm = 0, wd = 0;
+        sscanf(one.c_str(), "%d.%d", &wm, &wd);
+        HebrewDate mine = yahrzeit ? JewishDateEngine::resolveYahrzeit(t, orig) : JewishDateEngine::resolveBirthdayOrAnniversary(t, orig);
+        char what[200];
+        snprintf(what, sizeof(what), "%s %s %d/%d/%d in %d: Hebcal %d/%d, own %d/%d/%d", label, yahrzeit ? "yahrzeit" : "birthday",
+                 orig.day, orig.month, orig.year, t, wd, wm, mine.day, mine.month, mine.year);
+        check(mine.year == t && mine.month == wm && mine.day == wd, what);
+        n++;
+    }
+    return n;
+}
+
+// Every date (sim/hebcal_dates.mjs, Hebcal's own library offline - 2026-12-12): 600 years of Hebrew dates, every
+// day of 20 years as a birthday and a yahrzeit in 30 later years, every month/day saved without its year.
+static void everyDate(JsonDocument& doc) {
+    printf("Every date, from %s:\n  ", (const char*)(doc["library"] | "?"));
+    hebrewDates(doc["hebrewYears"].as<JsonObject>());
+    int n = 0, cases = 0;
+    int first = doc["targets"][0];
+    for (JsonObject c : doc["anniversaries"].as<JsonArray>()) {
+        n += compareYears(c["type"], HebrewDate{c["oy"], c["m"], c["d"]}, c["r"], first, "with its year:");
+        cases++;
+    }
+    printf("  with their year: %d dates of %d birthdays/yahrzeits\n", n, cases);
+    n = cases = 0;
+    first = doc["noYearTargets"][0];
+    for (JsonObject c : doc["noYear"].as<JsonArray>()) {
+        n += compareYears(c["type"], HebrewDate{0, c["m"], c["d"], c["adarA"] | false}, c["r"], first,
+                          (c["adarA"] | false) ? "Adar A by name, without its year:" : "without its year:");
+        cases++;
+    }
+    printf("  without a year: %d dates of %d month/day cases\n", n, cases);
+    // Gregorian: every month/day in every year 1900-2400 - the day itself, or 28 Feb for 29 Feb in a common year
+    // (the user, 2026-12-12: "like most of the world").
+    n = 0;
+    for (int y = 1900; y <= 2400; y++)
+        for (int m = 1; m <= 12; m++)
+            for (int d = 1; d <= 31; d++) {
+                long got = DateRules::resolveGregorian(y, m, d);
+                bool exists = DateRules::validGregorian(0, m, d);
+                int wantD = (m == 2 && d == 29 && !DateRules::gregorianLeap(y)) ? 28 : d;
+                long want = exists ? JewishDateEngine::gregorianToAbsolute(y, m, wantD) : DateRules::RESOLVE_NONE;
+                char what[96];
+                snprintf(what, sizeof(what), "Gregorian %d/%d in %d", d, m, y);
+                check(got == want, what);
+                n++;
+            }
+    printf("  Gregorian: %d month/day/year cases\n", n);
+}
+
+static bool readJson(const char* path, JsonDocument& doc) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { printf("no %s\n", path); return false; }
     std::string text;
     char buf[4096];
     size_t got;
     while ((got = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, got);
     fclose(f);
+    if (deserializeJson(doc, text.c_str(), text.size())) { printf("%s not readable\n", path); return false; }
+    return true;
+}
+
+int main(int argc, char** argv) {
+    if (argc < 3) { printf("usage: test_own_calculations_vs_hebcal REFERENCE.json EVERY_DATE.json\n"); return 2; }
     JsonDocument doc;
-    if (deserializeJson(doc, text.c_str(), text.size())) { printf("reference not readable\n"); return 2; }
+    if (!readJson(argv[1], doc)) return 2;
     hebrewDates(doc["hebrewYears"].as<JsonObject>());
     hebcalText(doc["hebrewYears"].as<JsonObject>());
     zmanim(doc["zmanim"].as<JsonArray>());
     anniversaries(doc["anniversaries"].as<JsonArray>());
+    JsonDocument every;
+    if (!readJson(argv[2], every)) return 2;
+    everyDate(every);
     printf("== %d checks, %d failed ==\n", g_checks, g_failed);
     if (!g_failed) printf("own calculations vs Hebcal test: ALL CORRECT\n");
     return g_failed ? 1 : 0;

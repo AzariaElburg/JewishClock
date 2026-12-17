@@ -74,6 +74,15 @@ SERVICES = [
      "Derived from the IANA time zone database (public domain) via ICU. https://www.iana.org/time-zones"),
 ]
 
+# Data built into the clock's program (2026-12-12).
+BUILT_IN_DATA = [
+    ("City boundaries (include/LocalCustomsAreas.h)",
+     "where Jerusalem's, Haifa's and Zikhron Yaakov's own customs hold (candle lighting, Purim on the 15th)",
+     "Made from OpenStreetMap data, (c) OpenStreetMap contributors, available under the Open Database License "
+     "(https://opendatacommons.org/licenses/odbl/1-0/); the simplified boundaries are under the same license. "
+     "https://www.openstreetmap.org/copyright"),
+]
+
 # The LGPL texts refer to the GPL; it has to travel with them. The data services' CC BY 4.0
 # in full too (2026-11-15: a link alone relies on the internet keeping it).
 EXTRA = [("GPL-3.0.txt", "GNU General Public License 3.0 (referred to by the LGPL 3.0)"),
@@ -102,6 +111,9 @@ def main():
     for name, role, lic, copy, home, _ in PARTS:
         name = re.sub(r"\{([^}]+)\}", lambda m: v.get(m.group(1), ""), name).strip()
         out += ["* " + name, "  " + role, "  License: " + lic, "  " + copy, "  " + home, ""]
+    out += ["Data built into the clock", "-" * 25, ""]
+    for name, role, terms in BUILT_IN_DATA:
+        out += ["* " + name + " - " + role, "  " + terms, ""]
     out += ["Online data the clock uses", "-" * 26, ""]
     for name, role, terms in SERVICES:
         out += ["* " + name + " - " + role, "  " + terms, ""]

@@ -16,15 +16,19 @@ and Erev Yom Kippur 5788 (the home city) - away from the evening's exact minute
 """
 import json
 import shutil
-import subprocess
 import sys
 import threading
 from datetime import datetime, date, time, timedelta
 from pathlib import Path
 
+from clock_facts import jcsim_slides
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
+from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
+
 ROOT = Path(__file__).resolve().parent.parent
 WORK = Path("C:/pio3/jc_clean/sim/work/test_show_combos")
-EXE = Path("C:/pio3/jc_clean/sim/build/jcsim.exe")
+EXE = SIM_EXE
 
 D = date
 CANDLES = [(D(2026, 11, 13), "16:22"), (D(2026, 12, 4), "16:16")]
@@ -164,7 +168,7 @@ def main():
 
     def run(name, c, moments):
         fs = WORK / name / "fs"
-        shutil.rmtree(WORK / name, ignore_errors=True)
+        web_files.remove_tree(WORK / name)
         shutil.copytree(ROOT / "Data", fs, dirs_exist_ok=True)
         (fs / "jewish_calendar_data.json").unlink(missing_ok=True)
         cfg = json.loads((fs / "config.json").read_text(encoding="utf-8"))
@@ -172,9 +176,7 @@ def main():
         (fs / "config.json").write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
         for t in moments:
             out = WORK / name / ("out_" + t.replace(" ", "_").replace(":", ""))
-            subprocess.run([str(EXE), "--fs", str(fs), "--time", t, "--seconds", "120", "--out", str(out)], capture_output=True)
-            p = out / "slides.txt"
-            results[(name, t)] = p.read_text(encoding="utf-8").splitlines() if p.exists() else []
+            results[(name, t)] = jcsim_slides(EXE, fs, t, out)
 
     threads = [threading.Thread(target=run, args=(n, c, m)) for n, c, m, _, _ in jobs]
     for th in threads: th.start()

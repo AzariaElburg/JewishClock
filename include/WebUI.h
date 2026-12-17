@@ -3,6 +3,7 @@
 #include <Arduino.h>
 #include <ESPAsyncWebServer.h>
 #include "Storage.h"
+#include "Access.h"
 
 class WebUI {
 public:
@@ -27,8 +28,26 @@ public:
     // Provides access to the shared server instance
     static AsyncWebServer* getAsyncServer();
 
+    // EVERY route is registered here (Access.h; scripts/check_rules.py stops a build with server->on() or
+    // onNotFound() anywhere else): its Need is checked before the handler, and before each piece of an
+    // upload or body - a refused upload writes nothing.
+    static AsyncCallbackWebHandler& route(Access::Need need, const char* uri, WebRequestMethodComposite method,
+                                          ArRequestHandlerFunction onRequest, ArUploadHandlerFunction onUpload = nullptr,
+                                          ArBodyHandlerFunction onBody = nullptr);
+    static void notFound(ArRequestHandlerFunction fn);   // the catch-all: a page's Need
+
+    // EVERY refusal (4xx/5xx) goes through these (2026-12-02, the user: what, why, with which
+    // parameters): refuse() sends it and logs it; logRefusal() only logs, for a response built by
+    // hand (headers). One line per route and code, then at most one per REFUSAL_LOG_GAP_MS (WebUI.cpp)
+    // with how many were not written. The path without its query (no secrets), never the body.
+    static void refuse(AsyncWebServerRequest* req, int code, const String& why, const char* type = "text/plain");
+    static void logRefusal(AsyncWebServerRequest* req, int code, const String& why);
+
     // Handles any background server tasks
     static void loop();
+    // Before a restart (Restart.h writeBeforeRestart): what waits for a still screen, written now
+    static void writeWaiting();
+    static bool writeIsWaiting();   // page changes wait for their quiet moment (/api/status writesWaiting)
 
 private:
     // We use a pointer so we can allocate the actual server object 

@@ -31,6 +31,8 @@ namespace ImageLibrary {
     bool   hasRoomFor(size_t bytes, String* why);
     // How many bytes of pictures still fit by that rule (Settings > Pictures).
     size_t roomLeft();
-    // Deletes library images no event refers to; returns how many.
+    // Deletes library images no event refers to; returns how many. A picture uploaded within
+    // UPLOAD_GRACE_MS (ImageLibrary.cpp) stays: its event is saved after it (any task).
     int    removeUnused(const EventList& events);
+    void   uploaded(const String& id);   // a picture just stored for an event (any task)
 }

@@ -77,6 +77,12 @@ Full license texts follow the list.
   Copyright 2022 The Noto Project Authors
   https://github.com/notofonts/hebrew
 
+Data built into the clock
+-------------------------
+
+* City boundaries (include/LocalCustomsAreas.h) - where Jerusalem's, Haifa's and Zikhron Yaakov's own customs hold (candle lighting, Purim on the 15th)
+  Made from OpenStreetMap data, (c) OpenStreetMap contributors, available under the Open Database License (https://opendatacommons.org/licenses/odbl/1-0/); the simplified boundaries are under the same license. https://www.openstreetmap.org/copyright
+
 Online data the clock uses
 --------------------------
 

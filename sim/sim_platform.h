@@ -6,6 +6,15 @@
 
 namespace Sim {
     extern bool quiet;              // true = the clock's own log lines are not printed
+    // The ESP32's own durations (2026-11-30, the user: "realistic plus some randomized variance - some small
+    // increases, a few rare largeish ones; not absurd"): the full simulator (jcclock) spends, in real time,
+    // about what the chip spends on flash, the panel and Wi-Fi - so code that only works on a PC's speed fails
+    // here too. Off in the screen simulator (jcsim: simulated time) and with JC_REAL_TIMING=0.
+    extern bool realTiming;
+    // Waits `typicalMs` scaled by a random factor: mostly 0.7-1.3, about 1 in 50 times 3-5x, never past
+    // `ceilingMs`. Seeded from JC_TEST_SEED (the same run repeats). Nothing if realTiming is off.
+    // rareMin..rareMax: the rare case's factor (Wi-Fi's spikes are far larger than flash's).
+    void espDelay(double typicalMs, double ceilingMs, double rareMin = 3, double rareMax = 5);
     extern std::string fsRoot;      // PC folder playing the clock's file system
     extern std::string httpCacheDir;
     void advanceMillis(unsigned long ms);
@@ -33,8 +42,10 @@ namespace Sim {
     extern int  (*urlFakeStatus)(const std::string& url);                      // jcclock: status code for a fake answer (default 200)
     extern bool (*urlFakeHdr)(const std::string& url, const std::string& name, std::string& value);  // jcclock: headers for a fake answer
     extern bool (*urlBlocked)(const std::string& url);   // ... or when this says the service is out of reach (jcclock: the world's "blocked")
+    extern bool (*urlIsNetCheck)(const std::string& url);   // jcclock: the clock's internet check (Config.h CONNECTIVITY_CHECK_URL)
     extern bool liveNetwork;        // downloads for real, uncached, at their real speed (not the measured simulated one)
     extern bool fsFull;             // file writes fail when LittleFS's 4 MB is full (counted as LittleFS counts)
     extern float roomLux;           // what the light sensor reads
-    extern bool lightSensorPresent; // false: the clock runs on its simulated value, as without a sensor
+    extern bool lightSensorPresent; // false: not found, as without a sensor (asked for again by the clock)
+    extern bool lightSensorFails;   // true: every read fails, as on an I2C error
 }

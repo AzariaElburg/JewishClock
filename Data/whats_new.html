@@ -31,11 +31,71 @@ li{margin:3px 0}
 <h1>JewishClock - What's new</h1>
 <p class="sub">Your events, pictures and settings stay as they are with every update.</p>
 
-<section class="ver" data-version="2.2.1">
-<h2>Version <span class="fwver">2.2.1</span></h2>
+<section class="ver" data-version="2.2.2">
+<h2>Version <span class="fwver">2.2.2</span></h2>
 <h3>New</h3>
 <ul>
-  <li>From this version on, each version has a <b>What's new</b> page like this one. Open it from <b>Settings</b> &rarr; <b>Clock software</b> &rarr; <b>What's new</b>.</li>
+  <li>The clock can now email you when it has installed a new version, with what is new in it, and when an update did not work. Set it up in <b>Settings</b> &rarr; <b>Clock software</b> &rarr; <b>Update emails</b>.</li>
+  <li>When you set up a clock, you can type that email address on the setup page too.</li>
+  <li>The emails name the clock, so two clocks sending to one address can be told apart. Two clocks may not have the same name any more: a name another Wi-Fi network nearby already has is refused, and the clock says so in Settings if one appears later. A backup restored next to the clock it came from asks for a new name first.</li>
+  <li>If the update emails are stopped by the <b>Stop these emails</b> link at the bottom of an email, the clock says so in Settings, and the address gets one last email about it.</li>
+  <li>You get an email if the clock has not been in touch for a few days, and another when it is back.</li>
+  <li>Someone who gets a code email they didn't ask for can make sure no clock ever emails them again.</li>
+  <li>New in <b>Settings</b> &rarr; <b>Access</b>: a password for the clock's pages, and a code from the clock's screen for backups, restores, updates and a factory reset. Both are off until you turn them on.</li>
+  <li>If the clock's page can't be reached at all, a USB rescue tool for Windows can copy everything off the clock and make the Excel backup. It is on each version's page on GitHub; see <b>Troubleshooting</b> in the manual.</li>
+  <li>New versions now come from the clock's main page on GitHub, where its code is.</li>
+  <li>With <b>Install new versions at night by themselves</b> on, the clock now asks for a new version once more at night, around 3:30, and installs it that same night - even one published that evening. If GitHub doesn't answer then, it installs the version it found during the day, if any.</li>
+  <li>Adar in the event window: the month list now has Adar, Adar A and Adar B. If you choose plain Adar in a leap year, the page asks which one you mean and shows both days. Excel files work the same way.</li>
+  <li>A yahrzeit from Adar of a common year can follow your custom in a leap year: Sephardi (Adar B), Ashkenazi (Adar A), or both Adars. Choose it in <b>Calendar Content</b>, on the Birthdays &amp; Events row.</li>
+  <li>In Jerusalem the clock now lights candles 40 minutes before sunset, and in Haifa and Zikhron Yaakov 30, as is the custom there. Jerusalem also shows Shushan Purim. "Inside" is the city's own boundary.</li>
+  <li>If the clock's calendar (holidays, parasha, prayer times) has not been updated for a week, the clock shows <b>Error - see Settings</b>, and Settings says why: no Wi-Fi, no internet, or the calendar service not answering while the internet works. The calendar it has lasts about two more weeks, so there is time to do something.</li>
+  <li>When the internet's name service stops answering but the internet itself works, the clock now finds that out and says so, instead of blaming the calendar service. It keeps the time meanwhile from the time servers' last known addresses.</li>
+  <li>With <b>Adjust to room light</b> on, a light sensor that stops answering, or reads the very same value for half an hour, no longer sets the brightness: the clock uses the brightness set for when it is off, shows <b>Error - see Settings</b>, and goes back to following the room by itself once the sensor works again.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+  <li>A birthday on 29 February is now shown on 28 February in other years, as most calendars do (before: 1 March). A date moved like this, or a Hebrew date a year doesn't have, says its real date on the slide, like "(instead of 29 February)".</li>
+  <li>After the clock restarts (an import of settings, a new name, an update), its page notices it is back sooner, instead of up to two seconds later.</li>
+  <li>When an online service or a time server asks the clock to wait before asking again, the clock now keeps waiting after a restart too.</li>
+  <li>When the clock doesn't answer a change within a minute, the page now says so plainly, instead of waiting without end. A change made just as the clock is reset now gets its "not saved" answer before the clock restarts.</li>
+  <li>Refresh now, Clear cache, Connect and Debug time now end with what the clock reports: done, or the reason it couldn't - for example the online Hebrew calendar service not answering, or the network refusing the password.</li>
+  <li>Excel files exported before version 2.2.0 (before 15 November 2026) can no longer be imported. Export again from the clock to get a file it can read.</li>
+  <li>A factory reset with a backup says "Backup saved - resetting the clock…" while it waits. While a reset, an Excel import or a restore from a backup is still under way, the browser asks before you leave the page - leaving then could leave it half done.</li>
+</ul>
+<h3>Fixed</h3>
+<ul>
+  <li>The clock's page no longer stays on <b>Loading...</b> if it was opened just as the clock restarted.</li>
+  <li>When <b>Install</b> for a new version from the internet doesn't work, the message beside it now says why, instead of still saying "Installing".</li>
+  <li>When an update from the internet doesn't install, for example at night when nobody is looking, Settings still says when it was tried and why it failed, even after the clock restarts, and the clock shows <b>Error - see Settings</b> until you press <b>OK, seen</b>.</li>
+  <li>When <b>Detect</b> or a city search can't reach its service on the internet, the page now says why, and for <b>Detect</b> when the clock will try again. Before, <b>Detecting...</b> just disappeared, and a search said only that it failed.</li>
+  <li>Each problem in Settings now says how many times it happened and when, the first and the last time. If the reasons differ, <b>OK, seen</b> first lists each one. A problem that was put right by itself stays listed until <b>OK, seen</b>, so nothing happens without you knowing; one you put right yourself goes at once.</li>
+  <li>If you open <b>Change network</b> or <b>Change place</b> just after choosing a network's place, it stays open. Before, it could close by itself a moment later, and what you had typed was gone.</li>
+  <li><b>OK, seen</b> covers only what the page showed. If the problem happened again since then, the page shows it again instead of hiding it unseen.</li>
+  <li>The clock's page no longer asks the clock for news while its tab is hidden or minimized; it catches up as soon as you look at it again.</li>
+  <li>When a new version installs by itself at night, the clock tries it only once that night. Before, it could install it again a minute after restarting into it.</li>
+  <li>Saving or deleting an event no longer makes the clock's screen pause while the list is written.</li>
+  <li>An event saved from another browser during a factory reset could come back after the reset. Now it is refused, and the browser says the clock is being reset.</li>
+  <li>When the router's internet stops but its Wi-Fi stays on, the clock now notices it, shows <b>No internet!</b>, and notices by itself when the internet is back. Before, it said nothing.</li>
+  <li>A setting changed just as the clock was saving its settings could make that save fail. Settings changed from another browser during a factory reset or a restore from a backup could also undo them. Both are fixed.</li>
+  <li>The problem report (<b>Get log</b>) no longer contains the password of the clock's own Wi-Fi, and the recording of the clock's answers (<b>Record</b>) no longer contains any password, key or email address.</li>
+  <li>When the clock cannot save something, it now says why, instead of always saying its storage is full. A setting it could not save is no longer lost: the clock keeps trying, and <b>Settings</b> says so until it works.</li>
+  <li>If the clock cannot read its settings, events or recycle bin when it starts, it keeps the file to one side instead of writing over it, and no event picture is deleted. <b>Settings</b> says which file it was.</li>
+  <li>The clock's page shows <b>Loading...</b> until it has everything from the clock, so nothing can be saved before then.</li>
+  <li>A click on a control under a message now works the first time. Before, that click only closed the message.</li>
+  <li>Clicking <b>Save</b> twice no longer saves an event twice.</li>
+  <li>A slider you move just before the page reloads or closes is still saved.</li>
+  <li>If you press Escape or click beside the event window after typing, the page asks before closing it.</li>
+  <li>The <b>+</b> button starts a new event on the clock's date, not the date on your phone or computer.</li>
+  <li>A backup made right after you change a setting always includes that change.</li>
+  <li>After an update, the update page says <b>Done</b> only once all the new page files are in place.</li>
+</ul>
+</section>
+
+<section class="ver" data-version="2.2.1">
+<h2>Version 2.2.1</h2>
+<h3>New</h3>
+<ul>
+  <li>Every new version now comes with a <b>"What's new"</b> page on the clock: <b>Settings</b> &rarr; <b>Clock software</b> &rarr; <b>"What's new"</b>.</li>
 </ul>
 <h3>Changed</h3>
 <ul>
@@ -77,7 +137,7 @@ li{margin:3px 0}
 </ul>
 </section>
 
-<p class="ver-foot">For clock software version <span class="fwver">2.2.1</span></p>
+<p class="ver-foot">For clock software version <span class="fwver">2.2.2</span></p>
 </main>
 <a class="back" href="/" onclick="return backToClock()">&larr; Back to the clock's page</a>
 <script>

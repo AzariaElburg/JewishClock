@@ -28,8 +28,10 @@ only the ticks of `millis()`). Downloads (Hebcal, place) go out for real.
 - **Its files**: `--fs` = LittleFS (start from the staged image:
   copy `C:/pio3/jc_clean/fs/*` - page files gzipped, as on the clock); next to it
   `state/`: firmware slots (`flash/`), RTC memory, `world.json`.
-- **Ports** (127.0.0.1): 8080 = the clock on the home network, 8081 = its own
-  Wi-Fi (192.168.4.1 - the synced one, or the setup one), 8090 = control.
+- **Ports** (127.0.0.1): each kind of clock its own three, all in `sim/sim_ports.py` - home network, its own
+  Wi-Fi (192.168.4.1 - the synced one, or the setup one), control. None given: 18080/18081/18090 (no clock's).
+  The work clock (`start_clock.py dev`, `--work-clock`) alone has port 80, its home side reachable from the
+  home network too; any other clock asked for port 80 refuses to start.
   A side that's down (not joined, restarting) doesn't answer, as on the clock.
 - **The world** (`state/world.json`, made from the known networks at the first
   start): the networks and access points around - name, password, signal,
@@ -38,7 +40,12 @@ only the ticks of `millis()`). Downloads (Hebcal, place) go out for real.
   reason 200, as an access point vanishing does). `"blocked": ["ntp",
   "hebcal.com"]`: one service down while the internet works - "ntp" = time
   requests get no answer, anything else = downloads whose address contains it
-  fail after 5 s (2026-11-10).
+  fail after 5 s (2026-11-10). Two whole kinds of traffic (2026-12-14): "dns" =
+  the network's name service doesn't answer (every name lookup fails after 7 s,
+  every download by name fails; addresses still work), "ping" = no echo replies.
+  The clock's ping (its internet check, NetProbe.cpp) is answered by the simulated
+  world on test clocks (JC_NET_CHECK_LOCAL, as their web check); the work and family
+  clocks and drills on the real time servers ping the real address from this PC.
 - **Its own Wi-Fi as a real Wi-Fi** (2026-11-13): `sim/start_clock.py family|dev
   --hotspot` (or `sim/hotspot.py family|dev`, `... stop`). Windows' Mobile Hotspot
   takes the clock's Wi-Fi name and password and is on while that Wi-Fi is up - off
@@ -53,7 +60,7 @@ only the ticks of `millis()`). Downloads (Hebcal, place) go out for real.
   `/api/status`, password from Config.h).
 - **Control port** (tests, not the clock): `GET /state` (incl. `ap`, `apSsid`, `apPass`), `POST /power-cut`
   (RTC memory lost), `POST /reset` (kept), `POST /stop`, `GET|POST /world`,
-  `POST /light?lux=N` (`&sensor=0`: no sensor).
+  `POST /light?lux=N` (`&sensor=0|1`: not found / found again; `&fail=1|0`: every read fails / reads again).
 - **Updates across versions**: each build is also kept as
   `C:/pio3/jc_clean/sim/versions/<version>/jcclock.exe`. A supervisor plays power
   supply and bootloader: it runs the slot's version's build, so an update is

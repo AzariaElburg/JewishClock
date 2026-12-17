@@ -17,6 +17,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
+import web_files  # noqa: E402 - remove_tree: a work folder really gone, or an error
 from local_dirs import SIM_WORK  # noqa: E402 - outside the OneDrive folder
 ROOT = Path(__file__).resolve().parent.parent
 FS = SIM_WORK / "fs"
@@ -43,7 +44,7 @@ def main():
 
     # Windows sometimes holds a just-emptied folder for a moment: clear what
     # can be cleared, then copy over whatever is left.
-    shutil.rmtree(FS, ignore_errors=True)
+    web_files.remove_tree(FS)
     shutil.copytree(ROOT / "Data", FS, dirs_exist_ok=True)
     if not args.local:
         backup = fetch_backup(["jewishclock.local"] + args.clock)

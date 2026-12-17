@@ -17,9 +17,12 @@ built from a worktree differed from the project folder's in every page file
 Used by scripts/stage_fs.py (uploadfs) and utils/make_update_package.py.
 """
 import gzip
+import html as html_lib
 import os
+import re
 import shutil
 import stat
+import time
 from pathlib import Path
 
 GZIP = {"index.html", "update.html", "sortable.min.js", "licenses.txt",   # paths under Data/
@@ -40,15 +43,40 @@ def clock_files(data_dir):
             yield rel, f.read_bytes(), f
 
 
-def remove_tree(path):
+def whats_new_text(html):
+    """The newest version's What's new as plain text for the update emails: its version, then one line per
+    item - the feed release's whats-new.txt (utils/github_release.py), which the mail service reads
+    (Code.gs whatsNew_(); since 2026-11-28 the clock sends none)."""
+    m = re.search(r'<section class="ver" data-version="([^"]+)">(.*?)</section>', html, re.S)
+    if not m:
+        return ""
+    lines = [m.group(1)]
+    for li in re.findall(r"<li>(.*?)</li>", m.group(2), re.S):
+        text = html_lib.unescape(re.sub(r"<[^>]+>", "", li))
+        lines.append(" ".join(text.split()))
+    return "\n".join(lines) + "\n"
+
+
+def remove_tree(path, tries=20):
     """Deletes a folder, read-only ones too: folders copied out of OneDrive keep its
     read-only mark, which shutil.rmtree can't delete on Windows (the full test run
-    stopped on Data/custom's copy, 2026-11-08)."""
+    stopped on Data/custom's copy, 2026-11-08). A file still held for a moment by a program that
+    just ended (a simulator, curl) is waited for - up to `tries` x 0.25 s - and a folder that still
+    won't go is an error, never left half-deleted (2026-11-30: 16 places deleted with
+    ignore_errors=True - the next copy into it then failed, or found old files there)."""
     def clear_and_retry(func, p, _exc):
         os.chmod(p, stat.S_IWRITE)
         func(p)
-    if Path(path).exists():
-        shutil.rmtree(path, onerror=clear_and_retry)
+    for i in range(tries):
+        if not Path(path).exists():
+            return
+        try:
+            shutil.rmtree(path, onerror=clear_and_retry)
+            return
+        except OSError:
+            if i == tries - 1:
+                raise
+            time.sleep(0.25)
 
 
 def stage(data_dir, out_dir):

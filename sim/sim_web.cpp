@@ -8,6 +8,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#include "sim_platform.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <ESPAsyncWebServer.h>
@@ -21,7 +22,12 @@
 #include <algorithm>
 #include "sim_clock.h"
 
-int Sim::homePort = 8080, Sim::apPort = 8081;
+void simSetThreadName(const char* name);   // sim_win.cpp: named in a crash report
+
+// Ports used when none are given: none any clock is given (sim/sim_ports.py), so a clock started without them
+// lands on no other clock - the work clock's were these until 2026-12-12.
+int Sim::homePort = 18080, Sim::apPort = 18081;
+bool Sim::workClock = false;
 static AsyncWebServer* g_server = nullptr;   // the clock has one (WebUI::getAsyncServer())
 
 // ── Responses ─────────────────────────────────────────────────────────────────
@@ -80,23 +86,25 @@ struct BytesResponse : AsyncWebServerResponse {
 };
 // A file (AsyncFileResponse, WebResponses.cpp): <path>, else <path>.gz with
 // Content-Encoding, ETag (the gzip's CRC) and no-cache, else 404.
+// The file stays open until the answer is sent and the response deleted, read a piece at a time as the
+// connection takes it - as the library's (2026-12-05: read whole and closed at once here, the stand-in hid
+// every "file busy while being sent" - a rename over a backup or log still going out is refused on the chip).
 struct FileResponse : AsyncWebServerResponse {
-    std::string body;
+    File f;
+    size_t len = 0;
     FileResponse(fs::FS& fs, const String& path, const char* type, bool download) {
-        File f = fs.open(path, "r");
+        f = fs.open(path, "r");
         if (!f || f.isDirectory() || !f.available()) {
             if (f) f.close();
             f = fs.open(path + ".gz", "r");
-            if (!f || f.size() < 8) { code_ = 404; return; }
+            if (!f || f.size() < 8) { if (f) f.close(); code_ = 404; return; }
             uint32_t crc = 0; f.seek(f.size() - 8); f.read((uint8_t*)&crc, 4); f.seek(0);
             char etag[12]; snprintf(etag, sizeof(etag), "\"%08X\"", (unsigned)crc);
             headers_.emplace_back("Content-Encoding", "gzip");
             headers_.emplace_back("ETag", etag);
             headers_.emplace_back("Cache-Control", "no-cache");
         }
-        uint8_t buf[8192]; size_t n;
-        while ((n = f.read(buf, sizeof(buf))) > 0) body.append((const char*)buf, n);
-        f.close();
+        len = f.size();
         type_ = type && *type ? type : "application/octet-stream";
         if (download) {
             std::string p = path.c_str();
@@ -106,10 +114,11 @@ struct FileResponse : AsyncWebServerResponse {
         }
         code_ = 200;
     }
-    size_t bodyLength() const override { return body.size(); }
+    size_t bodyLength() const override { return len; }
     size_t readBody(uint8_t* buf, size_t max, size_t index) override {
-        size_t n = index < body.size() ? std::min(max, body.size() - index) : 0;
-        memcpy(buf, body.data() + index, n); return n;
+        if (!f || index >= len) return 0;
+        if (f.position() != index) f.seek(index);
+        return f.read(buf, std::min(max, len - index));
     }
 };
 // beginResponse(type, len, filler) - the filler is asked chunk by chunk.
@@ -223,9 +232,13 @@ bool recvAll(SOCKET s, std::string& buf, size_t want) {
     return true;
 }
 
-void sendAll(SOCKET s, const char* p, size_t n) {
-    while (n) { int k = ::send(s, p, (int)std::min<size_t>(n, 65536), 0); if (k <= 0) return; p += k; n -= k; }
+bool sendAll(SOCKET s, const char* p, size_t n) {
+    while (n) { int k = ::send(s, p, (int)std::min<size_t>(n, 65536), 0); if (k <= 0) return false; p += k; n -= k; }
+    return true;
 }
+// The chip's TCP send buffer (sdkconfig CONFIG_LWIP_TCP_SND_BUF_DEFAULT, esp32s3): what it sends before the
+// other side acknowledges - a slow reader keeps an answer (its file) going that long on the chip
+const int CHIP_TCP_SND_BUF = 5744;
 
 // multipart/form-data: fields become post parameters, files go to the upload handler.
 void parseMultipart(const std::string& body, const std::string& boundary, std::vector<AsyncWebParameter>& params, std::vector<UploadPart>& files) {
@@ -306,7 +319,7 @@ static bool streamUpload(SOCKET s, std::string body, size_t contentLength, const
     const size_t CHUNK = 1436;
     size_t index = 0;
     auto hand = [&](const char* p, size_t n, bool final) {
-        std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+        std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
         h->onUpload_(&req, String(filename.c_str()), index, (uint8_t*)p, n, final);
         index += n;
     };
@@ -327,6 +340,10 @@ static bool streamUpload(SOCKET s, std::string body, size_t contentLength, const
 }
 
 void serveConnection(SOCKET s, bool viaAp) {
+    simSetThreadName(viaAp ? "web (own Wi-Fi)" : "web (home network)");
+    { int b = CHIP_TCP_SND_BUF, one = 1;   // the chip's send buffer; each piece sent as it is (no Nagle wait of Windows')
+      setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char*)&b, sizeof b);
+      setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&one, sizeof one); }
     ConnTrace tr;
     tr.openAtAccept = ++g_openConnections;
     std::string buf;
@@ -338,6 +355,9 @@ void serveConnection(SOCKET s, bool viaAp) {
         buf.append(tmp, n);
     }
     tr.tHead = nowMsReal();
+    // Wi-Fi's own time to the clock (the family's clock at -86 dBm: ~15 ms of each answer; now and then much
+    // longer) - Sim::espDelay, the full simulator only
+    Sim::espDelay(8, 400, 15, 45);
     { size_t sp = buf.find(' '); size_t sp2 = sp == std::string::npos ? sp : buf.find(' ', sp + 1); if (sp2 != std::string::npos) tr.path = buf.substr(sp + 1, sp2 - sp - 1); }
     // The interface must be up (on the clock: no address on it = unreachable).
     if (viaAp ? !Sim::apUp() : !Sim::staUp()) { tr.end = "interface down"; closesocket(s); return; }
@@ -375,7 +395,7 @@ void serveConnection(SOCKET s, bool viaAp) {
         size_t b = ct.find("boundary=");
         AsyncCallbackWebHandler* up = nullptr;
         if (ct.rfind("multipart/form-data", 0) == 0 && b != std::string::npos && req.contentLength_) {
-            std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+            std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
             for (auto& h : g_server->handlers_) if (h->canHandle(&req)) { up = h.get(); break; }
             if (up && !up->onUpload_) up = nullptr;
         }
@@ -414,51 +434,61 @@ void serveConnection(SOCKET s, bool viaAp) {
 
     AsyncCallbackWebHandler* handler = nullptr;
     {
-        std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+        std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
         for (auto& h : g_server->handlers_) if (h->canHandle(&req)) { handler = h.get(); break; }
     }
     if (handler) {
-        // Uploads arrive in pieces, as over TCP: the main loop runs between
-        // them (e.g. the "Updating..." screen), each piece under the lock.
+        // Uploads arrive in pieces, as over TCP, each handled by the web server's task (Sim::webTaskLock);
+        // the main loop runs beside them (e.g. the "Updating..." screen), as on the clock.
         const size_t CHUNK = 1436;
         for (auto& f : files) {
             if (!handler->onUpload_) continue;
             size_t n = f.data.size(), i = 0;
             do {
                 size_t k = std::min(CHUNK, n - i);
-                std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+                std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
                 handler->onUpload_(&req, String(f.filename.c_str()), i, (uint8_t*)f.data.data() + i, k, i + k >= n);
                 i += k;
             } while (i < n);
         }
         if (handler->onBody_ && files.empty() && !body.empty() && ct.rfind("application/x-www-form-urlencoded", 0) != 0) {
-            std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+            std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
             handler->onBody_(&req, (uint8_t*)body.data(), body.size(), 0, body.size());
         }
-        std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+        std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
         if (handler->onRequest_) handler->onRequest_(&req);
     } else {
-        std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
+        std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
         if (g_server->notFound_) g_server->notFound_(&req);
     }
     tr.tHandled = nowMsReal();
-    std::string out;
+    // Sent a piece at a time as the connection takes it, each piece filled on the web task (the lock) as the
+    // chip's AsyncTCP does when the last was acknowledged - the response (an open file too) lives until the
+    // end (2026-12-05: built whole first, a slow reader held nothing open). Its pieces: what the chip's TCP
+    // send buffer holds (lwIP TCP_SND_BUF, the socket's SO_SNDBUF below).
+    AsyncWebServerResponse* r;
+    std::string piece;
+    size_t len = 0;
     {
-        std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());   // fillers read the clock's memory
+        std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());   // fillers read the clock's memory
         if (!req.response_) req.send(500);   // no handler sent anything
-        AsyncWebServerResponse* r = req.response_;
-        out = r->head();
-        if (req.method_ != HTTP_HEAD) {
-            size_t len = r->bodyLength(), done = 0;
-            std::vector<uint8_t> chunk(8192);
-            while (done < len) {
-                size_t n = r->readBody(chunk.data(), std::min(chunk.size(), len - done), done);
-                if (!n) break;
-                out.append((const char*)chunk.data(), n); done += n;
-            }
-        }
+        r = req.response_;
+        piece = r->head();
+        if (req.method_ != HTTP_HEAD) len = r->bodyLength();
     }
-    sendAll(s, out.data(), out.size());
+    std::vector<uint8_t> chunk(CHIP_TCP_SND_BUF);
+    for (size_t done = 0; done < len; ) {
+        size_t n;
+        {
+            std::lock_guard<std::recursive_mutex> lk(Sim::webTaskLock());
+            n = r->readBody(chunk.data(), std::min(chunk.size(), len - done), done);
+        }
+        if (!n) break;
+        piece.append((const char*)chunk.data(), n); done += n;
+        if (!sendAll(s, piece.data(), piece.size())) break;   // (the head goes with the first piece)
+        piece.clear();
+    }
+    if (!piece.empty()) sendAll(s, piece.data(), piece.size());
     tr.tSent = nowMsReal(); tr.end = "answered";
     shutdown(s, SD_SEND);
     closesocket(s);
@@ -468,14 +498,18 @@ void listenOn(int port, bool viaAp) {
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     BOOL yes = TRUE;
     setsockopt(ls, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof(yes));
-    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    // The work clock's home side on every address of the PC (phones and computers on the home network reach it,
+    // as the real clock); its own Wi-Fi side and every other clock: the PC only.
+    bool everyAddress = Sim::workClock && !viaAp;
+    sockaddr_in a{}; a.sin_family = AF_INET; a.sin_port = htons((u_short)port); a.sin_addr.s_addr = htonl(everyAddress ? INADDR_ANY : INADDR_LOOPBACK);
+    const char* where = everyAddress ? "every address of this PC" : "127.0.0.1";
     int tries = 0;   // the run before this one (a restart) may still hold the port for a moment
     while (bind(ls, (sockaddr*)&a, sizeof(a)) != 0) {
-        if (++tries > 75) { fprintf(stderr, "[sim] cannot listen on 127.0.0.1:%d (in use?)\n", port); std::exit(10); }
+        if (++tries > 75) { fprintf(stderr, "[sim] cannot listen on %s:%d (in use?)\n", where, port); std::exit(10); }
         Sleep(200);
     }
-    if (listen(ls, 32) != 0) { fprintf(stderr, "[sim] listen failed on 127.0.0.1:%d\n", port); std::exit(10); }
-    fprintf(stderr, "[sim] %s at http://127.0.0.1:%d\n", viaAp ? "clock's own Wi-Fi (192.168.4.1)" : "home network", port);
+    if (listen(ls, 32) != 0) { fprintf(stderr, "[sim] listen failed on %s:%d\n", where, port); std::exit(10); }
+    fprintf(stderr, "[sim] %s at port %d of %s\n", viaAp ? "clock's own Wi-Fi (192.168.4.1)" : "home network", port, where);
     long long lastAccept = nowMsReal();
     for (;;) {
         SOCKET c = accept(ls, nullptr, nullptr);

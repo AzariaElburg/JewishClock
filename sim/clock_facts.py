@@ -16,16 +16,102 @@ import socket
 import struct
 import subprocess
 import time
+from pathlib import Path
+
+from pc_time import now as pc_now   # the PC's time to the microsecond (time.time() ticks 15.6 ms on Windows)
+
+
+def read_clock_bytes(path):
+    """A running simulated clock's file, read as nothing on the chip could block it (2026-12-01): Python opens a
+    file on Windows without delete-sharing, and while a test read the calendar file the clock's save - a rename
+    over it - failed ("Permission denied", the old file kept): the drill then found the old calendar. On the
+    clock nothing holds its files open. Opened here with read, write AND delete sharing (CreateFileW)."""
+    if os.name != "nt":
+        with open(path, "rb") as f:
+            return f.read()
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.windll.kernel32
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                wintypes.DWORD, wintypes.HANDLE]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    GENERIC_READ, SHARE_ALL, OPEN_EXISTING = 0x80000000, 0x1 | 0x2 | 0x4, 3
+    h = k32.CreateFileW(str(path), GENERIC_READ, SHARE_ALL, None, OPEN_EXISTING, 0x80, None)
+    if h in (None, wintypes.HANDLE(-1).value):
+        raise FileNotFoundError(ctypes.WinError())
+    fd = msvcrt.open_osfhandle(h, os.O_RDONLY | os.O_BINARY)
+    with os.fdopen(fd, "rb") as f:
+        return f.read()
+
+
+def read_clock_text(path, encoding="utf-8"):
+    return read_clock_bytes(path).decode(encoding, "replace" if encoding != "utf-8" else "strict")
+
+
+def kept_waits(fs):
+    """The servers' waits a simulated clock keeps across a restart (its waits file, ServerWaits.h): their keys - []
+    while none, or while the file is being replaced. A test asks whether one names its server or host - never a copy
+    of the key's own format (the clock's)."""
+    try:
+        return [w.get("key", "") for w in json.loads(read_clock_text(Path(fs) / "server_waits.json")).get("waits", [])]
+    except (OSError, ValueError):
+        return []
+
+
+def fill_flash(fs, into=None):
+    """A file taking every block a simulated clock's flash has left (sim_platform.cpp's count: 4 KB
+    blocks, files up to 512 bytes inline, 2 blocks a folder and 4 for the file system) - written as
+    `into` (default <fs>/filler.bin; outside the flash folder = made ready, moved in when the test
+    wants the flash full at once). Returns the blocks it takes."""
+    from pathlib import Path
+    BLOCK, TOTAL = 4096, 4063232 // 4096
+    used = 4
+    for p in Path(fs).rglob("*"):
+        if p.is_dir():
+            used += 2
+        elif p.is_file() and p.stat().st_size > 512:
+            used += (p.stat().st_size + BLOCK - 1) // BLOCK
+    free = TOTAL - used
+    Path(into or Path(fs) / "filler.bin").write_bytes(b"\0" * (free * BLOCK))
+    return free
+
+def flash_full_before_its_write(fs, change, undo, saved, before, quiet_s, stays, wait):
+    """A settings change taken (room when asked), the flash full before the clock writes it (quiet_s later): an
+    overlap made on purpose, so checked - the file still `before` (saved()) a quiet window after the flash filled
+    (2026-12-10: under a full run's load the change's answer came back after the write; the save worked and every
+    check after it failed). Not made: undone (filler out, undo(), the file back to `before`) and made again - the
+    setup missed, not the clock. change()/undo(): post the change / its undoing. Returns the attempt (1-3), 0 if none."""
+    from pathlib import Path
+    filler = Path(fs).parent / "filler.bin"
+    for attempt in range(1, 4):
+        fill_flash(fs, into=filler)
+        change()
+        filler.replace(Path(fs) / "filler.bin")
+        if stays(lambda: saved() == before, quiet_s + 1, 0.2):
+            return attempt
+        (Path(fs) / "filler.bin").unlink(missing_ok=True)
+        undo()
+        wait(lambda: saved() == before, 30, 0.5)
+    return 0
+
 
 MISSING = "\0(no such screen text)"   # never on any screen: a check with it fails, an absence check is
                                       # already failed by the missing-text report itself
+
+
+# new name -> the name the same text had until 2026-12-05 (versions up to 2.2.1-98 list those) - names only, no words
+OLD_TEXT_NAMES = json.loads((Path(__file__).resolve().parent / "text_names_before_rename.json").read_text(encoding="utf-8"))
 
 
 def screen_text(texts, name, *fill, missing=None):
     """The clock's words for situation `name` (texts: /api/texts or jcsim_texts()). fill: what the
     clock puts in for each {} in turn; fewer given than there are {} -> the words up to the first
     one not given (e.g. "Clock's Wi-Fi: " for a line whose name and password vary).
-    Not listed: missing(name) is called - the test's own check(..., False) - and MISSING returned."""
+    Not listed: missing(name) is called - the test's own check(..., False) - and MISSING returned.
+    A clock from before the names were made readable (2026-12-05) lists the old name: asked by that."""
+    if name not in texts and OLD_TEXT_NAMES.get(name) in texts:
+        name = OLD_TEXT_NAMES[name]
     if name not in texts:
         if missing:
             missing(name)
@@ -60,6 +146,8 @@ class ClockWords:
         self.texts, self.missing, self._rx = texts, missing, {}
 
     def _get(self, name):
+        if name not in self.texts and OLD_TEXT_NAMES.get(name) in self.texts:   # an older build's list (screen_text())
+            name = OLD_TEXT_NAMES[name]
         if name not in self.texts:
             if self.missing:
                 self.missing(name)
@@ -87,6 +175,8 @@ class ClockWords:
         return self._rx[key]
 
     def has(self, name, haystack, *fill):
+        if isinstance(haystack, bytes):   # a web answer's raw body (api_post) - 2026-12-06: a TypeError ended 3 sections
+            haystack = haystack.decode("utf-8", "replace")
         return bool(self.pattern(name, *fill).search(haystack or ""))
 
     def count(self, name, haystack, *fill):
@@ -99,6 +189,14 @@ class ClockWords:
 
     def values(self, name, haystack):
         return [m.groups() for m in self.pattern(name).finditer(haystack or "")]
+
+    def this_start(self, log):
+        """The clock's log since its last start (its last BOOT line) - what a test counts "since the restart".
+        Never a count taken when the test noticed the restart: the clock may already have done it by then
+        (2026-12-05: a Hebcal timeout BEFORE a power cut counted; 2026-12-06: the feed heard 31 s after the night
+        install's restart, before the test's count - it then waited for a second time that was never due)."""
+        at = self.last_at("logBootSummary", log)
+        return log[log.rfind("\n", 0, at) + 1:] if at >= 0 else log
 
 
 def build_words(exe, missing=None):
@@ -120,6 +218,24 @@ def test_random(name):
 
 
 _JCSIM = {}
+
+
+def jcsim_slides(exe, fs, moment, out, seconds=120):
+    """jcsim's slides at a moment (its slides.txt lines). A run that fails or shows nothing at all is an
+    error, not an empty list (2026-11-28 sweep: a crashed jcsim read as "nothing shown", and moments that
+    expect nothing of a kind passed on it)."""
+    r = subprocess.run([str(exe), "--fs", str(fs), "--time", moment, "--seconds", str(seconds), "--out", str(out), "--verbose"],
+                       capture_output=True, text=True, errors="replace")
+    # its own log (--verbose, ~36 KB) kept beside the slides (2026-12-01: a moment showed no calendar at all in
+    # one run, and jcsim's lines - the downloads, the calendar - were gone; the moment didn't repeat)
+    os.makedirs(str(out), exist_ok=True)
+    with open(os.path.join(str(out), "jcsim.log"), "w", encoding="utf-8") as f:
+        f.write(r.stdout + r.stderr)
+    p = os.path.join(str(out), "slides.txt")
+    lines = open(p, encoding="utf-8").read().splitlines() if os.path.exists(p) else []
+    if r.returncode != 0 or not lines:
+        raise RuntimeError("jcsim at %s: exit %s, %d slides - %s" % (moment, r.returncode, len(lines), (r.stdout + r.stderr)[-300:]))
+    return lines
 
 
 def _jcsim_ask(exe, flag):
@@ -170,6 +286,16 @@ class _RestLock:
         os.remove(self.path)
 
 
+def whole_log(get):
+    """The clock's whole saved log: its rotated part (?part=old) and the current one, in that order - as
+    the page and utils/sync_from_device.py read it. A line the clock logged is found after a rotation too
+    (2026-11-30: resilience ntp's "its rest logged" failed with the line in the .old part - the realistic
+    durations had filled the current file). `get(path)` -> the answer as text. A version without the
+    part (before 2026-11-07) answers the current file to both: that one once."""
+    old, cur = get("/api/debug/diagnostic-log?part=old"), get("/api/debug/diagnostic-log")
+    return cur if old == cur else old + cur
+
+
 def _ntp_rest(server, until=None):
     """When `server` may be asked again (PC time); with `until`: set it (never shorter than it is)."""
     with _RestLock():
@@ -202,10 +328,10 @@ def ntp_now(same_server_min_s, _waited=False):
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.settimeout(5)
             stamp = os.urandom(8)
-            t_send = time.time()
+            t_send = pc_now()
             s.sendto(b"\x23" + 39 * b"\0" + stamp, (server, 123))
             d = s.recv(48)
-            t_got = time.time()
+            t_got = pc_now()
             s.close()
         except OSError:
             continue

@@ -109,9 +109,14 @@ namespace NTPManager {
 
     // Helper to get raw local epoch (UTC + dynamic offset)
     time_t  getLocalEpoch();
+    // The local time now as "YYYY-MM-DD HH:MM" for people (when a thing happened, in Settings), "" before the
+    // first sync - every such text through this.
+    String  localNowText();
 
-    // Trigger an immediate sync attempt on the next loop() call.
-    void    forceSync();
+#ifdef JC_FULL_SIM
+    // The simulator's /ntp-sync only (not in the firmware): a question on the next loop() call.
+    bool    forceSync();   // false = not taken: a question is open (its answer is the sync) - tests wait for true
+#endif
     int64_t utcMs();      // UTC in ms by the clock's model, no debug offset; 0 = not synced (tests)
     int64_t lastRoundTripMs();   // the last used reply's round trip, ms as measured; -1 = none yet (its time is right within half)
 
@@ -124,7 +129,10 @@ namespace NTPManager {
     // From the main loop: keeps TIME_SEEN_PATH (the latest real time seen,
     // for reading NTP's 32-bit seconds right past 2162) - a short write every
     // 30 days, on a still screen.
-    void    serviceTimeSeen();
+    void    serviceTimeSeen(bool now = false);   // now: before a restart, not waiting for a still screen
+    // Before a restart (Restart.h writeBeforeRestart): what waits for a still screen, written now
+    void    writeWaiting();
+    bool    writeIsWaiting();   // a change is waiting to be written (/api/status writesWaiting)
 
     // A server "not recommended" (NTPManager.cpp troubleWith(): it failed while the internet was
     // there) - asked last, once a day; cleared after needDays good days. Kept in NTP_TROUBLE_PATH,
@@ -132,6 +140,6 @@ namespace NTPManager {
     struct TroubleInfo { String server; String why; int64_t sinceUnix; int goodDays; int needDays; bool refused; };
     int     troubleList(TroubleInfo* out, int max);
     bool    hasRefusedServer();
-    void    serviceTroubleFile();
+    void    serviceTroubleFile(bool now = false);
 
 } // namespace NTPManager

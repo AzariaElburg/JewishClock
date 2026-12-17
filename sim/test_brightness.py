@@ -28,10 +28,13 @@ def main():
     build.OUT.mkdir(parents=True, exist_ok=True)
     cmd = build.compiler(["c++", "-std=c++17", "-O1", "-g0", "-target", "x86_64-windows-gnu",
            "-include", str(build.SIM / "stubs" / "sim_force.h"),
-           "-I", str(build.SIM / "stubs"), "-I", str(build.SIM), "-I", str(build.ROOT / "include"),
-           "-I", str(build.ARDUINOJSON), "-DARDUINO=10819", "-DARDUINOJSON_ENABLE_PROGMEM=0",
-           "-Wno-deprecated-declarations"]) + [
-           str(build.SIM / "test_brightness.cpp"), str(build.ROOT / "src" / "BrightnessManager.cpp"), str(build.ROOT / "src" / "Tunables.cpp")]
+           "-I", str(build.SIM / "stubs"), "-I", str(build.SIM / "clock_stubs"),   # the light sensor's BH1750.h / Wire.h
+           "-I", str(build.SIM), "-I", str(build.ROOT / "include"),
+           "-isystem", str(build.ARDUINOJSON), "-DARDUINO=10819", "-DARDUINOJSON_ENABLE_PROGMEM=0",
+           "-Wno-deprecated-declarations"] + build.WARNINGS) + [
+           str(build.SIM / "test_brightness.cpp"), str(build.ROOT / "src" / "BrightnessManager.cpp"), str(build.ROOT / "src" / "Tunables.cpp"),
+           str(build.ROOT / "src" / "AmbientLight.cpp"), str(build.ROOT / "src" / "LogTools.cpp"),   # the sensor's own fault rules
+           str(build.ROOT / "src" / "SettingsLock.cpp")]   # BrightnessManager changes the settings under it
     if not build.link(cmd, exe):
         sys.exit("BUILD FAILED")
     sys.exit(subprocess.run([str(exe)]).returncode)

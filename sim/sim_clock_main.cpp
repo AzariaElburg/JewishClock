@@ -4,8 +4,9 @@
 // time, with its web pages, Wi-Fi, updates, backups, factory reset, restarts.
 // See sim/README.md.
 //
-//   jcclock --fs DIR [--state DIR] [--home-port 8080] [--ap-port 8081]
-//           [--control-port 8090] [--verbose]
+//   jcclock --fs DIR [--state DIR] [--home-port 18080] [--ap-port 18081]
+//           [--control-port 18090] [--work-clock] [--verbose]
+//   (each clock's ports: sim/sim_ports.py; --work-clock: only sim/start_clock.py dev - port 80, home network)
 //
 // Two processes, as on the clock two layers:
 //  - the SUPERVISOR (this program as started) plays the power supply and the
@@ -22,6 +23,7 @@
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#define NOCOLOR   // winuser.h's COLOR_* (COLOR_BACKGROUND): the clock's Display.h has its own
 #include <vector>
 #include <winsock2.h>
 #include <windows.h>
@@ -64,12 +66,13 @@ enum : int { EXIT_STOP = 0, EXIT_RESTART = 3, EXIT_POWER_CUT = 40, EXIT_WDT = 41
 
 std::string Sim::stateDir;
 std::string Sim::firmwareVersion = FIRMWARE_VERSION;
-static int g_controlPort = 8090;
+static int g_controlPort = 18090;   // none given: no clock's (sim_web.cpp, the web ports)
 TwoWire Wire;
 MDNSResponder MDNS;
 
-// ── One lock for the main loop and the web server's handlers ──────────────────
+// ── The main loop's lock, and the web server's task's own (sim_clock.h) ───────
 std::recursive_mutex& Sim::clockLock() { static std::recursive_mutex m; return m; }
+std::recursive_mutex& Sim::webTaskLock() { static std::recursive_mutex m; return m; }
 
 // ── FreeRTOS locks that really lock (clock_stubs/freertos/semphr.h) ───────────
 namespace {
@@ -147,22 +150,80 @@ void EspClass::restart() { simRestart(ESP_RST_SW); for (;;) {} }
 // ── The loop watchdog (main.cpp arms it: WDT_TIMEOUT_SEC) ─────────────────────
 static std::atomic<long long> g_lastFeedMs{0};
 static std::atomic<uint32_t> g_wdtTimeoutMs{0};
+double simPcUtcMs();   // sim_win.cpp: the PC's precise time, UTC ms
 static long long realMs() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 esp_err_t esp_task_wdt_reconfigure(const esp_task_wdt_config_t* c) { g_wdtTimeoutMs = c->timeout_ms; return ESP_OK; }
 esp_err_t esp_task_wdt_add(void*) { g_lastFeedMs = realMs(); return ESP_OK; }
 esp_err_t esp_task_wdt_reset() { g_lastFeedMs = realMs(); return ESP_OK; }
-static void watchdogThread() {
+// The PC's freezes: Windows' shadow-copy snapshots - its own at 02:00, the backup's, System Restore's scheduled
+// points and Windows Update's, at many hours (2026-12-14: 22:09, 23:11, 00:15, 02:10, 03:15, 03:52, 04:32 seen) - hold
+// every disk write on the PC for seconds to a minute, and now and then stop the whole program (9.7 s, 2026-12-13
+// 23:11). The clock's loop (its log, its flash stand-in) waits for them; a chip is never frozen by its surroundings.
+// So the time the PC held this program is not counted against loop() - found by the freeze itself, never by the hour
+// (the user, 2026-12-14: decide by the real marker). Until then two windows of the hour were excused, read from the
+// CLOCK's own time (sim_force.h's time()): a clock without the time (1 Jan 1970, 02:00 in Israel) was excused, and the
+// 23:11 restore point restarted two drill clocks. Two signs, each said in the log with how long it lasted:
+//  - writes held: a probe thread writes one byte to its own file as the flash stand-in writes (sim_fs.cpp: fopen,
+//    write, flush, close) every SIM_PROBE_EVERY_MS; one under way SIM_WRITE_HELD_MS or more = the PC holds writes;
+//  - the program stopped: the watchdog's own sleep SIM_FROZEN_MS or more late.
+// Any other hang still restarts the clock after its full timeout (the time of a freeze is added to it, nothing more).
+static const long long SIM_WATCHDOG_STEP_MS = 500;
+static const long long SIM_FROZEN_MS = 3000;       // the watchdog's own sleep this much late: the program was stopped
+static const long long SIM_PROBE_EVERY_MS = 250;   // the probe's write, this often
+static const long long SIM_WRITE_HELD_MS = 1000;   // a one-byte write under way this long: held (it takes a few ms)
+static std::atomic<long long> g_probeWriteSince{0};   // the probe's write under way since (realMs()), 0 = none
+static std::string pcClockNow() {   // the PC's own time of day, for a reader matching a freeze to a failure
+    SYSTEMTIME st;
+    GetLocalTime(&st);   // Windows' clock - time() here is the simulated clock's (sim_force.h)
+    char b[16];
+    snprintf(b, sizeof b, "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
+    return b;
+}
+static void freezeProbeThread() {
+    const std::string path = Sim::stateDir + "/freeze_probe.tmp";
     for (;;) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        uint32_t t = g_wdtTimeoutMs;
-        if (t && g_lastFeedMs && realMs() - g_lastFeedMs > (long long)t) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(SIM_PROBE_EVERY_MS));
+        const long long t0 = realMs();
+        g_probeWriteSince = t0;
+        if (FILE* f = fopen(path.c_str(), "wb")) { fputc('.', f); fflush(f); fclose(f); }
+        const long long took = realMs() - t0;
+        g_probeWriteSince = 0;
+        if (took >= SIM_WRITE_HELD_MS)
+            fprintf(stderr, "[sim] the PC held disk writes for %lld ms (until %s, PC time)\n", took, pcClockNow().c_str());
+    }
+}
+static void watchdogThread() {
+    long long lastWake = realMs(), feedSeen = 0, excused = 0;   // excused: ms of the PC's freezes since the last feed
+    bool said = false;   // this stall's "not counted" said once
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(SIM_WATCHDOG_STEP_MS));
+        const long long now = realMs(), step = now - lastWake, late = step - SIM_WATCHDOG_STEP_MS;
+        lastWake = now;
+        if (late >= SIM_FROZEN_MS)
+            fprintf(stderr, "[sim] the PC froze this program for %lld ms (until %s, PC time)\n", late, pcClockNow().c_str());
+        const long long feed = g_lastFeedMs;
+        if (feed != feedSeen) { feedSeen = feed; excused = 0; said = false; }
+        const long long writing = g_probeWriteSince;
+        if (late >= SIM_FROZEN_MS || (writing && now - writing >= SIM_WRITE_HELD_MS))
+            excused += step;   // the whole step: loop() could not run meanwhile
+        const uint32_t t = g_wdtTimeoutMs;
+        if (!t || !feed) continue;
+        const long long stalled = now - feed;
+        if (stalled - excused > (long long)t) {
             fprintf(stderr, "[sim] task watchdog: loop() did not come back within %u s - restarting\n", t / 1000);
             saveRtc(); fflush(stderr); simCovFlush(); _exit(EXIT_WDT);
         }
+        if (stalled > (long long)t && !said) {
+            said = true;
+            fprintf(stderr, "[sim] task watchdog: loop() not back within %u s, %lld ms of it while the PC held this program - not counted\n", t / 1000, excused);
+        }
     }
 }
+void simCrashReport(EXCEPTION_POINTERS* e, const char* threadName);   // sim_win.cpp: what, where, the stack
+void simSetThreadName(const char* name);                              // sim_win.cpp: named in a crash report
 static LONG WINAPI onCrash(EXCEPTION_POINTERS* e) {
     fprintf(stderr, "[sim] crash (exception 0x%08lX) - restarting, as the clock's panic handler does\n", e->ExceptionRecord->ExceptionCode);
+    simCrashReport(e, std::this_thread::get_id() == g_mainThread ? "main loop" : nullptr);
     saveRtc(); fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;   // the supervisor sees the crash code
 }
@@ -182,6 +243,48 @@ static std::string screenText(const std::vector<OnScreenElement>& els) {
     }
     return t;
 }
+// Every slide the screen showed, with the round it was in (2026-11-28): /state?shownRound=K lists
+// round K's. A test polling "screen" could miss a slide while it was busy elsewhere (a night run
+// under load: the round's first slide not seen) - this is seen on every main-loop pass.
+static std::vector<std::pair<long long, std::string>> s_shown;
+static void recordShown() {
+    long long r = (long long)MessageAggregator::roundsDone();
+    std::string t = screenText(DisplayManager::getCurrentMessageElements());
+    if (t.empty() || (!s_shown.empty() && s_shown.back().first == r && s_shown.back().second == t)) return;
+    s_shown.emplace_back(r, t);
+    if (s_shown.size() > 400) s_shown.erase(s_shown.begin(), s_shown.begin() + 100);
+}
+// The clock's plan for its next round, taken at the moment that round starts (2026-11-29, the user: a test
+// asking from outside raced every change in time - the startup minutes' end, nightfall, candle lighting, a
+// "days before" slide starting...). /state?armPlan=1 arms it; then before every main-loop pass the next
+// round is planned (MessageAggregator::upcomingRounds, the screen's own code) and, in the pass that starts
+// that round, kept: /state "plannedRound" {round, slides}. Nothing comes between the plan and the round but
+// that pass. Disarmed once kept.
+static bool s_planArmed = false;
+static long long s_planBefore = -1, s_plannedRound = -1;
+static std::vector<std::string> s_planLast, s_planned;
+static void planBeforePass() {
+    if (!s_planArmed) return;
+    s_planBefore = (long long)MessageAggregator::roundsDone();
+    s_planLast.clear();
+    auto rounds = MessageAggregator::upcomingRounds(1);
+    if (!rounds.empty())
+        for (const auto& slide : rounds[0]) s_planLast.push_back(screenText(slide));
+}
+static void planAfterPass() {
+    if (!s_planArmed || (long long)MessageAggregator::roundsDone() <= s_planBefore) return;
+    s_planned = s_planLast;
+    s_plannedRound = (long long)MessageAggregator::roundsDone();
+    s_planArmed = false;
+    // Alternating: the clock's own plan, taken by the round's builder at that very moment
+    // (MessageAggregator::armPlanAtNextRound) - exact; the one from before the pass only for Single-scroll
+    uint32_t r = 0; std::vector<std::vector<OnScreenElement>> slides;
+    if (MessageAggregator::plannedAtRound(r, slides) && (long long)r == s_plannedRound) {
+        s_planned.clear();
+        for (const auto& slide : slides) s_planned.push_back(screenText(slide));
+    }
+}
+
 static std::string controlAnswer(const std::string& method, const std::string& path, const std::string& query, const std::string& body, int& code) {
     code = 200;
     std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
@@ -192,8 +295,14 @@ static std::string controlAnswer(const std::string& method, const std::string& p
         d["ap"] = Sim::apUp(); d["apSsid"] = Sim::apSsid(); d["apPass"] = Sim::apPass(); d["internet"] = Sim::wifiInternet(); d["lux"] = Sim::roomLux;
         d["psramUsed"] = sim_psram_used();
         d["screen"] = screenText(DisplayManager::getCurrentMessageElements());   // what the display shows now
+        d["still"] = DisplayManager::stillText().c_str();   // a still message over it ("Updating...", a screen code), "" = none
         d["rounds"] = MessageAggregator::roundsDone();
+        d["sinceStartMs"] = (long long)Sim::uptimeMs();   // since this start (JC_UPTIME_START_MS doesn't move it)
+        d["slidesSkipped"] = MessageAggregator::slidesSkipped();   // decided, not shown (emptied by its turn / the slide just shown)
         d["utcMs"] = NTPManager::utcMs();   // the clock's time by its model, ms (0 = not synced)
+        // the PC's time at the same instant (sim_win.cpp) - tests: clock minus true time. Whole us: ArduinoJson
+        // writes a double with ~9 digits - 13-digit ms came out rounded to seconds
+        d["pcUtcUs"] = (long long)(simPcUtcMs() * 1000.0);
         d["backlight"] = (double)g_simLedcDutyOut / ((1u << g_simLedcBits) - 1);   // 0..1 of full light (the PWM output)
         JsonArray pw = d["panelWindow"].to<JsonArray>();   // where the last frame went on the panel (x, y, w, h)
         for (int16_t v : g_simPanelWindow) pw.add(v);
@@ -207,15 +316,47 @@ static std::string controlAnswer(const std::string& method, const std::string& p
                 for (const auto& slide : round) ra.add(screenText(slide));
             }
         }
+        if (query.find("armPlan=1") != std::string::npos) {
+            s_planArmed = true;
+            MessageAggregator::armPlanAtNextRound();
+            s_plannedRound = -1;
+            s_planned.clear();
+        }
+        if (s_plannedRound >= 0) {
+            JsonObject pr = d["plannedRound"].to<JsonObject>();
+            pr["round"] = s_plannedRound;
+            JsonArray ps = pr["slides"].to<JsonArray>();
+            for (const auto& s : s_planned) ps.add(s);
+        }
+        if (query.find("shownRound=") != std::string::npos) {
+            long long k = (long long)sim_parse_float(query, "shownRound", -1);
+            JsonArray sa = d["shown"].to<JsonArray>();
+            for (const auto& e : s_shown) if (e.first == k) sa.add(e.second);
+        }
         std::string ota; if (simOtaStateJson(ota)) d["ota"] = serialized(ota);
         std::string s; serializeJson(d, s); return s;
     }
+    // The tests' unscrambled Wi-Fi passwords (web_ui put_back): in their own file, which only the private
+    // project has - read its head before touching it. Without it (the public copy): 404 like any unknown path.
+    // JC_NO_SIM_SECRETS (build_clock.py --rescue): the USB rescue tool's build, which leaves this PC - never it.
+#if __has_include("sim_secrets.inc") && !defined(JC_NO_SIM_SECRETS)
+#include "sim_secrets.inc"
+#endif
     if (path == "/ntp-port") { Sim::localNtpPort = (int)sim_parse_float(query, "port", 0); return "ok"; }   // the tests' time server
-    if (path == "/ntp-sync") { NTPManager::forceSync(); return "ok"; }   // ask the time server now (not in 6 h)
+    // ask the time server now (not in 6 h): "taken", or "busy" while a question is open (its answer is the sync)
+    if (path == "/ntp-sync") return NTPManager::forceSync() ? "taken" : "busy";
     if (path == "/psram-hog") { sim_psram_hog(sim_parse_float(query, "free_pct", -1)); return "ok"; }   // low memory, for a test
     if (path == "/world" && method == "GET") return Sim::worldJson();
     if (path == "/world" && method == "POST") { std::string err; if (!Sim::setWorldJson(body, err)) { code = 400; return err; } return "ok"; }
-    if (path == "/light") { Sim::roomLux = sim_parse_float(query, "lux", Sim::roomLux); if (query.find("sensor=0") != std::string::npos) Sim::lightSensorPresent = false; return "ok"; }
+    if (path == "/light") {   // lux=N; sensor=0|1 (not found / found again); fail=1|0 (every read fails / reads again)
+        Sim::roomLux = sim_parse_float(query, "lux", Sim::roomLux);
+        if (query.find("sensor=0") != std::string::npos) Sim::lightSensorPresent = false;
+        if (query.find("sensor=1") != std::string::npos) Sim::lightSensorPresent = true;
+        if (query.find("fail=1") != std::string::npos) Sim::lightSensorFails = true;
+        if (query.find("fail=0") != std::string::npos) Sim::lightSensorFails = false;
+        return "ok";
+    }
+    if (path == "/panel-stuck") { g_simPanelStuckMs = (long long)sim_parse_float(query, "ms", 0); return "ok"; }   // a hung step, for a test
     if (path == "/power-cut") { fflush(stderr); simCovFlush(); _exit(EXIT_POWER_CUT); }
     if (path == "/reset") { saveRtc(); fflush(stderr); simCovFlush(); _exit(EXIT_EXT_RESET); }   // the reset button: RTC memory kept
     if (path == "/stop") { fflush(stderr); simCovFlush(); _exit(EXIT_STOP); }
@@ -266,6 +407,7 @@ uint32_t& sim_random_seed();
 
 static int runClock() {
     g_mainThread = std::this_thread::get_id();
+    simSetThreadName("main loop");
     g_resetReason = (esp_reset_reason_t)atoi(getenv("JC_RESET") ? getenv("JC_RESET") : "1");
     simSetRunningSlot(atoi(getenv("JC_SLOT") ? getenv("JC_SLOT") : "0"));
     if (g_resetReason != ESP_RST_POWERON) loadRtc();
@@ -278,6 +420,7 @@ static int runClock() {
     Sim::urlBlocked    = [](const std::string& url) { return Sim::serviceBlocked(url); };
     Sim::urlFake       = [](const std::string& url, std::string& body) { return Sim::fakeAnswer(url, body); };
     Sim::urlFakeStatus = [](const std::string& url) { return Sim::fakeStatus(url); };
+    Sim::urlIsNetCheck = [](const std::string& url) { return url == CONNECTIVITY_CHECK_URL; };
     Sim::urlFakeHdr    = [](const std::string& url, const std::string& name, std::string& val) { return Sim::fakeHdr(url, name, val); };
     Sim::liveNetwork = true;   // downloads go out for real, at their real speed
     Sim::fsFull = true;        // LittleFS's 4 MB can run full
@@ -295,6 +438,7 @@ static int runClock() {
     WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);   // before any socket (the control port's too)
     std::thread(controlServer).detach();
     std::thread(watchdogThread).detach();
+    std::thread(freezeProbeThread).detach();
     fprintf(stderr, "[sim] JewishClock %s (slot %d, reset reason %d)\n", Sim::firmwareVersion.c_str(), atoi(getenv("JC_SLOT") ? getenv("JC_SLOT") : "0"), (int)g_resetReason);
     // Its window says which simulator it is (the user, 2026-11-07): JC_TITLE
     // from the script that started it ("Released", "Work", "Test (web-ui)"),
@@ -317,7 +461,10 @@ static int runClock() {
         {
             std::lock_guard<std::recursive_mutex> lk(Sim::clockLock());
             Sim::wifiPumpEvents();
+            planBeforePass();
             loop();
+            planAfterPass();
+            recordShown();
         }
         // Real time: millis() follows the PC's clock (a delay() in the clock's
         // code may have run it ahead - then it waits for the PC to catch up).
@@ -328,20 +475,49 @@ static int runClock() {
     }
 }
 
+// ── The ESP32's own speed (2026-11-30, the user: load the simulated ESP - its little CPU - not the laptop) ──
+// JC_ESP_CPU_PERCENT=N: the clock (all its tasks together, as the chip's two cores) gets at most N% of one of
+// this PC's cores - a Windows job object with a hard CPU cap; unset: the PC's full speed, as before. The
+// "esp" test runs set it (sim/run_all_tests.py --esp-load), with the usual number of clocks side by side.
+static void espCpuLimit(HANDLE child) {
+    const char* v = getenv("JC_ESP_CPU_PERCENT");
+    if (!v || atof(v) <= 0) return;
+    static HANDLE job = nullptr;
+    if (!job) {
+        job = CreateJobObjectA(nullptr, nullptr);
+        SYSTEM_INFO si; GetSystemInfo(&si);
+        // CpuRate: hundredths of a percent of ALL this PC's processors' time
+        double rate = atof(v) * 100.0 / (si.dwNumberOfProcessors ? si.dwNumberOfProcessors : 1);
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION ci{};
+        ci.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        ci.CpuRate = (DWORD)(rate < 1 ? 1 : rate);
+        if (!job || !SetInformationJobObject(job, JobObjectCpuRateControlInformation, &ci, sizeof(ci)))
+            fprintf(stderr, "[sim] JC_ESP_CPU_PERCENT=%s: the CPU cap could not be set (error %lu)\n", v, GetLastError());
+        else
+            fprintf(stderr, "[sim] the clock's CPU capped at %s%% of one core (an ESP32's speed)\n", v);
+    }
+    if (job) AssignProcessToJobObject(job, child);
+}
+
 // ── The supervisor: power supply and bootloader ───────────────────────────────
 struct SimOta { int boot = 0; std::string version[2]; std::string state[2]; };
 bool simOtaLoad(SimOta& o);
 void simOtaSave(const SimOta& o);
+bool simReadShared(const std::string& path, std::string& out);   // sim_win.cpp: never blocks the bootloader's replace
 bool simOtaStateJson(std::string& out) {
-    std::ifstream f(Sim::stateDir + "/flash/ota.json", std::ios::binary);
-    if (!f) return false;
-    std::stringstream ss; ss << f.rdbuf(); out = ss.str();
-    return true;
+    return simReadShared(Sim::stateDir + "/flash/ota.json", out);
 }
 
+// Another version's program (after a simulated update): in JC_VERSIONS/<version>/ (the PC's scripts set it,
+// utils/local_dirs.py), else in "versions/<version>/" next to this program - never a folder of one PC
+// written in here (the user, 2026-12-03: the rescue tool's programs carry no full path).
+static std::string versionsDir(const std::string& self) {
+    if (const char* v = getenv("JC_VERSIONS")) if (*v) return v;
+    return (stdfs::path(self).parent_path() / "versions").string();
+}
 static std::string exeFor(const std::string& version, const std::string& self) {
     if (version == FIRMWARE_VERSION) return self;
-    std::string p = "C:/pio3/jc_clean/sim/versions/" + version + "/jcclock.exe";
+    std::string p = (stdfs::path(versionsDir(self)) / version / "jcclock.exe").string();
     return stdfs::exists(p) ? p : std::string();
 }
 
@@ -365,7 +541,7 @@ static int supervise(int argc, char** argv) {
         }
         std::string exe = exeFor(o.version[slot], self);
         if (exe.empty()) {
-            fprintf(stderr, "[sim] no simulator build for version \"%s\" (C:/pio3/jc_clean/sim/versions/<version>/jcclock.exe - sim/build_clock.py)\n", o.version[slot].c_str());
+            fprintf(stderr, "[sim] no simulator build for version \"%s\" (%s/<version>/jcclock.exe - sim/build_clock.py)\n", o.version[slot].c_str(), versionsDir(self).c_str());
             return 2;
         }
         std::string cmd = "\"" + exe + "\"" + cmdTail;
@@ -374,7 +550,9 @@ static int supervise(int argc, char** argv) {
         SetEnvironmentVariableA("JC_RESET", std::to_string(reason).c_str());
         STARTUPINFOA si{}; si.cb = sizeof(si); PROCESS_INFORMATION pi{};
         std::vector<char> line(cmd.begin(), cmd.end()); line.push_back(0);
-        if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) { fprintf(stderr, "[sim] cannot start %s\n", exe.c_str()); return 2; }
+        if (!CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) { fprintf(stderr, "[sim] cannot start %s\n", exe.c_str()); return 2; }
+        espCpuLimit(pi.hProcess);
+        ResumeThread(pi.hThread);
         WaitForSingleObject(pi.hProcess, INFINITE);
         DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
         CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
@@ -394,8 +572,12 @@ int main(int argc, char** argv) {
     // board's while a full run loads the PC - a reply read late counts half as clock error.
     // Inherited by the supervisor's child through the environment (a priority class is not).
     if (const char* pr = getenv("JC_PRIORITY")) if (!strcmp(pr, "above")) SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
-    std::string fsDir = "C:/pio3/jc_clean/sim/clock/fs", stateDir;
+    // No --fs: "clock/fs" next to the program (no folder of one PC written in here)
+    char exeBuf[MAX_PATH]; GetModuleFileNameA(nullptr, exeBuf, MAX_PATH);
+    std::string fsDir = (stdfs::path(exeBuf).parent_path() / "clock" / "fs").string(), stateDir;
     Sim::quiet = true;
+    // The ESP32's own durations - flash, panel, Wi-Fi (Sim::espDelay, sim_platform.h); JC_REAL_TIMING=0: the PC's speed
+    { const char* rt = getenv("JC_REAL_TIMING"); Sim::realTiming = !(rt && !strcmp(rt, "0")); }
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string { if (i + 1 >= argc) { fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); } return argv[++i]; };
@@ -411,13 +593,19 @@ int main(int argc, char** argv) {
         else if (a == "--home-port") Sim::homePort = atoi(next().c_str());
         else if (a == "--ap-port") Sim::apPort = atoi(next().c_str());
         else if (a == "--control-port") g_controlPort = atoi(next().c_str());
+        else if (a == "--work-clock") Sim::workClock = true;
         else if (a == "--verbose") Sim::quiet = false;
         else if (a == "--http-cache") Sim::httpCacheDir = next();
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
+    // Port 80 is the work clock's alone (the user, 2026-12-12: no test or other clock may ever reach it)
+    if (!Sim::workClock && (Sim::homePort == Sim::WORK_CLOCK_PORT || Sim::apPort == Sim::WORK_CLOCK_PORT || g_controlPort == Sim::WORK_CLOCK_PORT)) {
+        fprintf(stderr, "port %d is the work clock's (sim/start_clock.py dev) - give this clock its own ports (sim/sim_ports.py)\n", Sim::WORK_CLOCK_PORT);
+        return 2;
+    }
     Sim::fsRoot = fsDir;
     Sim::stateDir = stateDir.empty() ? (stdfs::path(fsDir).parent_path() / "state").string() : stateDir;
-    if (Sim::httpCacheDir == "sim_http_cache") Sim::httpCacheDir = "C:/pio3/jc_clean/sim/work/http_cache";
+    if (Sim::httpCacheDir == "sim_http_cache") Sim::httpCacheDir = (stdfs::path(fsDir).parent_path() / "http_cache").string();   // as jcsim (sim_main.cpp)
     std::error_code ec; stdfs::create_directories(Sim::stateDir, ec); stdfs::create_directories(fsDir, ec);
     if (getenv("JC_CHILD")) return runClock();
     return supervise(argc, argv);

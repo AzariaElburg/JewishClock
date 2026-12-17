@@ -1,13 +1,20 @@
 // UpdateKeyState - see include/UpdateKeyState.h.
 #include "UpdateKeyState.h"
+#include "Texts.h"
 #include "UpdateKey.h"
 #include "UpdateSignature.h"
 #include "Version.h"
 #include "Updater.h"
 #include "StringTools.h"
 #include "DiagnosticLog.h"
+#include "SettingsLock.h"
+
+#include <mutex>
 
 namespace {
+// The key in use - replaced by "Paste a key" (web task) while an upload may copy it (2026-12-11, a code
+// review: filled in place, a copy then could get no key or half of one). Under s_keyLock.
+std::mutex s_keyLock;
 uint8_t s_der[128];
 size_t  s_len = 0;
 
@@ -49,23 +56,47 @@ bool adopt(AppConfig& cfg) {
     size_t n = 0;
     bool usable = parseHex(cfg.updateKey, tmp, sizeof(tmp), n) && n > 0;   // none, or not a key (a hand-edited file): the firmware's own
     if (usable && strcmp(cfg.updateKeyBy, FIRMWARE_VERSION) == 0 && !Updater::justInstalled()) { use(cfg.updateKey); return false; }
+    // One there that isn't a key: said before it is replaced (2026-12-02: replaced silently)
+    if (cfg.updateKey[0] && !usable)
+        DiagnosticLog::record("OTA", Texts::logSavedUpdateKeyNotAKeyReplacedByFirmwaresOwn,
+                              (unsigned)strlen(cfg.updateKey), cfg.updateKeyBy[0] ? cfg.updateKeyBy : "-");
     String hex = hexOf(UPDATE_PUBLIC_KEY_DER, sizeof(UPDATE_PUBLIC_KEY_DER));
-    StringTools::utf8Copy(cfg.updateKey, hex.c_str());
-    StringTools::utf8Copy(cfg.updateKeyBy, FIRMWARE_VERSION);
-    use(cfg.updateKey);
-    DiagnosticLog::record("OTA", "update key %s set by version %s", id().c_str(), FIRMWARE_VERSION);
+    {
+        SettingsLock::Guard g;
+        StringTools::utf8Copy(cfg.updateKey, hex.c_str());
+        StringTools::utf8Copy(cfg.updateKeyBy, FIRMWARE_VERSION);
+    }
+    use(hex.c_str());
+    DiagnosticLog::record("OTA", Texts::logUpdateKeySetByVersion, id().c_str(), FIRMWARE_VERSION);
     return true;
 }
 
 void use(const char* hex) {
-    if (!parseHex(hex, s_der, sizeof(s_der), s_len)) s_len = 0;
+    uint8_t d[sizeof(s_der)];
+    size_t n = 0;
+    bool ok = parseHex(hex, d, sizeof(d), n);
+    {
+        std::lock_guard<std::mutex> g(s_keyLock);
+        if (ok) memcpy(s_der, d, n);
+        s_len = ok ? n : 0;   // no key: every update is refused - said (2026-12-02)
+    }
+    if (!ok && hex && hex[0]) DiagnosticLog::record("OTA", Texts::logUpdateKeyNotUsableUpdatesRefusedUntilPasted, (unsigned)strlen(hex));
 }
 
-bool has() { return s_len > 0; }
+bool has() { std::lock_guard<std::mutex> g(s_keyLock); return s_len > 0; }
 
-const uint8_t* der(size_t& len) { len = s_len; return s_der; }
+size_t copyDer(uint8_t* out, size_t cap) {
+    std::lock_guard<std::mutex> g(s_keyLock);
+    if (s_len > cap) return 0;
+    memcpy(out, s_der, s_len);
+    return s_len;
+}
 
-String id() { return s_len ? idOf(s_der, s_len) : String(); }
+String id() {
+    uint8_t d[sizeof(s_der)];
+    size_t n = copyDer(d, sizeof(d));
+    return n ? idOf(d, n) : String();
+}
 
 String canonical(const char* hex) {
     uint8_t d[128];

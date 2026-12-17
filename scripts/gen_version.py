@@ -6,9 +6,9 @@
 #   a build of exactly that tag, firmware sources committed  -> "2.0.1"
 #   anything else -> "2.0.1-3-g1a2b3c4" (3 commits after it, at commit
 #   1a2b3c4), plus "-dirty" if the firmware sources (src include lib scripts
-#   pioarduino.ini) have uncommitted changes. Data/config.json and events.json
+#   pioarduino.ini) have uncommitted changes or new files. Data/config.json and events.json
 #   don't count: they hold the clock's synced values and are always modified.
-# No git (or no tag): "0.0.0-unknown".
+# No git (or no tag): "0.0.0-unknown". The rule itself: scripts/version_rule.py.
 #
 # A generated source file, not a compiler define: a define that changes made
 # PlatformIO recompile everything - libraries and the whole Arduino core
@@ -19,30 +19,21 @@
 
 Import("env")
 import os
-import subprocess
+import sys
 
 project_dir = env.get("PROJECT_DIR")
 out_path = os.path.join(project_dir, "src", "Version.cpp")
-FIRMWARE_PATHS = ["src", "include", "lib", "scripts", "pioarduino.ini"]
-
-
-def git(*args):
-    r = subprocess.run(["git", *args], cwd=project_dir, capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else None
+sys.path.insert(0, os.path.join(project_dir, "scripts"))
+import version_rule   # the one rule (scripts/version_rule.py) - sim/build_clock.py asks it too
 
 
 def firmware_version():
-    desc = git("describe", "--tags", "--long", "--match", "v[0-9]*")   # v2.0.1-3-g1a2b3c4
-    if not desc:
-        return "0.0.0-unknown"
-    tag, commits, sha = desc.rsplit("-", 2)
-    dirty = bool(git("status", "--porcelain", "--untracked-files=no", "--", *FIRMWARE_PATHS))
-    version = tag[1:]
-    if commits != "0" or dirty:
-        version += "-%s-%s" % (commits, sha)
-    if dirty:
-        version += "-dirty"
-    return version
+    # One version for a whole test pass (2026-11-30): sim/run_all_tests.py works it out once and hands it to
+    # every build of that pass (firmware, simulators, a drill's own build) - a commit during the pass changed it
+    # for the builds after it, and the pass then failed against itself. Unset: from git, as always.
+    if os.environ.get("JC_VERSION"):
+        return os.environ["JC_VERSION"]
+    return version_rule.version_from_git(project_dir)
 
 
 version = firmware_version()

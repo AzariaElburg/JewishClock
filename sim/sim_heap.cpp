@@ -25,7 +25,16 @@ static size_t limitBytes() { return (size_t)((PSRAM_TOTAL_BYTES - PSRAM_SYSTEM_B
 
 size_t sim_psram_used() { return g_used; }
 
+// As ESP-IDF's heap_caps_* (esp_heap_caps.h; 2026-11-30 - the stand-in's realloc failed where the
+// real one can't, and the clock crashed only in the simulator, see heap_caps_realloc):
+//  - malloc(0) gives NULL; calloc refuses a count x size that overflows;
+//  - realloc(p, 0) frees p and gives NULL; realloc to a smaller size never fails - the block is
+//    trimmed in place (TLSF), so code may rely on it (ArduinoJson does: "realloc to smaller can't
+//    fail", MemoryPoolList::shrinkToFit, StringBuilder::save);
+//  - realloc to a larger size: a new block while the old one is still held (in-place growth into a
+//    free neighbour is not modelled - the simulator runs out a little earlier, as SIM_PSRAM_MARGIN).
 void* heap_caps_malloc(size_t n, uint32_t caps) {
+    if (n == 0) return nullptr;
     if (!(caps & MALLOC_CAP_SPIRAM)) return std::malloc(n);
     std::lock_guard<std::mutex> lk(g_m);
     if (g_used + n > limitBytes()) return nullptr;   // out of PSRAM
@@ -34,8 +43,10 @@ void* heap_caps_malloc(size_t n, uint32_t caps) {
     return p;
 }
 void* heap_caps_calloc(size_t n, size_t s, uint32_t caps) {
-    void* p = heap_caps_malloc(n * s, caps);
-    if (p) memset(p, 0, n * s);
+    size_t bytes;
+    if (__builtin_mul_overflow(n, s, &bytes)) return nullptr;
+    void* p = heap_caps_malloc(bytes, caps);
+    if (p) memset(p, 0, bytes);
     return p;
 }
 void heap_caps_free(void* p) {
@@ -49,8 +60,19 @@ void heap_caps_free(void* p) {
 }
 void* heap_caps_realloc(void* p, size_t n, uint32_t caps) {
     if (!p) return heap_caps_malloc(n, caps);
+    if (n == 0) { heap_caps_free(p); return nullptr; }
     size_t old = 0;
-    { std::lock_guard<std::mutex> lk(g_m); auto it = g_sizes.find(p); if (it == g_sizes.end()) return std::realloc(p, n); old = it->second; }
+    {
+        std::lock_guard<std::mutex> lk(g_m);
+        auto it = g_sizes.find(p);
+        if (it == g_sizes.end()) return std::realloc(p, n);
+        old = it->second;
+        if (n <= old && (caps & MALLOC_CAP_SPIRAM)) {   // smaller, same memory: trimmed in place, never fails
+            it->second = n;
+            g_used -= old - n;
+            return p;
+        }
+    }
     void* q = heap_caps_malloc(n, caps);
     if (!q) return nullptr;
     memcpy(q, p, old < n ? old : n);

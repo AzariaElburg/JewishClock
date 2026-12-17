@@ -19,30 +19,49 @@
 
 #include <Arduino.h>
 #include <vector>
+#include <functional>
 #include <ArduinoJson.h>
 #include "Config.h"
+#include "SettingsLock.h"   // every change of the settings under it
 
 // ─── Storage API ─────────────────────────────────────────────────────────────
 
 class Storage {
 public:
-    // Call once in setup() before anything else accesses storage
+    // Call once in setup() before anything else accesses storage. The flash not opening: tried
+    // once more, then erased and opened empty (the user, 2026-12-01: the family's Excel export is
+    // the backup) - mountNote() then says which, for the log's first lines (nullptr = opened at once).
     static bool begin();
+    static const char* mountNote();
 
     // ── Config ──
     static bool loadConfig(AppConfig& cfg);
-    static bool saveConfig(const AppConfig& cfg);
+    // why: what went wrong, in the page's words (FileTools.h). A failed save is never dropped
+    // (2026-12-02): the settings are written again by loop() - after CFG_RETRY_FIRST_MS, doubling
+    // to CFG_RETRY_MAX_MS - until it works, and Settings / the screen say so meanwhile
+    // (cfgSaveProblem()). keepTrying=false: the caller puts its change back and says "Not saved"
+    // (one thing asked for, refused whole - a password, the Wi-Fi forgotten); nothing tried again.
+    static bool saveConfig(const AppConfig& cfg, String* why = nullptr, bool keepTrying = true);
+    // One setting asked for on its own (a password, the screen code, the Wi-Fi forgotten, debug
+    // time): `change` made under the settings lock (SettingsLock.h - only assignments in it), then
+    // saved now (keepTrying=false), or `cfg` put back as it was - the clock never runs on what it
+    // could not save. "" = saved, else "Not saved: <why>" for the one who asked.
+    static String changeAndSave(AppConfig& cfg, const std::function<void(AppConfig&)>& change);
     // For a change the clock made by itself (learned light, a network's place,
     // last network): saved by loop() when the screen stands still
     // (DisplayManager::goodMomentToWrite()). Any save before that covers it.
     // Main loop only.
     static void saveConfigSoon();
     static void loop(const AppConfig& cfg);
+    // Before a restart (Restart.h writeBeforeRestart): what waits for a still screen, written now
+    static void writeWaiting(const AppConfig& cfg);
+    static bool writeIsWaiting();   // a save is waiting for a still screen, or for its retry (/api/status writesWaiting)
     static void applyDefaults(AppConfig& cfg);
     // Every number inside its LIMITS (Config.h); true if one had to move.
     // After each load and each change from the page or an import - whatever
     // wrote config.json, the clock runs only on values it was built for.
-    static bool clampConfig(AppConfig& cfg);
+    // what (when given): each correction, "name old -> new" - passwords by name only.
+    static bool clampConfig(AppConfig& cfg, String* what = nullptr);
     // The show windows (AppConfig::candleShow ...) to / from JSON keys
     // candleFrom, candleUntil, candleTomorrow, ...: read takes only the keys
     // present (loadConfig after applyDefaults, a change from the page).
@@ -86,13 +105,16 @@ public:
     // The notes of the settings / the events gone (kept in TEXT_NOTES_PATH until their text
     // changes): they were replaced by a restore.
     static void forgetTextNotes(bool config, bool events);
-    // The status slide's "Error - see Settings": notes there, and within their
-    // days on the screen counted from the first day shown (today = local days since 1970).
+    // The status slide's "Error - see Settings" rule for them: notes there, and within their days on the
+    // screen counted from the first day shown (today = local days since 1970). Settings lists them, counts each
+    // new one and takes "OK, seen": Problems.h "texts" (the user, 2026-11-15 / 2026-12-06).
     static bool textNotesOnScreen(long today);
-    // Settings' "OK, seen" for them (the user, 2026-11-15): off the screen; Settings lists them on
-    // until each is changed. A new problem is unseen again.
-    static bool textNotesSeen();
-    static void textNotesSeenNow();
+    // ── Storage problems the clock found by itself (2026-12-02) - all in Problems.h, each counted with its
+    // reasons: "save" (the settings not saved, saveConfig() keeps trying), "lost" (settings changes lost because
+    // the clock restarted while their save still failed - a note in the chip's NVS, found at the start), "unreadable"
+    // (each file set aside by FileTools::setAside()) ──
+    // Settings' "OK, seen" for "lost" taken: its NVS note goes (the next start would say it again).
+    static void lostNoteSeen();
     // "at most N characters (N/2 in Hebrew)" - the one wording of a text limit.
     static String textLimitText(int maxBytes, bool hebrew);
     static void writeShowWindows(JsonObject doc, const AppConfig& cfg);
@@ -115,8 +137,12 @@ public:
     // assigned here, once, as part of the load - see generateEventId().
     // `path`: FS_EVENTS_PATH, or FS_DELETED_EVENTS_PATH (the recycle bin -
     // same format; a missing file is an empty list).
+    // A file there but unreadable: moved aside (FileTools::setAside()), `events` empty, false.
     static bool loadEvents(EventList& events, const char* path = FS_EVENTS_PATH);
-    static bool saveEvents(const EventList& events, const char* path = FS_EVENTS_PATH);
+    static bool saveEvents(const EventList& events, const char* path = FS_EVENTS_PATH, String* why = nullptr);
+    // An events or recycle-bin file set aside as unreadable: whatever it held may still use
+    // pictures, so none is removed as unused while one is kept (ImageLibrary::removeUnused()).
+    static bool eventsSetAside();
 
     // A 16-hex-digit id from the hardware RNG, guaranteed unique against
     // `existing` by construction: candidates are checked against every
@@ -131,7 +157,7 @@ public:
     // the picture ids and the dates (DateRules.h) whatever the source.
     enum class EventJson : uint8_t { File, Page };
     // Its date numbers as given (either shape), unchecked: 0 = not given.
-    struct EventDate { int gD = 0, gM = 0, gY = 0, jD = 0, jM = 0, jY = 0; };
+    struct EventDate { int gD = 0, gM = 0, gY = 0, jD = 0, jM = 0, jY = 0; bool adarA = false; };   // adarA: "isAdarI"
     static EventDate eventDateOf(JsonObjectConst in);
     static void eventFromJson(JsonObjectConst in, PersonalEvent& e, EventJson shape);
     static void eventToJson(const PersonalEvent& e, JsonObject out, EventJson shape);
@@ -141,15 +167,14 @@ public:
     static const char* defaultIconForType(const char* type);
 
     // ── Bundled backup (config + events in one JSON object) ──
-    static String exportBackup();
+    // False (and why) when a file could not be read whole or there is no room to put them together.
+    static bool   exportBackup(String& out, String& why);
     // Refused (false, `why` = every problem) if a text in it is too long - checked
     // before anything is written.
     static bool   importBackup(const String& json, String& why);
 
-    // ── Individual section backup (used internally & by exportBackup) ──
-    static String exportConfigBackup();
-    static String exportEventsBackup();
-    static bool   importConfigBackup(const String& json);
+    // ── Individual section backup (used internally) ──
+    static bool   importConfigBackup(const String& json, String* why = nullptr);
 
     // Encryption helpers (public for WebUI use)
     static String encryptPassword(const char* plaintext);

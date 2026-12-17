@@ -36,6 +36,16 @@ public:
     // read only, for tests (the simulator's /state "rounds": "not shown in two
     // whole rounds" instead of a guessed wait).
     static uint32_t                   roundsDone();
+    // Slides a round decided on but did not show (read only, for tests: the simulator's /state "slidesSkipped";
+    // a count, not a log line, which the log level hides): one whose content ran out before its turn, and the
+    // round's first one when it is the slide just shown (a new order: never the same slide twice in a row).
+    static uint32_t                   slidesSkipped();
+    // For tests (the simulator's /state?armPlan=1): the next round the Alternating mode builds also takes what
+    // upcomingRounds(1) says at that very moment - same state, same instant - so a test compares the preview
+    // with the real round with nothing between them (2026-11-30: a plan asked even one main-loop pass earlier
+    // met the startup minutes' end in between). plannedAtRound(): false until such a round was built.
+    static void                       armPlanAtNextRound();
+    static bool                       plannedAtRound(uint32_t& round, std::vector<std::vector<OnScreenElement>>& slides);
     // The next n rounds as the clock would show them now (rounds -> slides -> elements): the
     // screen's own round-building code with the settings loop() runs with, nothing changed by
     // asking (tests: sim /state "nextRounds"). Empty before the first loop().

@@ -33,6 +33,18 @@ that ran 2.2.0 first. The password stays a privacy-check fingerprint (`check.py 
 reset makes a new one (shown on the screen; the printed guide's no longer holds then).
 Test: drill `ap_own_password`.
 
+**Simulator-only secrets - never in the firmware, never public (the user, 2026-11-28: "we cannot
+overprotect this").** The private simulator's control port has `/secrets` (the Wi-Fi passwords
+unscrambled, for web_ui put_back) in its own file `sim/sim_secrets.inc`, included only if present.
+Guards, all in `scripts/secret_guard.py` (one list): every build stops on a `decryptPassword()` call in
+src/include/lib outside Storage or any trace of that file there; after every firmware build firmware.bin
+is searched for its marker and route (deleted + build stopped); make_update_package.py checks the bytes
+it packs again; the USB rescue tool's simulator builds leave it out (`build_clock.py --rescue`) and are
+checked when built and when packed; the clean snapshot leaves the file out and check.py refuses it, or any
+`decryptPassword()` outside Storage, with no --allow. `sim/test_secret_guards.py` (display group) plants
+each and proves the guard trips. Anything new that hands out a secret in the simulator: in that file,
+nowhere else - and add its trace to secret_guard.py. Never weaken a guard to get a build through.
+
 **Where constants go (decided 2026-10-16):** a hardware fact, or the default
 of a setting saved in config.json, goes in `Config.h`. Anything else (retry
 intervals, timeouts, thresholds) goes at the top of the one `.cpp` that uses
@@ -45,13 +57,22 @@ never its own copy, hard-coded or "soft-coded"** (the user, 2026-11-19): the fil
 `include/Texts.h` (the screen code uses them by name), served at `GET /api/texts` (jcsim
 `--texts`): a test asks for a situation's words (`clock_facts.screen_text()`), and a situation not
 listed is a failed check saying so (the user, 2026-11-20 - "somewhere in the code" missed the right
-words in the wrong place). Texts.h has three groups: SCREEN, ANSWER (web answers, `{}` filled by
+words in the wrong place). **Every text the clock shows, sends or logs is on it, and every choice of
+a number is a named value** (the user, 2026-12-05: 473 inline texts moved, 323 names made readable) - never
+typed in place in new or edited code; left in place only what C++ or the data needs written out
+(static_assert, certificates, HTML markup, lang.cpp's language table, glued texts). **Names say what the
+text says, group word first** (`screenNoInternet`, `answerEventNotFound`, `logUpdateUploadStarted`) - plain
+words, no abbreviations or jargon: a reader never looks one up. A name says the situation, not the exact
+wording: rewording a text keeps its name (the user, 2026-12-12 - "Hebcal" -> "the online Hebrew calendar
+service" stays `answerCalendarCauseHebcal`). Versions before then list the old names:
+`sim/text_names_before_rename.json` (clock_facts falls back to it). Texts.h has three groups: SCREEN, ANSWER (web answers, `{}` filled by
 `Texts::fill`) and LOG (printf formats: `DiagnosticLog::record` or `CLOCK_LOGF` - `CLOCK_LOG` takes
 only a literal). Tests: `W().has(name, text, *fill)` (sim/clock_facts.py ClockWords). The page's own
 messages: `PAGE_TEXTS` + `pt()` at the top of Data/index.html, tests `PW()` (web_ui.py, read from the
 page). `scripts/check_rules.py` stops every build on a test literal copying either list (a deliberate
-copy, e.g. a tool for an older clock: comment `copy-ok: <why>`); words NOT on a list are found by the
-compliance run - `sim/scrambled_build.py` builds with every message letter-shifted (exceptions:
+copy, e.g. a tool for an older clock: comment `copy-ok: <why>`); since 2026-12-05 also any text of the
+clock's code NOT on the list (what the compliance run would scramble - the user: catch it when writing,
+the run is only the safety net): move it to Texts.h and ask. The compliance run - `sim/scrambled_build.py` builds with every message letter-shifted (exceptions:
 `sim/scramble_keep.txt`) and the full run must still pass. Its twin for numbers (2026-11-20):
 `sim/nudged_build.py` - every TUNABLE_SHARED x5/4 or x4/5 (counts/days/hours +-1) and our own
 LIMITS moved, by the run's seed (facts of hardware/standards never; rules and pairs in the script) -
@@ -69,11 +90,44 @@ limit, what depends on it and what 10x / 1/10 would do: **`docs/limits.md`**
 - update it with any new limit. (A 32 KB copy in four places and a reserve
 that silently assumed a small log were found when the log grew.)
 
+**Who may use the pages: Access.h (the user, 2026-11-28).** Two settings, both off by default: a page
+password (the clock's own Wi-Fi one, or its own - a PBKDF2 hash only) for EVERY page and request, and a
+code shown on the clock's screen for the actions that hand out or replace everything (backup, restore,
+reset, update upload, update key, Excel import, the clock's Wi-Fi password, these settings). **Every route
+is registered through `WebUI::route(need, ...)` / `WebUI::notFound()`** - check_rules.py stops a build with
+`->on(` / `onNotFound(` / `serveStatic(` anywhere else; uploads are checked per piece (the library hands
+them over before any handler or middleware runs - its middleware would have let a refused upload write).
+A new route: pick its Need (Open = the login page's own requests only). Refusal = 401 + `X-Access:
+login | screen-code`; the pages act on that (index.html's fetch wrapper, update.html, the built-in pages).
+Forgot the password: a screen code turns it off. Logins: a cookie signed with a key in the chip's NVS,
+void when the password changes. Test: web_ui `page_access` (every registered route, both networks, path
+and method tricks, forged cookies, guessing, uploads, recovery, the screen code on the page).
+
 **Saves: room first, events by Excel only (the user, 2026-11-18).** Every request that saves (settings,
 places, events, keys...) asks `refusedForRoom()` (WebUI.cpp) first: no room -> 507 "Not saved: the
 clock's storage is full", the page shows it - never "Saved" and lost later. A new saving route: the
 same call. `/api/restore` takes settings only (events in it: refused) - events come in through the
 Excel import alone (row checks, Undo, pictures). Test: resilience `flash_full`, web_ui `limits`.
+**A failed save says why, and is never dropped or written over** (the user, 2026-12-02: "the reason as
+detected, not hard-coded storage full"): FileTools' writers hand back the reason (`String* why`); a save
+someone waits on answers "Not saved: <why>" - a setting asked for on its own is put back
+(`Storage::saveOrPutBack()`); a settings save nobody waits on is retried (CFG_RETRY_FIRST_MS doubling) and
+said in Settings + "Error - see Settings". A settings/events/bin file the clock can't read is moved to
+`/unreadable/` (`FileTools::setAside()`), never written over, and no picture is deleted while one is kept.
+The flash not mounting: tried twice, then erased - logged (`Storage::mountNote()`). Tests: resilience
+`corrupt_files`, `flash_full`, `mount`; web_ui `storage_problems`.
+
+**Every action gets its answer (the user, 2026-12-12).** Before any restart the clock makes (factory reset,
+scheduled restart) requests under way finish and their answers leave (WebUI.cpp `letAnswersLeave()`). The page gives
+up on an action's answer after ACTION_ANSWER_MAX_MS and says so plainly (index.html `sendTimed()` / `unreached()`).
+Work the clock goes on doing after answering (a download, a network move) shows "...ing" until the clock's status
+reports it done or why not (`untilReported()`; calendar: `Calendar::downloadResult()`, Connect:
+`WiFiManager::connectResult()` - ask numbers) - never left at "...ing", never a timer. Every way such work can end
+is tested, each with its reason (the user: not only "...ing" then done). Messages go after MESSAGE_SHOW_MS or a click. web_ui judges where EVERY message stood
+(TOAST_WATCH_JS, at each harvest) - not samples; tests never erase a message (the page counts them, `data-shown`).
+Tests: resilience `reset_during_saves` / `reset_during_settings` (no save left hanging), web_ui event_editor
+(a save with no answer), advanced / calendar_view / wifi ("...ing" to done or to each failure), resilience
+`ntp_blocked_at_start` (no time yet).
 
 **Texts taken in: one list (2026-11-13).** Every text the clock reads - a settings
 change, an event, an import, a backup, its own config.json/events.json (an older
@@ -174,12 +228,21 @@ re-telling the story.
   still takes the first signed package. Firmware is made the one to start only after
   the check (UpdateSignature.h; the simulator checks with Windows' CNG).
   **From the internet (2026-11-14, OnlineUpdate.h):** the clock asks the latest release of
-  the public repo `JewishClock-Updates` (Config.h UPDATE_FEED_REPO - named only there; the manual links it via /api/tunables) daily; a newer version
-  (tag vX.Y.Z > its own) installs at 03:00 when "at night by themselves" is on, or with
+  the public repo (Config.h UPDATE_FEED_REPO - named only there; the manual links it via /api/tunables) daily; a newer version
+  (tag vX.Y.Z > its own) installs at night when "at night by themselves" is on (2026-12-17, the user: at a moment
+  drawn each night around 03:30 the feed is asked once more - its answer installed, else the day's find, else
+  nothing; no second ask; OnlineUpdate.cpp AUTO_INSTALL_*), or with
   Install in Settings - the same Updater, signature and trial. The network part runs on
   Calendar.cpp's one download task (OnlineUpdate::runInTask()). Releases there get the
   .jcupdate as an asset (github_release.py - refused while the firmware still has a
   compiled-in AP password: the public feed must never carry the family's). Test: web_ui `online_update`
+  **One public repository (the user, 2026-12-03):** the feed is the clean copy `JewishClock` itself since
+  2.2.2 - its release page = sources, build kit, simulator, the package, whats-new.txt, the rescue tool.
+  Until 2.2.1 clocks asked the separate `JewishClock-Updates`. The bridge: `github_release.py 2.2.2
+  --bridge` puts 2.2.2 (already asking the clean copy) on the old feed only (+ the private page, the
+  clean tag); the next day 2.3.0, the same content, normally. The old feed is deleted once the clean
+  copy's 2.3.0 package shows a download (only a running 2.2.2 asks there = it stayed); then remove
+  OLD_FEED_REPO (github_release.py) and the old feed from Code.gs FEED_REPOS.
   (a feed stand-in on the PC; config `updateFeed`, not on the page).
   **Only a package completely there** (2026-11-15): the clock takes a release only if published (not
   draft/pre-release), its package GitHub-state "uploaded" with a size, and the download exactly that
@@ -202,8 +265,33 @@ re-telling the story.
   and fails, emailed, if an answer changed - then judge it, refresh, rerun the own-calculations test.
   Both monitors write their problem as an error note (`::error::`), which GitHub's email shows.
   Problems the clock finds by itself ("Error - see Settings" on its screen) each get "OK, seen" in
-  Settings; the line goes when every one is seen or put right.
+  Settings; the line goes when every one is seen or put right. **One place: `include/Problems.h`**
+  (the user's design, 2026-12-06): a module only says present() / happened() / gone(); the record counts
+  occurrences (first, last, each reason), a problem put right unseen stays listed until "OK, seen", and
+  "OK, seen" names the record's tag - one that happened since the page showed it is refused (409).
+  A new problem: a Kind there, never its own seen flag. Tests: web_ui online_update(_download),
+  storage_problems; resilience corrupt_files, flash_full.
   Tested 2026-10-17: good update, crash at startup, no Wi-Fi - all correct.
+  **Update emails** (2.3.0, 2026-11-28, `include/UpdateMail.h`): the owner is emailed when an update
+  stayed (its What's new: read by the script from the feed release's `whats-new.txt`, which
+  github_release.py makes from the tag's Data/whats_new.html - never sent by the clock, 2026-11-28)
+  or went back. Sent by a Google Apps Script in the jewishclock.updates Gmail account
+  (`utils/mail_script/Code.gs`, Config.h UPDATE_MAIL_URL; redeploy = Manage deployments > pencil >
+  New version - the address stays). Each clock registers itself (address + emailed code; its id random
+  and secret, in the chip's NVS - `UpdateMail::clockId()`, kept by a factory reset, never in a backup;
+  links carry neither id nor key) - no lists. Code emails carry "Never email this address again"
+  (blocks the mailbox, with Undo); the script's daily trigger (`daily()`, made by `authorize()`) emails
+  the owner of a clock silent 3 days, again when back, warns a week before 90 days, then ends it. The failure email is sent by the version the clock went back to: only
+  from 2.3.0 on. Test clocks never reach the real script (`sim_ports.NO_MAIL`); tests use
+  `sim/mail_stand_in.py` (the script's protocol and limits, read from Code.gs). The family's address
+  is only ever typed on their clock - never in a file that ships.
+  2026-11-28 (the user): the clock asks daily whether its emails still go out ("status"); stopped by an
+  email's link (a page with a button - scanners open links) = said in Settings + "Error - see Settings";
+  every stop is emailed to the address; requests carry the clock's name; the service is believed only
+  with Google's roots (`include/GoogleRoots.h`, valid to 2036). Script functions a page could call end
+  in "_" (google.script.run reaches every other top-level one). Every server's "wait" gets a margin:
+  `NetHealth::waitUntilMs()`. Two clocks may not share a name (their own Wi-Fi's):
+  `WiFiManager::nameProblem()` / `nameTwin()`.
 - Library versions in `pioarduino.ini` are exact on purpose; upgrade one
   deliberately and test it on the clock, never via a `^` range. After adding,
   removing or upgrading a library (or the framework, font, an online service):
@@ -222,14 +310,16 @@ re-telling the story.
   and builds with `PLATFORMIO_OFFLINE=1`. Steps: BUILD-KIT-<version>.txt.
 - **Which version's data a version reads** (2026-11-15, `include/VersionRule.h` - one rule for
   updates, backup restores and Excel imports): its own major's (not newer) and the previous
-  major's. Every Excel export names its version (a workbook defined name). Files without one
-  (before 2026-11-15) are read while `ACCEPT_UNSTAMPED` - **at the second release after the first
-  one that stamps, remove the flag and all code reading unstamped files** (the user, 2026-11-15;
-  2026-11-19: removed, not set false - no dead switch kept).
+  major's. Every Excel export names its version (a workbook defined name); JSON backups always did.
+  Files without one (Excel before 2.2.0) are refused since 2.2.2 (the user, 2026-11-15: at the second
+  release after the first that stamps; the switch and its code removed 2026-12-03, none kept). Tests
+  that post an import name the clock's version, as the page does (`api_post()` in web_ui/resilience).
 - **Debug by itself around updates** (2026-11-15, the A -> B -> C phone test): LogLevel.h
   `Logging::Focus` + `Updater::debugFocus()` - the log at DEBUG while checking the feed,
   downloading, receiving a package and on trial; the setting untouched. **Remove after C
-  installed itself from B** (the user: only for that test).
+  installed itself from B** (the user: only for that test). 2026-11-27: the family's clock went
+  2.2.0 -> 2.2.1 from the feed, but by Install now - the user: keep it until a proper
+  spontaneous night install has happened (check their log/status at a later visit or recording).
 - **Every release gets its clean equivalent** (the user, 2026-11-09: part of a
   tagged release, always): `python utils/clean/snapshot.py --ref v<a.b.c>
   --commit MSGFILE --tag v<a.b.c>` - exactly the tag's files, scrubbed, committed
@@ -268,6 +358,33 @@ re-telling the story.
   version) and commit; for a release `stamp_docs.py 2.1.0` before the tag. The printed start guide gets the
   clock's Wi-Fi password only at print time (`start.html?ap=..&pw=..`, a
   local PDF) - never in the file, which goes to GitHub.
+- **USB rescue tool** (2026-12-03, `utils/rescue/`): for when the clock's page can't be reached - one
+  .exe for the family's laptop reads the clock over USB, read-only (esptool), keeps the raw data partition
+  and every file (unreadable/ too), finds the running version (otadata + the firmware's `JCVER=` marker)
+  and makes the Excel backup by running that version's simulator (offline: world "blocked" http, time from
+  the PC via sim/time_relay.py) on a copy of the files - the page's own export, no second xlsx writer. One
+  tool, several versions (the user: a backup newer than the clock is refused, so the matching version):
+  every release of the newest major after 2.2.1 (2.2.1 and older: not covered); an older major's clock
+  uses its own release's tool. **Every release after 2.2.1:** at the tag `python sim/build_clock.py --rescue`
+  (no sim_secrets.inc, no debug info, stripped, source folders mapped to short names), then
+  `python utils/rescue/make_rescue_tool.py` (`--work`: the work build too, before such a release exists).
+  **No full path and no user name in anything it carries** (the user, 2026-12-03 - "any user on any
+  computer"): `leaks()` there refuses this PC's names (asked from the PC: user name, home, project, C:/pio3,
+  Zig) in every packed file, and any full path in our own code; the simulator names no folder of one PC
+  (`JC_VERSIONS`, set by local_dirs.py, else next to the program). The update feed's account name is the one
+  allowed text. Test: `sim/test_usb_rescue.py` (display group); the USB read itself needs a clock on the
+  cable - untested.
+- **Frozen Excel files** (2026-12-03, the user: next to the clock exporting and importing its own file, "a
+  frozen excel we know"): `sim/frozen/excel-<v>.xlsx` + `.json` - an export made by that release's simulator
+  from made-up data (a place of its own: without one the clock looks up THIS PC's place - the first file had
+  it), and what that clock held. Drill `frozen_excel` imports each through today's page (Import both) and
+  compares every setting of its sheet, event and picture (pixels - `bmp_pixels_hash()`; ids are new on import,
+  own icons drawn again); one today's version may not read: refused with the reason. A setting that rightly
+  differs: `FROZEN_MAY_DIFFER` in resilience.py, with why. **Every release:** `python sim/make_frozen_excel.py
+  <v>` at that release, from its own build (once - never remade), `utils/clean/check.py` on it, judged hits
+  `--allow-line` ("FILE > PART" for a line inside the .xlsx). **Only what we need, no growing chain** (the user,
+  2026-12-03): the family's version's file (their real exports are made by it) and the newest release's - at most
+  two; one that is neither is offered for removal at the release (never deleted unasked).
 - **Before handing over a version:** `utils/ap_tests.py` (over the clock's own
   Wi-Fi: page, settings import, update install, then factory reset + restore
   from the exported Excel file on the setup page, compared with the start).
@@ -296,7 +413,8 @@ re-telling the story.
   (`git tag v2.0.1`); a build of exactly that tag with the firmware sources
   committed is called just "2.0.1" - what the family sees. Anything else is
   e.g. "2.0.1-3-g1a2b3c4" (3 commits later, at that commit), "-dirty" with
-  uncommitted firmware changes (Data/config.json/events.json don't count).
+  uncommitted firmware changes or new files not yet added (Data/config.json/events.json don't count;
+  the rule: `scripts/version_rule.py`, shared by the firmware and simulator builds - 2026-12-13).
   Tags: v1.2.0 (= `pre-64bit`), v2.0.0 (start of 2.0, 2026-10-18).
   v2.1.0 = the version handed over with the clock (2026-11-06; earlier
   v2.1.0/v2.1.1 tags were removed and their work folded into it - the user
@@ -325,7 +443,7 @@ re-telling the story.
 The clock left for the parents on 2026-11-06 - from then on every fix and
 feature is tested on the full simulator: the clock's whole program (all of
 `src/`, unchanged) on PC stand-ins for the hardware only, real NTP, real
-downloads, web on 127.0.0.1:8080 (home) / 8081 (its own Wi-Fi), updates
+downloads, web on its own ports per kind of clock (`sim/sim_ports.py`), updates
 across versions with trial and rollback. **Before every release, all of it in
 one go: `python sim/run_all_tests.py --from <the family's version>`** - after the
 builds, four groups (names: the user, 2026-11-11):
@@ -348,6 +466,15 @@ builds, four groups (names: the user, 2026-11-11):
 **Real-clock tools stay** for the laptop at the parents' (USB or the clock's Wi-Fi):
 `utils/ap_tests.py` (the four trips), `sim/moments.py`, `sim/record_clock_web.py`,
 `sim/measure_boot.py`. See `sim/README.md`.
+**Quick timers in the test loops** (the user, 2026-12-03): `sim/quick_build.py [--variant words|numbers]` - a
+whole copy of the project (C:/pio3/jc_clean/quick/tree) with 14 shared timers shortened (the list, with why each value,
+is in it; never the outside services' politeness), its own firmware, simulators and version name `<v>-quick`
+(old versions' programs look the new one up by the name in its firmware - sharing a name with the normal build,
+the last built ran for both). A pass on it: env JC_VERSION / JC_SIM_BUILD / JC_FIRMWARE_BUILD / JC_CODE_TREE (it
+prints them; a test's own build then builds that copy - build_clock.py hands over). The screen simulator keeps the
+real timers. The night loop (C:/pio3/jc_clean/night_loop.py) runs 4 passes on it (2026-12-11, the user: normal plain; words+numbers as
+one build, `quick_build.py --variant both`, starting at the uptime it carried least; the other two uptimes), and a few real-timer tests (its
+REAL) beside them from the normal build on ports +30000. A release's full run stays on the real timers.
 **Fast, and any part alone** (the user, 2026-11-11: no step repeated where a shared
 start can branch; nothing locked inside a big script). The four groups run side by
 side, each with its own clocks and ports (jcsim at below-normal priority so the
@@ -381,7 +508,9 @@ outside the project": they can't be made again without the clock).
 a release's build) with their synced data, on 127.0.0.1:8070 - reproduce their
 complaints there, after loading their latest Excel export into it
 (`sim/seed_from_export.py <file.xlsx>`: imported through their version's page,
-read back, checked row by row; 2026-11-09); `dev` = the working build and `Data/`, on 8080 (each start =
+read back, checked row by row; 2026-11-09); `dev` = the working build and `Data/`, on port 80: http://localhost, and from any
+device on the home network this PC's address (2026-12-12, the user; `--work-clock` - port 80 is refused to
+every other clock, so no test can reach it; Windows asks once to allow it on private networks) (each start =
 a USB flash: its own copy of the build and the page files, its data kept).
 Independent: an event made on one is not on the other. Each clock's window
 title says which one it is and its version ("Released v2.1.1", "Work v...",
@@ -395,6 +524,12 @@ laptop is held by IIS (W3SVC, never used) until `sim/hotspot_admin_setup.ps1 -St
 start_clock.py opens each in a classic console window (`conhost.exe`), not a
 Windows Terminal tab - tabs cut the title short; that one window outlives the
 clock's restarts, and the supervisor's lines show there, not in run.log.
+
+**A stand-in keeps every promise the real thing makes** (2026-11-30): the PSRAM stand-in failed a SHRINKING
+realloc, which ESP-IDF never does and ArduinoJson relies on - the simulated clock crashed where the real one
+can't. `sim/test_psram_stand_in.py` checks those promises; `sim/test_fs_stand_in.py` the flash stand-in's
+(sim/sim_fs.cpp, 2026-12-02: an append's position read 0 until its first write, so a full flash still grew). Every simulator crash prints its stack (function,
+file:line, thread - `sim_win.cpp` simCrashReport(); the .pdb next to the build).
 
 **A program the simulator starts (curl) goes through `simRun()`** (sim/sim_win.cpp, 2026-11-15),
 never `system()`: that hands the child every file the clock has open, and while a download
@@ -435,6 +570,31 @@ streams, web-ui 4 lanes, online_update split in three); the floor is resilience'
 update trial. A new screen check: through these helpers, never a watch of real rounds.
 Fixed pauses hidden in helpers count too (`data_button()`): the check after it waits.
 
+**Tests act like a person, as early as one could** (stage 3, 2026-12-03): index.html starts with
+`#topbar`/`#shell` inert and `<html data-ready="booting">`; `setPageState()` makes it `1` once settings,
+events and status are in (`error` while the clock doesn't answer, asked again; `reloading` while a restart is
+followed or the page reloads itself). web_ui.py `install_gate()`: every Playwright action waits for `1` (a page
+without the mark: taken as is), then has ACTION_MS - one limit for all, the default timeout; a failure is
+a page to make faster/clearer, not a limit to raise. 2026-12-04 (the user): the limit 2 s, the goal GOAL_MS 1 s -
+a wait between them passes but is reported with the page's slowest requests (SLOW, slow.json, "over the goal"
+in the waits report) until its cause is found and fixed; then back to 1 s. One named exception, from the data: a lane's browser in its
+first COLD_S = 60 s (5-6 browsers and clocks starting at once) gets COLD_MS = 5 s, its waits reported as "cold".
+A click that opens a page: its load, then ready(). An item of a list (a picture, an event, a network) is picked
+by what it is (a `data-` mark with its id), never by its place counted from a list the test fetched itself - the
+clock's lists need not keep an order (2026-12-05: the picture library's, an unordered map). Every wait is recorded where the test made it and
+reported per run ("waits": count, typical, longest, places nearest the limit - `waits.json`). No calling the
+page's functions to act (`editEvent()`, `loadConfig()`...): the search box, a reload, the button. The
+simulator triggers only what the clock itself could (`NTPManager::forceSync()` exists only under JC_FULL_SIM).
+**Waiting in tests - wait for what the step depends on, by its own sign** (the user, 2026-12-06: most loop
+failures were "did this too soon / that happened before the other"). Four kinds, one helper each:
+the page has finished what the last action started - every gated action waits for the page's own requests to be
+answered and acted on, and a live save waiting its turn (web_ui.py ACTIVITY_JS, `page_settled()`, `opened()` for a
+dialog; the page itself unchanged; an overlap on purpose: `with during_request():`); the clock has finished -
+its file written (`saved_config()`), its value settled (`steady()`), its restart counted (`starts()`), never a
+pause; "today/now" is the clock's (`clock_today()`); an overlap made on purpose checks it happened. `check_rules.py`
+stops a build on a pause of 0.5 s or more or the PC's date in web_ui.py / resilience.py unless the line says why
+(`pause-ok:` / `pc-time-ok:`) - the safety net; write them right first. No tests of rare moments (a power cut right
+after a click): only stuck, deadlocked, not starting or critical (the user, 2026-12-06).
 **Waiting in tests** (2026-11-15): never a fixed pause before a check - `wait(cond)` until it
 holds (a fixed 1 s before the event editor's date conversion failed under a full run's load);
 "must not change" = `stays(cond, T)` (web_ui.py, resilience.py): watched the whole time, fails at
@@ -446,6 +606,35 @@ is the clock's own.
 **Test clocks never ask the real update feed** (2026-11-16): each clock asks 3 min after its
 start, a full run starts dozens - eight runs used up GitHub's 60 an hour. `sim_ports.no_real_feed()`
 on every test clock's flash; only web_ui's "real update feed" check asks GitHub.
+**Test clocks ask a Hebcal stand-in** (2026-12-10, `sim/hebcal_stand_in.py`, started with the time relay):
+each question asked of Hebcal once, the answer kept 30 days (C:/pio3/jc_clean/hebcal_cache, every real ask in its
+asks.log), refusals handed over as they came. Drills that block Hebcal still do (world "blocked" comes first).
+**The clock says when its calendar is late** (2026-12-10, Problems "calendar", Calendar.cpp checkCalendarAge):
+downloads failing for CALENDAR_LATE_WARN_DAYS (7 - the user: Hebcal's people may keep Shabbat + a holiday;
+a guard should sound only in a really bad case) -> Settings + "Error - see Settings", with the cause: no
+Wi-Fi, no internet (NetHealth), or Hebcal itself. Drill: resilience `calendar_late`.
+**Run logs are archived, not lost** (2026-12-10, run_all_tests.py prune_old_runs): a run folder removed
+leaves its log-like files in C:/pio3/jc_clean/archive/<kind>/<day>.zip, kept 90 days - investigate every
+failure's runs, not only the last.
+**The PC's freezes** (2026-12-10/11, 2026-12-14): Windows' shadow-copy snapshots - its own at 02:00, the backup's,
+System Restore's and Windows Update's, at many hours (22:09, 23:11, 00:15, 02:10, 03:05, 03:15, 03:52, 04:32 seen) -
+hold every disk write 10-40 s, now and then the whole program. Found by the freeze itself, never by the hour (until
+2026-12-14 two windows of the hour, read from the SIMULATED clock's time: a clock without the time was "02:00 in 1970",
+its watchdog off for 6 min; a 23:11 restore point restarted drill clocks): sim_clock_main.cpp's probe writes a byte as the
+flash stand-in does every 250 ms - one taking 1 s+ = writes held, logged "[sim] the PC held disk writes for N ms (until
+HH:MM:SS, PC time)" - and the watchdog's own sleep running 3 s late = the program stopped; only that time is left out of
+the watchdog's count. A night-loop pass that failed with such a freeze (5 s+) in a failed group's clock is run again,
+"not counted"; every failed pass also lists what Windows recorded meanwhile (snapshots, Wi-Fi drops - night_loop.py
+pc_events()). The PC's Wi-Fi drops every Sunday at 04:00 (the router): test clocks need none of the PC's internet.
+**Test clocks' names: a stand-in** (2026-12-14, `sim/name_stand_in.py`, with the time relay): a time server's name
+looked up once with the PC's resolver and kept 30 days (C:/pio3/jc_clean/name_cache); a failed lookup never kept; *.invalid
+never resolves (RFC 6761). Before, the 04:00 Wi-Fi drop cost every test clock its time servers.
+**A restart in a test** (2026-12-14, the user): `sim/restart_watch.py` follow_restart() - the clock's NEW start
+answering (its run.log start lines; never "stopped answering" alone - a frozen clock does that too), sampled every
+0.1 s; over RESTART_EXPECTED_S marked "SLOW RESTART" (reported, the test goes on), not back within RESTART_WATCH_S
+failed. A wait the next steps depend on: `must()` (said as a failed check when not reached - never a silent
+timeout the next click then fails on).
+`set_world(...)` in resilience.py changes the world AS IT IS NOW - turning something back means saying so.
 **Every web_ui section starts on the clock as it was** (2026-11-16): the runner waits for today's
 downloaded calendar (`calendar_settled()`: Daf Yomi in `/api/calendar`), measures settings and
 events before and after each section and puts back what it left (`put_back()`; "NOT PUT BACK" in
@@ -483,6 +672,36 @@ the compiler can't check - today: no `millis()`/`micros()` outside Uptime.h.
 **Every fix: the same mistake everywhere, through one helper** (the user,
 2026-11-14). A bug fixed at one spot is not done: find every place with the same
 pattern, fix them all through one shared function, list the places in the commit.
+
+**Every change: aligned everywhere in the same step** (the user, 2026-12-14). A change of behavior, value, file or
+text is not done until every part that depends on it agrees: the clock's modules, the page, the stand-ins, every
+test and drill that assumed the old behavior, the runners and the night loop, the build variants (quick, nudged,
+scrambled, check_rules), the logs and what reads them, the docs. Write down old assumption -> new, sweep for both,
+list the sweep in the commit. (A loop found update_emails still assuming "a restart ends the wait" the day the
+waits were made to survive restarts.)
+
+**Decide by the real marker, never a stand-in for it** (the user, 2026-12-13, after the Wi-Fi join was judged by
+an event's age: "one of our major bugs, in the clock and in the tests and drills"). A whole-project audit found ~60
+cases of nine kinds; each has its rule - in the clock, the pages, tests, drills and tools alike:
+1. A result says what it answers: an ask number, a sequence, the identity it was made for (network, place,
+   owner, version) stored WITH it and compared before use (Calendar's place stamp, the Wi-Fi report's seq + name,
+   place search `ask`, `uploadEndedEarly(owner, &busy)`). A request flag is cleared only by an answer to that ask
+   or a later one.
+2. A check after an action must not be true already before it (tests: prove the "before" state first, else the
+   check proves nothing - resilience light / low_memory do).
+3. "Nothing heard" is not "fine": a failed scan, an empty answer, a missing file - "could not check", said so
+   (nameProblem `g_heardOk`); a probe with a defined answer takes only that answer (generate_204 -> 204).
+4. Never decide by wording: a code, flag or enum next to the text (checkReply `stray`, the update's `busy`);
+   texts are for people. The page acts on status codes (apiSend()), never on 'OK' or a message's words.
+5. Time, file dates, positions or uptime do not stand in for the thing (a reply's age is not whose reply it is;
+   a PC-time window is not "this failure was the freeze").
+6. One decision, one place - two copies drift (a stand-in's own copy of a clock rule, a test's copy of a limit).
+7. A fix spreads to every module with the same need, through one helper (Restart.h `writeBeforeRestart()` for
+   every write waiting for a still screen).
+8. A stand-in keeps the real thing's timing and failures (a Hebcal stand-in answering instantly hides races).
+9. "Worked once" is not "still working": a failure for a passing reason is tried again (pictures), a faulty
+   sensor's state is left when it works again (AmbientLight::fault()); cause stored with the failure, not read
+   from the state later (Calendar `s_fetchCause`).
 
 ## Gotchas
 
@@ -565,6 +784,18 @@ fails (downloads, lookups) uses `DiagnosticLog::Streak` instead (2026-10-24):
 one line when it starts failing, one when it works again - a line per retry
 filled the log. The log starts right after the filesystem mounts (main.cpp),
 so failures loading settings/events are in it.
+
+**Every failure in the log, with what/why/how (the user, 2026-12-01: "no 'I wish the log had...'").**
+Helpers, all in `src/LogTools.cpp` (clock and both simulators): `Streak` (one line when a retried thing
+starts failing, one when its reason changes - at most hourly - and "works again after N in T"),
+`recordOnce(key, ...)` (stays wrong, met again and again: a picture, a time zone), `recordLimited(key,
+gap, ...)` (floods: "+N like it in T"), `duration()`. Every web refusal: `WebUI::refuse()` (logs
+code, route, client, reason - limited per route; check_rules.py stops a build on a bare `send(4xx/5xx`,
+a hand-built one is marked `REFUSAL_LOGGED`). Every restart says why (`Restart::now(why)`); every start's
+BOOT line names the reset and the step running before it (BootNotes, RTC memory). Downloads: their reason
+from `NetHealth::describeFailure()` / `describeAnswer()`. A line longer than LINE_MAX_BYTES is cut ("~")
+- split it in two rather than lose the end. The page's JavaScript errors go to the log too (index.html,
+first script). A new failure path: one of these, with the numbers that explain it.
 
 **Log timestamps must never take a lock** (2026-10-16). `record()` used to
 get its time from `NTPManager::getDateTime()`, which takes NTPLock - and
@@ -658,6 +889,11 @@ rule). Local time is `localtime_r()` - never `t - mktime(gmtime(t))`, which is
 an hour off for hours around each summer-time switch (was in
 `getLocalEpoch()` until 2026-10-24; caught by testing four cities at their
 switch moments with the debug time).
+**City customs follow where the clock is** (the user, 2026-12-12: "all things"): Jerusalem 40 min + Shushan Purim,
+Haifa / Zikhron Yaakov 30 - inside the municipal boundary (include/LocalCustomsAreas.h, made by
+utils/make_custom_areas.py from OSM), for a place set, approved or only looked up alike. One rule,
+`LocalCustoms::cityOf()` - the clock and jcsim's stand-in both ask it (the stand-in's own copy once drifted).
+Test: `sim/test_local_customs.py` (against Hebcal's own times for the same spot).
 
 ### The clock runs for years: uptime is 64-bit (2026-11-14)
 Nothing may go wrong because the clock has been up N days, for any N up to 1000
@@ -708,15 +944,34 @@ follows a confirmed earlier time). A first opinion on a jump counts 4 x SAME_SER
 (CONFIRM_MAX_AGE_MS); two that disagree = a failed ask, again in 64 s doubling - not the regular
 interval (2026-11-21, found by a numbers run under load). The regular question: every 5.5-6 h,
 drawn anew after each sync (SYNC_JITTER_MS - the NTP Pool: "at random times").
+**A packet's time is taken where it happens** (2026-11-30, NTPManager.cpp `StampedUdp`): lwIP's raw UDP -
+a reply stamped by lwIP's task on arrival (udp_recv callback), a question just before it leaves. With
+WiFiUDP the main loop's reading time counted as travel time: a busy pass (flash write ~300 ms) set the
+clock half that late and let a forged "held" time through (resilience ntp, once the simulator took the
+chip's durations). A reply arriving after REPLY_TIMEOUT_MS is late by its own arrival. Stand-in:
+sim/sim_net.cpp (a thread per pcb hands packets over as they arrive). A new measured network time: the same.
 **Politeness, from the sources, not guesses** (2026-11-21, the user: "read the reply and act upon it,
 always, everywhere"): never the same server within SAME_SERVER_MIN_MS = 60 s (RFC 4330 s5; s10's 15 s
 is the bare floor; Cloudflare/Google state none) - a forced sync waits too. A kiss-o'-death RATE = the
 longer of 5 min (doubling while repeated) and the kiss's own poll field, at most 2 h (RFC 5905 s7.4,
-RFC 8633, the reference implementation); DENY/RSTR = never again until it leaves the list or a restart
-(duration: an open question to the user); others = an unusable reply. A server's name looked up again
+RFC 8633, the reference implementation); DENY/RSTR = KOD_DENY_WAIT_MS (7 days, then one question; until it
+leaves the list - 2026-12-14); others = an unusable reply. A server's name looked up again
 at most hourly after trouble, else daily (NTP Pool), each server's address kept by its slot.
+**Every server's wait survives a restart** (2026-12-14, the user: "yes"; `include/ServerWaits.h`, `/server_waits.json`):
+a host's Retry-After / X-Ttl (Calendar), the feed's, the mail service's, a RATE or DENY kiss - one place, keyed by
+host or server name; before the first sync the time left counts from the start. A server taken off the list loses its
+waits ("remove and re-add" clears a refusal). Drills: ntp_rests (RATE across a restart, re-add), ip_api_hold.
+**The internet check asks by address first** (2026-12-14, the user: "I don't like the probably" - check where the
+problem is): ping (lwIP raw ICMP, `NetProbe.cpp`) to Config.h INTERNET_PING_ADDRESSES; none answers -> the web check
+(generate_204), and that one answering = "this network answers no ping" (logged; ping again after a day or on another
+network). With the internet there, the names: NAME_CHECK_NAMES asked of lwIP's name service (an answer from its cache
+decides nothing) -> `NetHealth::namesDown()`. Names down: no time server blamed, each asked at the address that last
+gave good time (`ntp_trouble.json` "addresses"; usable unsynced, else 30 days), such an address silent = forgotten;
+downloads' cause "the name service". Simulator world: blocked "dns" (lookups fail after 7 s, downloads by name fail),
+"ping" (no echo); drills' servers by name: `127-0-0-5.ntp.test` (sim/name_stand_in.py). Drills: names_down,
+ping_blocked, calendar_late.
 **A silent server: the internet checked first, at once** (the user's design, 2026-11-21): nothing else
-asked meanwhile; `include/NetHealth.h` checkNow() - one small request to CONNECTIVITY_CHECK_URL, or any
+asked meanwhile; `include/NetHealth.h` checkNow() - the check above (ping, else the web check), or any
 server's answer since the silence. Internet there -> that server's fault; none -> nobody's, watched
 (a check at most every PROBE_MIN_GAP_MS), and when it answers the time is asked at once "as if nothing
 happened". Same for a name without an address. **"Not recommended"** (troubleWith()): a server that
@@ -726,6 +981,11 @@ after a failure (one merely asked within the minute is waited for) - and the nex
 Once a day (20-28 h, random) it gets one question; TROUBLE_GOOD_DAYS good answers on separate days clear
 it, a failure starts the count again. Kept by name in `/ntp_trouble.json` (isClockDataPath, written on a
 still screen), `/api/status` "ntpTrouble", shown under its box in Settings > Advanced.
+**A test compares the clock's time with the PC's at ONE instant** (2026-11-30): `/state` `utcMs` and
+`pcUtcUs` are read side by side by the simulator (sim_win.cpp simPcUtcMs). Reading the PC's time around the
+request put the clock up to 28 ms ahead: /state waits for the main loop's pass (the clock lock) before it
+reads. The PC's time in Python: `sim/pc_time.py` - Python 3.10's time.time() moves in 15.6 ms ticks on Windows.
+A number past ~9 digits leaves ArduinoJson as a whole number, never a double (it keeps ~9 digits).
 **Test clocks never ask the real servers** (that night's "outages" were the test runs themselves: dozens
 of clocks from the home address got rate-limited by a pool server - "RATE" kisses, silent drops):
 `sim/time_relay.py` answers them with the PC's time (JC_NTP_RELAY, started by run_all_tests /
@@ -798,6 +1058,12 @@ only a power cut loses them - an "urgent" path was built and reverted
 every one goes through `include/Restart.h` (2026-11-21 - a failed trial's own
 line was lost: the older version it went back to didn't read RTC memory);
 check_rules.py stops a build with a direct `ESP.restart()`. Any new automatic write should use the same check.
+**Each waiting write also says whether it waits** (2026-12-16): `Restart::writeBeforeRestart(write, isWaiting, name)`;
+`/api/status` `writesWaiting` = the modules holding one ("" = a hard reset now loses nothing). Tests wait for "" before
+the reset button (web_ui `restart_clock()`; `writes_can_wait=False` where the flash is full on purpose) - a problem
+put right after its "OK, seen" (its record's removal, waiting for a still screen) was lost by a reset seconds later and
+listed again after the restart (loop 15, the name-twin problem). A new automatic write: registered there with its probe, and its write holds a
+`WritesUnderWay::Writing` from before it clears its flag until the file is on flash (2026-12-17: "" came during the write).
 `/api/status` `screenStill` shows it live; checked 2026-10-30: 18 of 18
 log writes on a still screen.
 **Measure hitches, don't guess** (2026-10-22): `/api/status` has
@@ -818,6 +1084,32 @@ carries out (atomic flag - e.g. `Calendar::clearCacheAndRefresh()` /
 `requestManualGeoSync()`, done in `Calendar::update()` step 1a). Never load
 a file while holding DisplayLock: the screen waits for the whole read
 (`DisplayManager::isImageUsable()` reads first, then locks to store).
+**A file open in one task can't be renamed or removed by the other** (2026-12-04): esp_littlefs
+answers EBUSY (littlefs itself would allow it) - a save's rename over a file /api/status was reading
+failed. Every rename/remove goes through `FileTools::rename()`/`remove()` (wait up to 1 s, logged;
+check_rules.py stops a build with a bare `LittleFS.rename/remove`). The simulator runs web requests
+beside the main loop since then too, and its flash stand-in refuses the same way (sim_fs.cpp openPaths()).
+**What a request keeps across its pieces (an upload) is that request's** (2026-12-04/05): pictures/icons one slot
+per request (WebUI.cpp `Uploads`), updates one owner at a time (`Updater::uploadBegin(owner, ...)` - a second
+one, from the page or the online install on its task, refused 409 "another update..."), saves of one file one
+at a time (FileTools `WriteTurn`) - never a shared static a second request resets. Drills: resilience
+`uploads_at_once`, `updates_at_once`.
+**A lock the screen reads under is never held for a flash write** (2026-12-05): events change only through
+WebUI.cpp `changeEvents()` - under the save turn (EventsLock.h `SaveTurn`: one change at a time, whole length)
+a copy is changed, written, then swapped in under EventsLock. Order: the turn, then EventsLock - never the reverse
+(logged as a bug, the simulator stops). A factory reset holds the turn and closes it until the restart. Drills:
+resilience `event_saves`, `reset_during_saves`.
+**The settings have one lock too** (2026-12-06, `include/SettingsLock.h`): a save measured config.json from the
+live settings and then wrote it from them - a page change in between = "only 2643 of 2631 bytes", the save failed.
+Every change of g_cfg holds a `SettingsLock::Guard` for the assignments only (no flash write, no other module's
+lock inside - their calls go after it); a save and GET /api/config work from `SettingsLock::copy()`; one setting
+saved on its own: `Storage::changeAndSave(cfg, change)`. Order: the settings' save turn, then the lock - a save
+with the lock held is logged as a bug (the simulator stops). A factory reset or restore closes settings saves
+until its restart (a late one wrote the old settings back). Drills: resilience `settings_saves`,
+`reset_during_settings`, `restore_during_settings`.
+**Log lines are format-checked** (2026-12-06): `record()`/`CLOCK_LOGF` carry printf attributes, and both the
+firmware (`build_src_flags` -Werror=format) and the simulators stop on a value that doesn't match its text -
+found a trial line passing 64-bit numbers for %lu and a "(null)" in the log. Cast to the type the text says.
 
 ### Scroll tearing (2026-10-25/26) - settled; read before touching the display link
 A tear line moved through scrolling text: the panel redraws itself from its

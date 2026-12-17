@@ -1,18 +1,43 @@
 #include "ImageLibrary.h"
+#include "Texts.h"
 #include "StringTools.h"
 #include "DiagnosticLog.h"
 #include "Display.h"
 #include "Storage.h"
+#include "FileTools.h"
 #include <LittleFS.h>
 #include <vector>
+#include <mutex>
+#include <algorithm>
+#include "Uptime.h"
 
 // === TUNABLES ===
 // Kept free on top of what a typical update needs to unpack and what the log
 // may still grow (see roomLeft()): a changed icon or two, and the clock's own
 // files growing a little (calendar cache, settings).
 static const size_t IMAGE_SPACE_MARGIN_BYTES = 160 * 1024;
+// The page stores an event's picture first and saves the event after it: until then nothing names the
+// picture, and another tab's save removed it as unused (2026-12-11, a code review). Kept this long.
+static const int64_t UPLOAD_GRACE_MS = 10LL * 60 * 1000;
 
 namespace {
+
+std::mutex s_uploadedLock;
+std::vector<std::pair<String, int64_t>> s_uploaded;   // id, Uptime::ms() stored - under s_uploadedLock
+
+bool inGrace(const String& id) {
+    std::lock_guard<std::mutex> g(s_uploadedLock);
+    int64_t now = Uptime::ms();
+    s_uploaded.erase(std::remove_if(s_uploaded.begin(), s_uploaded.end(),
+                     [&](const std::pair<String, int64_t>& u) { return now - u.second >= UPLOAD_GRACE_MS; }), s_uploaded.end());
+    for (const auto& u : s_uploaded) if (u.first == id) return true;
+    return false;
+}
+void named(const String& id) {   // an event names it: its grace ends (removed with that event as usual)
+    std::lock_guard<std::mutex> g(s_uploadedLock);
+    s_uploaded.erase(std::remove_if(s_uploaded.begin(), s_uploaded.end(),
+                     [&](const std::pair<String, int64_t>& u) { return u.first == id; }), s_uploaded.end());
+}
 
 // What an ordinary update needs room for: it stages only the files that
 // changed (Updater.cpp), normally the pages - the web files directly in "/"
@@ -56,8 +81,7 @@ String idFromCrc(uint32_t crc) {
 }
 
 size_t roomLeft() {
-    size_t total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
-    size_t free = total > used ? total - used : 0;
+    size_t free = FileTools::freeBytes();
     // The log counted at its full size (DiagnosticLog::MAX_FILE_BYTES): a
     // margin that once covered it stopped doing so when the files grew
     // from 32 to 128 KB (2026-11-07) - pictures could have taken room an
@@ -70,9 +94,9 @@ bool hasRoomFor(size_t bytes, String* why) {
     size_t left = roomLeft();
     if (left >= bytes) return true;
     if (why) {
-        *why = "Not enough room on the clock for this picture (" + String((bytes + 1023) / 1024) + " KB; " +
+        *why = Texts::answerNotEnoughRoomForPictureBeforeSize + String((bytes + 1023) / 1024) + Texts::answerKilobytesSeparatorBeforeFree +
                String(left / 1024) +
-               " KB left, keeping room for updates). A shorter animation, or removing pictures no longer needed, makes room.";
+               Texts::answerKilobytesLeftKeepingRoomForUpdatesShorterAnimationHint;
     }
     return false;
 }
@@ -80,7 +104,11 @@ bool hasRoomFor(size_t bytes, String* why) {
 int removeUnused(const EventList& events) {
     // Deleted events keep their pictures while in the recycle bin (restorable).
     EventList deleted;
-    Storage::loadEvents(deleted, FS_DELETED_EVENTS_PATH);
+    bool binRead = Storage::loadEvents(deleted, FS_DELETED_EVENTS_PATH);
+    // An events or bin file that could not be read (now kept aside) may use any picture: none is
+    // "unused" while one is kept (2026-12-02: an unreadable events.json at the start made the list
+    // empty, and every picture was deleted here).
+    if (!binRead || Storage::eventsSetAside()) return 0;
     File dir = LittleFS.open(FS_IMAGE_DIR);
     if (!dir || !dir.isDirectory()) return 0;
     std::vector<String> unused;
@@ -91,15 +119,24 @@ int removeUnused(const EventList& events) {
         bool used = false;
         for (const auto& ev : events) if (id.length() && (id == ev.image || id == ev.iconImage)) { used = true; break; }
         for (const auto& ev : deleted) if (!used && id.length() && (id == ev.image || id == ev.iconImage)) { used = true; break; }
-        if (!used) unused.push_back(String(FS_IMAGE_DIR "/") + name);
+        if (used) named(id);   // an event has it now: no grace any more
+        else if (!(id.length() && inGrace(id))) unused.push_back(String(FS_IMAGE_DIR "/") + name);
     }
     dir.close();
+    int removed = 0;
     for (const String& p : unused) {
-        LittleFS.remove(p);
+        if (!FileTools::remove(p)) continue;   // not removed (logged by it): kept, and still shown
         DisplayManager::forgetImage(p.c_str());
+        removed++;
     }
-    if (!unused.empty()) DiagnosticLog::record("Images", "removed %d picture(s) no event uses", (int)unused.size());
-    return (int)unused.size();
+    if (removed) DiagnosticLog::record("Images", Texts::logRemovedPicturesNoEventUses, removed);
+    return removed;
+}
+
+void uploaded(const String& id) {
+    std::lock_guard<std::mutex> g(s_uploadedLock);
+    for (auto& u : s_uploaded) if (u.first == id) { u.second = Uptime::ms(); return; }
+    s_uploaded.push_back({id, Uptime::ms()});
 }
 
 }  // namespace ImageLibrary

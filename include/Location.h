@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "Config.h"
+#include "LocalCustoms.h"
 
 // Where the clock is: the place of the Wi-Fi network it's on (2026-10-24).
 // Each known network has its own Place (AppConfig::places, Config.h). Joining
@@ -21,7 +22,7 @@ namespace Location {
     // (Calendar's fetch result handling). False = unusable answer.
     // asked: userSets(slot) when the lookup was asked for - a place the user set or confirmed since
     // wins (the result is dropped, said in the log; true: not a failure to retry).
-    bool applyLookup(AppConfig& cfg, int slot, const String& payload, uint32_t asked);
+    bool applyLookup(AppConfig& cfg, int slot, const String& payload, uint32_t asked, String* why = nullptr);   // why: on false, why
     // How often the user has set or confirmed network `slot`'s place this boot (a lookup asked
     // before that must not overrule it - 2026-11-20, found by web_ui wifi under load).
     uint32_t userSets(int slot);
@@ -34,6 +35,11 @@ namespace Location {
     // done by loop()). A new network there gets its own lookup.
     void forgetPlace(int slot);
 
+    // The city whose customs hold where the clock is (LocalCustoms.h), or nullptr - however the place came: set,
+    // approved or only looked up (the user, 2026-12-12: "a clock's location is where it is - all things"). Main loop
+    // (the active place is the main loop's). Every local custom asks here, nowhere else.
+    const LocalCustoms::City* localCustoms(const AppConfig& cfg);
+
     // The POSIX rule for an IANA zone name, from FS_TZ_TABLE; "" if not in it.
     // Reads a small file - fine on any task, not per frame.
     String posixFor(const char* tzid);
@@ -45,10 +51,10 @@ namespace Location {
     // The clock searches, not the browser: at the parents' the laptop is on
     // the clock's own Wi-Fi, without internet. Free geocoding service
     // (open-meteo), via Calendar's background fetch.
-    void   requestSearch(const String& query);    // web task
-    String searchStatus();                        // web task: {"state":"idle|waiting|done|error", "results":[...]}
+    uint32_t requestSearch(const String& query);  // web task: the search's ask number
+    String searchStatus();                        // web task: {"ask":n, "state":"idle|waiting|done|error", "results":[...]} - of search n
     bool   searchToStart(String& query);          // main loop (Calendar::update): a search is waiting
     void   searchStarted();
-    void   searchDone(int httpCode, const String& payload);
+    bool   searchDone(int httpCode, const String& payload, String* why = nullptr);   // false = failed (why: the reason, logged by the caller)
     String searchUrl(const String& query);
 }

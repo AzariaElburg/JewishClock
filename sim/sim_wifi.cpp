@@ -12,8 +12,10 @@
 // "blocked": ["ntp", "hebcal.com", ...] (2026-11-09) - internet services out of
 // reach while the network itself works: "ntp" = NTP's packets get no answer (a
 // router blocking port 123, the servers gone); "ntp:NAME" = only that time
-// server's (2026-11-13, sim_net.cpp); anything else = downloads whose address
-// contains it fail (the service down).
+// server's (2026-11-13, sim_net.cpp); "dns" = the network's name service doesn't
+// answer (every name lookup fails, and every download by name); "ping" = no
+// ping is answered (2026-12-14, both sim_net.cpp); anything else = downloads
+// whose address contains it fail (the service down).
 // =============================================================================
 
 #include <WiFi.h>
@@ -21,6 +23,7 @@
 #include <ArduinoJson.h>
 #include <deque>
 #include <cstring>
+#include <cstdio>
 #include <vector>
 #include <string>
 #include <fstream>
@@ -62,9 +65,18 @@ void parseBssid(const std::string& s, uint8_t out[6]) {
     for (int i = 0; i < 6; i++) out[i] = (uint8_t)v[i];
 }
 
+// The event's network name (and its signal, when one was heard) - as ESP-IDF fills them in
+void fillDisconnected(WiFiEventInfo_t& info, const std::string& ssid, int rssi) {
+    size_t n = ssid.size() < 32 ? ssid.size() : 32;
+    memcpy(info.wifi_sta_disconnected.ssid, ssid.data(), n);
+    info.wifi_sta_disconnected.ssid_len = (uint8_t)n;
+    info.wifi_sta_disconnected.rssi = (int8_t)rssi;
+}
+
 void dropConnection(uint8_t reason) {
     if (g_status == WL_CONNECTED || g_joined >= 0) {
         WiFiEventInfo_t info{}; info.wifi_sta_disconnected.reason = reason;
+        if (g_joined >= 0) fillDisconnected(info, g_world[g_joined].ssid, g_world[g_joined].rssi);
         queue(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, info, millis());
     }
     g_joined = -1; g_ipUp = false;
@@ -73,17 +85,19 @@ void dropConnection(uint8_t reason) {
 
 void decideConnect() {
     g_connecting = false;
-    int best = -1, nameSeen = 0;
+    int best = -1, nameSeen = 0, heardRssi = 0;
     for (size_t i = 0; i < g_world.size(); i++) {
         const Ap& a = g_world[i];
         if (!a.up || a.ssid != g_wantSsid) continue;
         nameSeen++;
+        if (!heardRssi || a.rssi > heardRssi) heardRssi = a.rssi;
         if (a.password != g_wantPass) continue;
         if (best < 0 || a.rssi > g_world[best].rssi) best = (int)i;   // WIFI_CONNECT_AP_BY_SIGNAL
     }
     WiFiEventInfo_t info{};
     if (best < 0) {
         info.wifi_sta_disconnected.reason = nameSeen ? 202 : 201;   // AUTH_FAIL / NO_AP_FOUND
+        fillDisconnected(info, g_wantSsid, heardRssi);
         g_status = nameSeen ? WL_CONNECT_FAILED : WL_NO_SSID_AVAIL;
         queue(ARDUINO_EVENT_WIFI_STA_DISCONNECTED, info, millis());
         return;
@@ -92,6 +106,11 @@ void decideConnect() {
     const Ap& a = g_world[best];
     parseBssid(a.bssid, info.wifi_sta_connected.bssid);
     info.wifi_sta_connected.channel = (uint8_t)a.channel;
+    {   // ESP-IDF names the network joined in its "connected" event, as in "disconnected" (fillDisconnected)
+        size_t n = a.ssid.size() < 32 ? a.ssid.size() : 32;
+        memcpy(info.wifi_sta_connected.ssid, a.ssid.data(), n);
+        info.wifi_sta_connected.ssid_len = (uint8_t)n;
+    }
     queue(ARDUINO_EVENT_WIFI_STA_CONNECTED, info, millis());
     if (!a.dhcp) return;   // associated, but no address comes
     WiFiEventInfo_t ipInfo{};
@@ -168,7 +187,9 @@ void Sim::loadWorld(const std::string& path) {
 //   "garbage:TEXT"   - 200 with a captive-portal HTML page (not a JSON answer)
 //   "cut:TEXT"       - 200 with a JSON reply cut off in the middle
 //   "emptyjson:TEXT" - 200 with "{}"
-//   "ratelimit:TEXT" - 200 with "{}" + X-Rl: 0, X-Ttl: 30 (ip-api quota used up)
+//   "ratelimit:TEXT" - 429 + X-Rl: 0, X-Ttl: 30 (ip-api over its quota - as ip-api.com/docs says it answers:
+//                      "throttled (HTTP 429) until your rate limit window is reset"; until 2026-12-06 a 200 with
+//                      "{}", which no ip-api sends - the clock then logged 'the service said "?"')
 //   "retry429:TEXT"  - 429 with Retry-After: 60 (server rate-limiting)
 // "TEXT" is matched as a substring of the request URL.
 bool Sim::fakeAnswer(const std::string& url, std::string& body) {
@@ -188,11 +209,14 @@ bool Sim::fakeAnswer(const std::string& url, std::string& body) {
     }
     return false;
 }
-// Status code for a fake answer (200 unless "retry429:" matches).
+// Status code for a fake answer (200 unless "retry429:" or "ratelimit:" matches).
 int Sim::fakeStatus(const std::string& url) {
-    for (auto& b : g_blocked)
+    for (auto& b : g_blocked) {
         if (b.compare(0, 9, "retry429:") == 0 && url.find(b.substr(9)) != std::string::npos)
             return 429;
+        if (b.compare(0, 10, "ratelimit:") == 0 && url.find(b.substr(10)) != std::string::npos)
+            return 429;
+    }
     return 200;
 }
 // Headers for a fake answer: "ratelimit:" -> X-Rl: 0, X-Ttl: 30; "retry429:" -> Retry-After: 60.
@@ -208,10 +232,27 @@ bool Sim::fakeHdr(const std::string& url, const std::string& name, std::string& 
     }
     return false;
 }
+bool Sim::worldBlocks(const std::string& word) {
+    for (auto& b : g_blocked) if (b == word) return true;
+    return false;
+}
+// A URL's host is a name (not a dotted address): it needs the name service.
+static bool urlHostIsName(const std::string& url) {
+    size_t s = url.find("://");
+    size_t from = s == std::string::npos ? 0 : s + 3;
+    size_t to = url.find_first_of(":/", from);
+    std::string host = url.substr(from, to == std::string::npos ? std::string::npos : to - from);
+    unsigned a, b, c, d;
+    char rest;
+    return sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &rest) != 4;
+}
 bool Sim::serviceBlocked(const std::string& what) {
+    // "dns" (2026-12-14): the network's name service doesn't answer - every download by name fails (as no connection)
+    if (what != "ntp" && what.compare(0, 4, "ntp:") != 0 && worldBlocks("dns") && urlHostIsName(what)) return true;
     for (auto& b : g_blocked) {
         if (b.compare(0, 8, "garbage:") == 0 || b.compare(0, 4, "cut:") == 0 || b.compare(0, 10, "emptyjson:") == 0
             || b.compare(0, 10, "ratelimit:") == 0 || b.compare(0, 9, "retry429:") == 0) continue;   // fake answers, not blocked
+        if (b == "dns" || b == "ping") continue;   // whole kinds of traffic (worldBlocks()), not a part of a URL
         if (what == "ntp" ? b == "ntp" : (b != "ntp" && what.find(b) != std::string::npos)) return true;
     }
     return false;

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <Arduino.h>
+// (The graphics library's flush(bool) hides Print::flush(): that warning is off in pioarduino.ini - a pragma here
+// can't reach it, GCC places it at Print.h, included earlier.)
 #include <Arduino_GFX_Library.h>
 #include "Config.h"
 #include <vector>
@@ -99,7 +101,14 @@ public:
         int32_t   frameCount = 1;
         int32_t   frameMs    = 0;     // ms per frame stored in the file (biYPelsPerMeter), 0 = none
         size_t    fileSize   = 0;
-        bool      valid      = false; // false = permanently failed to load (missing/corrupt/OOM)
+        bool      valid      = false; // false = failed to load (see passing)
+        // A failure for a passing reason (the file busy in another task, no memory free just then) is tried
+        // again at retryAtMs (2026-12-13, the proxy audit: it stayed a red X until the next restart). Missing
+        // or damaged files are not: they stay so until the file changes (forgetImage()).
+        bool      passing    = false;
+        int64_t   retryAtMs  = 0;
+        uint8_t   tries      = 0;     // failed loads so far
+        int64_t   fitRetryAtMs = 0;   // the shrunk copy failed (no memory): not tried again before this
         // A picture taller than the window, shrunk to its height (getShownBmp()),
         // frames side by side like `pixels`. Made once per window height.
         std::shared_ptr<uint16_t> fit;
@@ -129,6 +138,9 @@ public:
     static void setScrollSpeed(int pixelsPerFrame);
 
     static int measureString(const char* utf8text);
+    // A slide's width as it would be laid out: pictures at the size shown, separators between
+    // what isn't glued - to choose the wording that fits (MessageAggregator). Main loop.
+    static int slideWidth(std::vector<OnScreenElement> elements, const AppConfig& cfg);
     // The calibrated window's width: a text up to this wide stands still.
     static int windowWidth() { return _winW; }
 
@@ -191,6 +203,7 @@ public:
     // halfway, so a moving screen flickers for the whole ~30 s upload
     // (seen 2026-10-18). Main loop only (main.cpp); separate from setFrozen().
     static void     showStill(const char* utf8text, bool isRtl);
+    static String   stillText();   // the still message shown now, "" = none (the simulator's /state)
     static void     endStill();
 
     // Loads every image in /IMG into memory now, so the first time one is
@@ -202,6 +215,8 @@ public:
     static void     forgetImage(const char* path);
     // True if the file is a BMP the screen can draw (loads it into that cache).
     static bool     isImageUsable(const char* path);
+    // Main loop: a picture that failed for a passing reason, due again, loaded again (one per call)
+    static void     retryPassingFailures();
     // The same answer from memory only, without touching flash: true if the
     // picture is in that cache and drawable. Every picture is in it -
     // preloaded at startup, uploads load theirs, deletes forget theirs.
@@ -270,6 +285,10 @@ private:
     static const CachedBmp* getCachedBmp(const char* path);
     static const CachedBmp* getShownBmp(const char* path);
     static CachedBmp        loadBmp(const char* path, int maxHeight);
+    // loadBmp() again for a path whose last load failed for a passing reason (`before`, or nullptr the first
+    // time): the next try's time set, a success after failures logged
+    static CachedBmp        loadTracked(const char* path, const CachedBmp* before);
+    static bool             retryDue(const CachedBmp& b);
 
     static void sendFrame(bool wholePanel);
     static void keepTeOn();

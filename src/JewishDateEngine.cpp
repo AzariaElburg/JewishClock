@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <string.h>
 
+// === TUNABLES ===  (rule: see Config.h header)
+// A date given without a year is read in these (the year this code was made for).
+static const int FALLBACK_GREGORIAN_YEAR = 2026;   // sample value: Gregorian year used when a date has none
+static const int FALLBACK_HEBREW_YEAR    = 5786;   // sample value: Hebrew year used when a date has none
+static const int PROBE_GREGORIAN_YEAR    = 2026;   // sample value: the year the repeating-event probe counts back from
+static const int MAXIMUM_GEMATRIA_NUMBER = 9999;   // the largest number written as Hebrew letters
+
 using namespace HebrewMonths;
 
 // Calibrated to pair with the full hebrewElapsedDays() formula below (the
@@ -21,7 +28,7 @@ static const long HEBREW_EPOCH = -1373428L;
 // =============================================================================
 
 HebrewDate JewishDateEngine::calculateHebrew(const GregorianDate& g) {
-    long abs = gregorianToAbsolute(g.year > 0 ? g.year : 2026, g.month, g.day);
+    long abs = gregorianToAbsolute(g.year > 0 ? g.year : FALLBACK_GREGORIAN_YEAR, g.month, g.day);
     if (g.isAfterSunset) abs++; // Shift to the next Hebrew day
     
     HebrewDate h;
@@ -31,7 +38,7 @@ HebrewDate JewishDateEngine::calculateHebrew(const GregorianDate& g) {
 }
 
 GregorianDate JewishDateEngine::calculateGregorian(const HebrewDate& h) {
-    long abs = hebrewToAbsolute(h.year > 0 ? h.year : 5786, h.month, h.day);
+    long abs = hebrewToAbsolute(h.year > 0 ? h.year : FALLBACK_HEBREW_YEAR, h.month, h.day);
     
     GregorianDate g;
     absoluteToGregorian(abs, g.year, g.month, g.day);
@@ -51,7 +58,7 @@ bool JewishDateEngine::isValidCombination(const GregorianDate& g, const HebrewDa
 
     // 2. Repeating Event (Use 19-year cycle check)
     // We check +/- 1 day to account for the Midnight/Sunset sliding overlap.
-    int testYear = 2026; // Use current era as reference
+    int testYear = PROBE_GREGORIAN_YEAR; // Use current era as reference
     for (int gy = testYear - 18; gy <= testYear; gy++) {
         long absG = gregorianToAbsolute(gy, g.month, g.day);
         for (int delta = 0; delta <= 1; delta++) { // 0 = before sunset, 1 = after
@@ -226,9 +233,8 @@ static int lastMonthOfHebrewYear(int year) {
 
 // The mapping checks its own input and gives only real dates (the user, 2026-11-14:
 // no counting on the caller to have checked): a date no year has, or not in its own
-// year (DateRules.h), maps to nothing - {0, 0, 0}; a result past its month's end (an
-// unknown-year 30 Adar in a leap year -> "30 Adar II") is the real day it stands for
-// (1 Nisan - the same day the arithmetic always gave).
+// year (DateRules.h), maps to nothing - {0, 0, 0}; a result past its month's end (none
+// is known since 2026-12-12 - a guard) is the real day it stands for.
 static bool mappable(int targetYear, const HebrewDate& o) {
     return targetYear >= 1 && DateRules::validHebrew(o.year > 0 ? o.year : 0, o.month, o.day);
 }
@@ -246,8 +252,19 @@ HebrewDate JewishDateEngine::resolveBirthdayOrAnniversary(int targetYear, const 
     if (original.year > 0 && targetYear == original.year) return original;
 
     // Unknown original year: assume non-leap (the more common case, ~12 of
-    // every 19 years) rather than refuse to resolve at all.
-    bool wasLeap = (original.year > 0) && isHebrewLeapYear(original.year);
+    // every 19 years) rather than refuse to resolve at all - except an Adar II
+    // date, which only a leap year has (2026-12-11, a code review: it was taken
+    // as non-leap, stayed "Adar II" in a year without one, and so landed on the
+    // same day of Nisan, a month late; it now follows the year's last Adar).
+    // A 30 Adar without its year is 30 Adar A too (the user, 2026-12-12: "do it right like Hebcal"): only a
+    // leap year's first Adar has a 30th - so it stays 30 Adar A in leap years and goes to 1 Nisan in common
+    // years (Hebcal's getBirthdayHD and RFC 7529's SKIP=FORWARD); it went to 1 Nisan in leap years too.
+    // Adar I by name without a year (original.adarA, 2026-12-12 - the user: "Adar A stays Adar A; only Adar
+    // without A or B goes to Adar B"): a leap year's, so it stays Adar I (Hebcal: a birth in Adar I is kept in
+    // Adar I; a common year has only Adar).
+    bool wasLeap = original.year > 0 ? isHebrewLeapYear(original.year)
+                                     : original.month == HebrewMonths::ADAR_II || (original.month == HebrewMonths::ADAR && original.day == 30)
+                                       || (original.month == HebrewMonths::ADAR && original.adarA);
     int month = original.month, day = original.day;
 
     if ((month == HebrewMonths::ADAR && !wasLeap) || (month == HebrewMonths::ADAR_II && wasLeap)) {
@@ -265,8 +282,18 @@ HebrewDate JewishDateEngine::resolveBirthdayOrAnniversary(int targetYear, const 
     return realDay(result);
 }
 
-HebrewDate JewishDateEngine::resolveYahrzeit(int targetYear, const HebrewDate& original) {
+bool JewishDateEngine::adarYahrzeitByCustom(int targetYear, const HebrewDate& original) {
+    // A common year's Adar: its year known and common, or plain Adar without a year (not Adar I by name; the
+    // 30th only Adar I has). Death in a leap year's Adar I / II keeps that month - no custom about it.
+    const bool commonAdar = original.month == HebrewMonths::ADAR && original.day < 30
+                            && (original.year > 0 ? !isHebrewLeapYear(original.year) : !original.adarA);
+    return commonAdar && targetYear >= 1 && isHebrewLeapYear(targetYear);
+}
+
+HebrewDate JewishDateEngine::resolveYahrzeit(int targetYear, const HebrewDate& original, bool inAdarB) {
     if (!mappable(targetYear, original)) return HebrewDate{0, 0, 0};
+    if (inAdarB && adarYahrzeitByCustom(targetYear, original))
+        return HebrewDate{targetYear, HebrewMonths::ADAR_II, original.day};   // the Shulchan Aruch's (Sephardi) custom
     int month = original.month, day = original.day;
 
     // "Locked" by the character of the FIRST anniversary (the year right
@@ -372,7 +399,7 @@ void JewishDateEngine::numToGematria(int n, char* buf, size_t len) {
     // entries, and n / 100 would read past it (found by code_check, 2026-11-13;
     // no date reaches it, but this runs on whatever a file or a service gives).
     if (len == 0) return;
-    if (n <= 0 || n > 9999) { StringTools::utf8Cut(buf, len, "?", len - 1); return; }
+    if (n <= 0 || n > MAXIMUM_GEMATRIA_NUMBER) { StringTools::utf8Cut(buf, len, "?", len - 1); return; }
 
     // Thousands: their own letter + geresh, then the rest with its own
     // gershayim - 5787 -> "ה׳תשפ״ז", 6000 -> "ו׳", 6060 -> "ו׳ס׳". (The
@@ -380,7 +407,9 @@ void JewishDateEngine::numToGematria(int n, char* buf, size_t len) {
     if (n >= 1000 && n / 1000 <= 9) {
         char rest[32] = "";
         if (n % 1000) numToGematria(n % 1000, rest, sizeof(rest));
-        snprintf(buf, len, "%s׳%s", units[n / 1000], rest);
+        char whole[48];
+        snprintf(whole, sizeof(whole), "%s׳%s", units[n / 1000], rest);
+        StringTools::utf8Cut(buf, len, whole, len - 1);   // whole letters only, if buf is ever too small
         return;
     }
 
@@ -395,7 +424,9 @@ void JewishDateEngine::numToGematria(int n, char* buf, size_t len) {
     size_t tlen = strlen(tmp);
     if (tlen == 0) { StringTools::utf8Cut(buf, len, "?", len - 1); return; }
     if (tlen == 2) { // One Hebrew letter = 2 UTF-8 bytes (not 1 — strlen counts bytes)
-        snprintf(buf, len, "%s׳", tmp); // Geresh for single letters
+        char whole[40];
+        snprintf(whole, sizeof(whole), "%s׳", tmp); // Geresh for single letters
+        StringTools::utf8Cut(buf, len, whole, len - 1);
     } else {
         size_t split = strlen(tmp) - 2; // Position before the last character
         char out[32] = "";
@@ -435,6 +466,13 @@ void JewishDateEngine::formatHebrewDate(const HebrewDate& h, char* buf, size_t l
     } else {
         snprintf(buf, len, "%s %s", dayStr, mn);
     }
+}
+
+String JewishDateEngine::formatHebrewDayMonth(int day, int month, bool adarA) {
+    char dayStr[16];
+    numToGematria(day, dayStr, sizeof(dayStr));
+    const char* mn = (month == HebrewMonths::ADAR && adarA) ? "אדר א׳" : (month >= 1 && month <= 13 ? s_monthNames[month] : "?");
+    return String(dayStr) + " " + mn;
 }
 
 String JewishDateEngine::formatHebrewDate(const HebrewDate& h, bool includeYear) {
