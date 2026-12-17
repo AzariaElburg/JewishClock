@@ -21,6 +21,7 @@ PORTS = {
     "rescue": (8880, 8881, 8890),   # sim/test_usb_rescue.py: the rescue tool's clock (on the PC it takes free ports)
     "rescue_source": (8980, 8981, 8990),   # sim/test_usb_rescue.py: the clock the rescued files came from
     "frozen": (9080, 9081, 9090),   # sim/make_frozen_excel.py: a released version's clock exporting the frozen Excel file
+    "family_night": (9180, 9181, 9190),   # sim/web_ui.py family_night: the family's version taking two releases by itself in one night
 }
 
 

@@ -231,7 +231,8 @@ re-telling the story.
   the public repo (Config.h UPDATE_FEED_REPO - named only there; the manual links it via /api/tunables) daily; a newer version
   (tag vX.Y.Z > its own) installs at night when "at night by themselves" is on (2026-12-17, the user: at a moment
   drawn each night around 03:30 the feed is asked once more - its answer installed, else the day's find, else
-  nothing; no second ask; OnlineUpdate.cpp AUTO_INSTALL_*), or with
+  nothing; no second ask; OnlineUpdate.cpp AUTO_INSTALL_*; the whole night from the family's version, two
+  releases in a row, each on its own feed: web_ui `family_night`), or with
   Install in Settings - the same Updater, signature and trial. The network part runs on
   Calendar.cpp's one download task (OnlineUpdate::runInTask()). Releases there get the
   .jcupdate as an asset (github_release.py - refused while the firmware still has a
@@ -240,8 +241,9 @@ re-telling the story.
   2.2.2 - its release page = sources, build kit, simulator, the package, whats-new.txt, the rescue tool.
   Until 2.2.1 clocks asked the separate `JewishClock-Updates`. The bridge: `github_release.py 2.2.2
   --bridge` puts 2.2.2 (already asking the clean copy) on the old feed only (+ the private page, the
-  clean tag); the next day 2.3.0, the same content, normally. The old feed is deleted once the clean
-  copy's 2.3.0 package shows a download (only a running 2.2.2 asks there = it stayed); then remove
+  clean tag); the same evening 2.2.3 (2026-12-17, the user: the family's clock takes 2.2.2 at 03:00 from
+  the old feed and 2.2.3 around 03:30 from the clean copy), normally - never on the old feed. The old feed
+  is deleted once the clean copy's 2.2.3 package shows a download (only a running 2.2.2 asks there = it stayed); then remove
   OLD_FEED_REPO (github_release.py) and the old feed from Code.gs FEED_REPOS.
   (a feed stand-in on the PC; config `updateFeed`, not on the page).
   **Only a package completely there** (2026-11-15): the clock takes a release only if published (not

@@ -63,6 +63,7 @@ results = []
 PORT_OFF = [0]    # --port-offset (from_family's clock moves with it)
 FROM = [(ROOT / "sim" / "family_version.txt").read_text(encoding="utf-8").strip()]   # --from: the family's version
 PACKAGE = [None]  # --package: what from_family installs (default: made from the current build)
+REAL_FEED = [False]   # --real-feed: family_night asks GitHub itself - each version the feed built into it
 
 
 # ── plumbing ──────────────────────────────────────────────────────────────────
@@ -3665,7 +3666,6 @@ def _online_update(ui, clock, part):
     # Three sections since 2026-11-15 (one was 11 of a run's minutes, on one clock): the
     # feed / the download / install and the night - each its own clock when in different lanes.
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # not "import http.server": it hides http()
-    import struct
     import tempfile
     import threading
     sys.path.insert(0, str(ROOT / "utils"))
@@ -3677,15 +3677,11 @@ def _online_update(ui, clock, part):
     data = pkg.read_bytes()
     major = int(pv.split(".")[0])
     body0 = data[:data.rindex(b"JCSIG1")]
-
-    def signed(body, key=None):
-        sig = uk.sign(body, key) if key else uk.sign(body)
-        return body + b"JCSIG1" + struct.pack("<H", len(sig)) + sig
+    signed = sign_package
 
     def as_version(v):
         """This build's package, saying it is version v - signed again with the real key."""
-        n = body0[6]
-        return signed(b"JCUPD1" + bytes([len(v)]) + v.encode() + body0[7 + n:])
+        return package_as_version(data, v)
 
     with tempfile.TemporaryDirectory() as d:
         other = Path(d) / "other.pem"
@@ -5941,6 +5937,22 @@ def make_package():
     return pk[-1], v
 
 
+def sign_package(body, key=None):
+    """A package's body with its signature after it (as make_update_package.py signs; key: another key's .pem)."""
+    import struct
+    sys.path.insert(0, str(ROOT / "utils"))
+    import update_key as uk
+    sig = uk.sign(body, key) if key else uk.sign(body)
+    return body + b"JCSIG1" + struct.pack("<H", len(sig)) + sig
+
+
+def package_as_version(data, v):
+    """A package (its bytes) saying it is version v - signed again with the real key."""
+    body0 = data[:data.rindex(b"JCSIG1")]
+    n = body0[6]
+    return sign_package(b"JCUPD1" + bytes([len(v)]) + v.encode() + body0[7 + n:])
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k):
         return None
@@ -7148,14 +7160,66 @@ def setup_and_restore(ui, clock):
           bool(said) and wait(lambda: sim_state().get("ssid") == c0["wifiSSID"] and up(), 120, 2) and wait(synced, 90, 1), said)
     ui.wait_own_reload()
 
+
+def start_family_clock(d, kind, title, config_change=None):
+    """A clock at the family's version (FROM; sim/build_clock.py keeps each release's build), its page files from
+    its tag, their settings, events and pictures (Data/), started in folder d on `kind`'s ports. config_change(cfg):
+    what a test changes in their settings before the start. Returns its process, log file, pages and starts()."""
+    import io
+    import tarfile
+    exe = SIM_VERSIONS / FROM[0] / "jcclock.exe"
+    if not check("the family's version %s has a simulator build" % FROM[0], exe.exists(), exe):
+        raise RuntimeError("no build of %s" % FROM[0])
+    rmtree(d)
+    tar = subprocess.run(["git", "archive", "v" + FROM[0], "Data"], cwd=ROOT, capture_output=True, check=True).stdout
+    tarfile.open(fileobj=io.BytesIO(tar)).extractall(d / "from")
+    c = {"pages_from": d / "from" / "Data"}
+    web_files.stage(c["pages_from"], d / "fs")
+    for name in ("config.json", "events.json"):
+        shutil.copy2(ROOT / "Data" / name, d / "fs" / name)
+    # The one change to their data: Cloudflare first among the time servers. Their version asks only
+    # the first, pool.ntp.org - one member of which was silent for minutes three times on 2026-11-20/21
+    # (185.18.207.158), and from_family failed at "starts and syncs" on it. Not what it tests.
+    cf = d / "fs" / "config.json"
+    c_ = json.loads(cf.read_text(encoding="utf-8"))
+    c_["ntpServers"] = ["time.cloudflare.com"] + [s for s in c_.get("ntpServers", []) if s != "time.cloudflare.com"][:2]
+    if config_change:
+        config_change(c_)
+    cf.write_text(json.dumps(c_, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    for sub in ("images", "custom"):   # not in git, so not in the tag
+        if (ROOT / "Data" / sub).is_dir():
+            shutil.copytree(ROOT / "Data" / sub, d / "fs" / sub, dirs_exist_ok=True)
+    (d / "state").mkdir(parents=True, exist_ok=True)
+    # today's simulator as the bootloader, running their version's program from slot 0 (sim_ports.older_version_flash)
+    older_version_flash(d / "state", FROM[0])
+    shutil.copy2(EXE, d / "jcclock.exe")
+    ports_ = ports(kind, PORT_OFF[0])
+    c["log"] = open(d / "run.log", "ab")
+    # its starts, counted in its log as starts() does (each start's "[sim] JewishClock " line)
+    c["starts"] = lambda: (d / "run.log").read_text(encoding="utf-8", errors="replace").count("[sim] JewishClock ")
+    c["proc"] = subprocess.Popen([str(d / "jcclock.exe"), "--fs", str(d / "fs"), "--state", str(d / "state"), "--verbose",
+                                  "--home-port", str(ports_[0]), "--ap-port", str(ports_[1]), "--control-port", str(ports_[2])],
+                                 stdout=c["log"], stderr=subprocess.STDOUT, cwd=str(d), env=dict(os.environ, JC_TITLE=title))
+    return c
+
+
+def stop_family_clock(c, ctl_url):
+    """Stops a clock start_family_clock() started (its control port first, then its process)."""
+    if c.get("proc"):
+        try:
+            http(ctl_url, "/stop", data=b"", timeout=5)
+        except Exception:
+            pass   # it closes the connection as it stops
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(c["proc"].pid)], capture_output=True)
+        c["log"].close()
+
+
 @section
 def from_family(ui, clock):
     """The family's path (was utils/ap_tests.py --sim, 2026-11-11): a clock at their version with their
     data, on its own Wi-Fi - the page, the update to this build (everything kept), a restore of the old
     version's backup on a factory-new clock."""
     import gzip
-    import io
-    import tarfile
     P = Parts("from_family")
     home, ap, ctl_url = urls("from_family", PORT_OFF[0])
     d = OUT / "family_clock"
@@ -7229,39 +7293,7 @@ def from_family(ui, clock):
                 if lf(get(home, "/" if p == "index.html" else "/" + p)) != lf((data_dir / p).read_bytes())]
 
     def start():
-        """Their version's build (sim/build_clock.py keeps each release's), its page files from its tag,
-        their settings, events and pictures (Data/)."""
-        exe = SIM_VERSIONS / FROM[0] / "jcclock.exe"
-        if not check("the family's version %s has a simulator build" % FROM[0], exe.exists(), exe):
-            raise RuntimeError("no build of %s" % FROM[0])
-        rmtree(d)
-        tar = subprocess.run(["git", "archive", "v" + FROM[0], "Data"], cwd=ROOT, capture_output=True, check=True).stdout
-        tarfile.open(fileobj=io.BytesIO(tar)).extractall(d / "from")
-        st["pages_from"] = d / "from" / "Data"
-        web_files.stage(st["pages_from"], d / "fs")
-        for name in ("config.json", "events.json"):
-            shutil.copy2(ROOT / "Data" / name, d / "fs" / name)
-        # The one change to their data: Cloudflare first among the time servers. Their version asks only
-        # the first, pool.ntp.org - one member of which was silent for minutes three times on 2026-11-20/21
-        # (185.18.207.158), and this section failed at "starts and syncs" on it. Not what it tests.
-        cf = d / "fs" / "config.json"
-        c_ = json.loads(cf.read_text(encoding="utf-8"))
-        c_["ntpServers"] = ["time.cloudflare.com"] + [s for s in c_.get("ntpServers", []) if s != "time.cloudflare.com"][:2]
-        cf.write_text(json.dumps(c_, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-        for sub in ("images", "custom"):   # not in git, so not in the tag
-            if (ROOT / "Data" / sub).is_dir():
-                shutil.copytree(ROOT / "Data" / sub, d / "fs" / sub, dirs_exist_ok=True)
-        (d / "state").mkdir(parents=True, exist_ok=True)
-        # today's simulator as the bootloader, running their version's program from slot 0 (sim_ports.older_version_flash)
-        older_version_flash(d / "state", FROM[0])
-        shutil.copy2(EXE, d / "jcclock.exe")
-        ports_ = ports("from_family", PORT_OFF[0])
-        st["log"] = open(d / "run.log", "ab")
-        # its starts, counted in its log as starts() does (each start's "[sim] JewishClock " line)
-        st["starts"] = lambda: (d / "run.log").read_text(encoding="utf-8", errors="replace").count("[sim] JewishClock ")
-        st["proc"] = subprocess.Popen([str(d / "jcclock.exe"), "--fs", str(d / "fs"), "--state", str(d / "state"), "--verbose",
-                                       "--home-port", str(ports_[0]), "--ap-port", str(ports_[1]), "--control-port", str(ports_[2])],
-                                      stdout=st["log"], stderr=subprocess.STDOUT, cwd=str(d), env=dict(os.environ, JC_TITLE="Test (from_family)"))
+        st.update(start_family_clock(d, "from_family", "Test (from_family)"))
         check("their version starts and syncs", wait(lambda: fam_status().get("synced"), 120, 1), fam_status().get("firmware"))
         st["before"] = snapshot()
         # Its own browser window, outside the coverage count: the old version's page is not this one
@@ -7364,13 +7396,146 @@ def from_family(ui, clock):
     finally:
         if st.get("ctx"):
             st["ctx"].close()
-        if st.get("proc"):
-            try:
-                http(ctl_url, "/stop", data=b"", timeout=5)
-            except Exception:
-                pass   # it closes the connection as it stops
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(st["proc"].pid)], capture_output=True)
-            st["log"].close()
+        stop_family_clock(st, ctl_url)
+
+
+@section
+def family_night(ui, clock):
+    """The night the family's clock is to take two releases by itself (the user, 2026-12-17): their version,
+    just started (the family's restart), learns of the next release on ITS feed, downloads and installs it at its
+    night hour; that version learns of a newer one on ITS feed and installs it at its own night moment. Two feeds,
+    as on GitHub: each version asks the one built into it (Config.h UPDATE_FEED_URL at its tag - checked below); a
+    test clock can't reach GitHub, so the clock is pointed at the stand-in's copy of each (config updateFeed): the
+    old one while their version runs, the new one as soon as the next has started (before its first check).
+    The newer release is this build's package named the next patch version (as online_update's 99.0.0): the clock
+    runs this build again after it - what is tested is how this build finds and installs it."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # not "import http.server": it hides http()
+    import threading
+    home, _ap, ctl_url = urls("family_night", PORT_OFF[0])
+    if PACKAGE[0]:
+        pkg = Path(PACKAGE[0])
+        pv = pkg.name[len("JewishClock-update-"):-len(".jcupdate")]
+    else:
+        pkg, pv = make_package()
+    if not check("this build's update package (and its simulator build)", pkg and (SIM_VERSIONS / pv / "jcclock.exe").exists(), (pkg, pv)):
+        return
+    a, b, c_ = re.match(r"(\d+)\.(\d+)\.(\d+)", pv).groups()
+    nv = "%s.%s.%d" % (a, b, int(c_) + 1)
+    old_repo, new_repo = "/repos/stand-in/JewishClock-Updates", "/repos/stand-in/JewishClock"
+    data = pkg.read_bytes()
+    feeds = {old_repo: {"tag": "v" + pv, "file": data, "hits": 0, "downloads": 0},
+             new_repo: {"tag": "v" + nv, "file": package_as_version(data, nv), "hits": 0, "downloads": 0}}
+
+    class Feed(BaseHTTPRequestHandler):   # GitHub's shape: <repo>/releases/latest, the asset's download address
+        def log_message(self, *a):
+            pass
+        def do_GET(self):
+            port = self.server.server_address[1]
+            for repo, f in feeds.items():
+                if self.path == repo + "/releases/latest":
+                    f["hits"] += 1
+                    body = json.dumps({"tag_name": f["tag"], "draft": False, "prerelease": False, "assets": [
+                        {"name": "JewishClock-update-%s.jcupdate" % f["tag"][1:], "size": len(f["file"]), "state": "uploaded",
+                         "browser_download_url": "http://127.0.0.1:%d%s/download" % (port, repo)}]}).encode()
+                    kind = "application/json"
+                    break
+                if self.path == repo + "/download":
+                    f["downloads"] += 1
+                    body, kind = f["file"], "application/octet-stream"
+                    break
+            else:
+                self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+            self.send_response(200); self.send_header("Content-Type", kind)
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    # --real-feed (by hand, once both releases are published): no stand-in - each version asks the feed built into it,
+    # on GitHub, and the newer release is the real one (its firmware says nv). What only the stand-in can count
+    # (downloads, questions per feed) is then not checked.
+    real = REAL_FEED[0]
+    srv = None
+    if not real:
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Feed)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    feed_url = lambda repo: "" if real else "http://127.0.0.1:%d%s/releases/latest" % (srv.server_address[1], repo)
+    hits = lambda: (feeds[old_repo]["hits"], feeds[new_repo]["hits"])
+    if real:
+        log("   on GitHub itself: %s from the old feed, then %s from the new one" % (pv, nv))
+
+    def their_settings(cfg):   # their night install on (as on their clock - their backups of 2026-11-27), the old feed
+        cfg.update(autoUpdate=True, updateFeed=feed_url(old_repo), mailService=NO_MAIL)
+
+    def st_():
+        try:
+            return jget("/api/status", home)
+        except Exception:
+            return {}
+
+    def clock_day():   # the clock's own date (its debug time included)
+        s = st_()
+        return datetime.datetime.utcfromtimestamp(s["utcTime"] + s.get("utcOffsetSec", 0)).date().isoformat()
+
+    def log_text():
+        return whole_log(lambda path: http(home, path).decode("utf-8", "replace"))
+
+    built_in = subprocess.run(["git", "show", "v%s:include/Config.h" % FROM[0]], cwd=ROOT, capture_output=True,
+                              text=True, encoding="utf-8").stdout
+    check("their version %s asks the old feed (built in at its tag)" % FROM[0],
+          re.search(r'#define UPDATE_FEED_REPO "[^"]*/JewishClock-Updates"', built_in), "UPDATE_FEED_REPO at v" + FROM[0])
+    c = start_family_clock(OUT / "family_night_clock", "family_night", "Test (family_night)", their_settings)
+    try:
+        if not must(lambda: st_().get("synced"), 120, 1, "family_night: their version starts and syncs"):
+            return
+        T1 = jget("/api/tunables", home)   # their version's own numbers
+        # 1. Just started (the family's restart): it asks its feed by itself and learns of the next release
+        heard = wait(lambda: st_().get("online", {}).get("available") == pv, T1["FIRST_CHECK_AFTER_MS"] / 1000 + 60, 2)
+        check("their version, just started: learns of %s on the old feed by itself" % pv, heard and (real or hits()[0] >= 1),
+              (st_().get("online"), hits()))
+        if not real:
+            check("... downloads nothing yet (it downloads when it installs)", feeds[old_repo]["downloads"] == 0, feeds[old_repo]["downloads"])
+        # 2. Its night hour: the clock's time set to two minutes before it (debug time, its own date)
+        hour = T1["AUTO_INSTALL_HOUR"]
+        n0 = c["starts"]()
+        api_post("/api/debug/time", {"local": "%sT%02d:58" % (clock_day(), (hour - 1) % 24)}, base=home)
+        got = must(lambda: c["starts"]() > n0 if real else feeds[old_repo]["downloads"] >= 1, 600, 1,
+                   "family_night: their version downloads at %02d:00" % hour)
+        back = got and follow_restart(c["starts"], lambda: up(home), n0, "family_night: their version's night install", log)
+        kept = back and wait(lambda: st_().get("firmware") == pv and st_().get("updateState") == "ok", 400, 2)
+        check("at %02d:00 it downloaded %s from the old feed and installed it by itself: restarted into it, trial passed"
+              % (hour, pv), kept, (st_().get("firmware"), st_().get("updateState"), feeds[old_repo]["downloads"]))
+        if not kept:
+            return
+        # 3. The new version: the feed built into it is the new one - the clock pointed at its stand-in before its first check
+        T2 = jget("/api/tunables", home)
+        check("%s asks the new feed (built in)" % pv, str(T2.get("UPDATE_FEED_REPO", "")).endswith("/JewishClock"), T2.get("UPDATE_FEED_REPO"))
+        h_old = hits()[0]
+        if not real:
+            api_post("/api/config", {"updateFeed": feed_url(new_repo)}, base=home)
+        found = wait(lambda: st_().get("online", {}).get("available") == nv, T2["FIRST_CHECK_AFTER_MS"] / 1000 + 60, 2)
+        check("%s, a few minutes after its start: learns of %s on the new feed" % (pv, nv), found and (real or hits()[1] >= 1),
+              (st_().get("online"), hits()))
+        # 4. Its night moment, drawn between AT - SPREAD and AT + SPREAD (said in its log while on trial - else the earliest)
+        at, spread, late = T2["AUTO_INSTALL_AT_MINUTES"], T2["AUTO_INSTALL_SPREAD_MINUTES"], T2["AUTO_INSTALL_LATE_MINUTES"]
+        drawn = W().values("logOnlineUpdateNightMoment", log_text())
+        moment = int(drawn[-1][0]) * 60 + int(drawn[-1][1]) if drawn else at - spread
+        check("... its night moment tonight lies in its window", at - spread <= moment <= at + spread, (moment, at, spread, bool(drawn)))
+        nights0 = W().count("logOnlineUpdateAutomaticAtNight", log_text())
+        n1 = c["starts"]()
+        api_post("/api/debug/time", {"local": "%sT%02d:%02d" % (clock_day(), (moment - 1) // 60, (moment - 1) % 60)}, base=home)
+        wait_s = (at + spread + late - moment + 2) * 60
+        got = must(lambda: c["starts"]() > n1 if real else feeds[new_repo]["downloads"] >= 1, wait_s + 300, 1,
+                   "family_night: %s downloads %s at its night moment" % (pv, nv))
+        back = got and follow_restart(c["starts"], lambda: up(home), n1, "family_night: the new version's night install", log)
+        # the night's line is written by the version installing (pv), the new one starts after it
+        done = back and wait(lambda: st_().get("updateState") == "ok" and (not real or st_().get("firmware") == nv), 400, 2)
+        check("at its night moment it asked the new feed again, downloaded %s and installed it by itself: restarted, trial passed" % nv,
+              done and W().count("logOnlineUpdateAutomaticAtNight", log_text()) == nights0 + 1,
+              (st_().get("firmware"), st_().get("updateState"), feeds[new_repo]["downloads"],
+               W().count("logOnlineUpdateAutomaticAtNight", log_text()) - nights0))
+        if not real:
+            check("the old feed not asked since %s runs" % pv, hits()[0] == h_old, (h_old, hits()))
+    finally:
+        stop_family_clock(c, ctl_url)
+        if srv:
+            srv.shutdown()
 
 
 @section
@@ -7595,6 +7760,7 @@ def main():
         FROM[0] = args[args.index("--from") + 1]
     if "--package" in args:
         PACKAGE[0] = args[args.index("--package") + 1]
+    REAL_FEED[0] = "--real-feed" in args   # family_night on GitHub itself (never in a test run: by hand, after a release)
     global OUT
     if "--out" in args:   # one lane of a --jobs run
         OUT = Path(args[args.index("--out") + 1])
