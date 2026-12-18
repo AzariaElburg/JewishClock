@@ -147,31 +147,56 @@ bool give(Kind kind, const AppConfig& cfg, JsonDocument& body, const char* what,
     return true;
 }
 
-// POST JSON; Google's script answers through a 302 to another host, read with GET (the library's
-// own redirect rule - HTTPClient.cpp: a 302 is followed as GET, any method). Only Google is believed
-// (GoogleRoots.h): the request carries the owner's address and the clock's key.
+// A redirect's Location as a whole URL: as it came, or a path on the host that sent it.
+String locationUrl(const String& from, const String& location) {
+    if (!location.startsWith("/")) return location;
+    int scheme = from.indexOf("://");
+    int pathAt = scheme < 0 ? -1 : from.indexOf('/', scheme + 3);
+    return (pathAt < 0 ? from : from.substring(0, pathAt)) + location;
+}
+
+// One request of post(): its answer's code, body (200 only) and the wait/redirect headers asked for.
+// tlsWhy: a failed https connection's own reason.
+int ask(WiFiClientSecure& tls, const String& url, const String* body, String& answer, String& location,
+        char* tlsWhy, size_t tlsWhyLen) {
+    HTTPClient http;
+    http.setUserAgent("JewishClock");
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);   // followed by post(), never by the library
+    http.setTimeout(MAIL_REQUEST_TIMEOUT_MS);
+    if (url.startsWith("https://")) http.begin(tls, url); else http.begin(url);
+    if (body) http.addHeader("Content-Type", "application/json");
+    static const char* KEEP_HEADERS[] = { "Retry-After", "Location" };
+    http.collectHeaders(KEEP_HEADERS, 2);
+    int code = body ? http.POST(*body) : http.GET();
+    NetHealth::requestEnded(code);   // an answer: the internet is there; none: is it?
+    if (code == 429 || code == 503) hold(http.header("Retry-After").toInt(), code);   // its own "come back"
+    if (code <= 0 && url.startsWith("https://") && tls.lastError(tlsWhy, tlsWhyLen) == 0) tlsWhy[0] = '\0';
+    answer = code == 200 ? http.getString() : String();
+    location = http.header("Location");
+    http.end();
+    return code;
+}
+
+// POST JSON; Google's script answers through a 302 to another host (script.googleusercontent.com), whose
+// answer is then asked for with a GET of its own. Never by the library's own redirect: it sends the POST's
+// Content-Type and Content-Length along on that GET, and Google refuses it with 400 - every email request
+// of every clock failed so (2026-12-18, the family's clock; tried from the PC against the real service:
+// those two headers 400, without them 200). Only Google is believed (GoogleRoots.h), at every step: the
+// request carries the owner's address and the clock's key.
 // why: a failed one's reason for the log (NetHealth::describeFailure - host, time taken, TLS: a wrong clock
 // time or roots past 2036 show there).
 int post(const String& url, const String& body, String& answer, String* why = nullptr) {
     const int64_t startedMs = Uptime::ms();
     WiFiClientSecure tls;
     tls.setCACert(GOOGLE_ROOTS_PEM);
-    HTTPClient http;
-    http.setUserAgent("JewishClock");
-    http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    http.setTimeout(MAIL_REQUEST_TIMEOUT_MS);
-    if (url.startsWith("https://")) http.begin(tls, url); else http.begin(url);
-    http.addHeader("Content-Type", "application/json");
-    static const char* WAIT_HEADERS[] = { "Retry-After" };
-    http.collectHeaders(WAIT_HEADERS, 1);
-    int code = http.POST(body);
-    NetHealth::requestEnded(code);   // an answer: the internet is there; none: is it?
-    if (code == 429 || code == 503) hold(http.header("Retry-After").toInt(), code);   // its own "come back"
     char tlsWhy[80] = "";
-    if (code <= 0 && url.startsWith("https://") && tls.lastError(tlsWhy, sizeof tlsWhy) == 0) tlsWhy[0] = '\0';
-    answer = code == 200 ? http.getString() : String();
-    http.end();
-    if (why && code != 200) *why = NetHealth::describeFailure(code, NetHealth::hostOf(url), Uptime::ms() - startedMs, tlsWhy);
+    String location, asked = url;
+    int code = ask(tls, url, &body, answer, location, tlsWhy, sizeof tlsWhy);
+    if ((code == 302 || code == 303) && location.length()) {
+        asked = locationUrl(url, location);
+        code = ask(tls, asked, nullptr, answer, location, tlsWhy, sizeof tlsWhy);
+    }
+    if (why && code != 200) *why = NetHealth::describeFailure(code, NetHealth::hostOf(asked), Uptime::ms() - startedMs, tlsWhy);
     return code;
 }
 

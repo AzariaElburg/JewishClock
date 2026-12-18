@@ -287,6 +287,10 @@ re-telling the story.
   from 2.3.0 on. Test clocks never reach the real script (`sim_ports.NO_MAIL`); tests use
   `sim/mail_stand_in.py` (the script's protocol and limits, read from Code.gs). The family's address
   is only ever typed on their clock - never in a file that ships.
+  **Never let HTTPClient follow a POST's redirect** (2026-12-18): it keeps the POST's Content-Length on the
+  GET, and Google answers that 400 - no clock's email request ever worked until 2.2.4 (the stand-ins followed
+  cleanly and passed). UpdateMail.cpp post() takes Google's 302 and asks its address itself; the simulator's
+  HTTPClient POST and sim/mail_stand_in.py now behave as the library and Google do.
   2026-11-28 (the user): the clock asks daily whether its emails still go out ("status"); stopped by an
   email's link (a page with a button - scanners open links) = said in Settings + "Error - see Settings";
   every stop is emailed to the address; requests carry the clock's name; the service is believed only
@@ -384,9 +388,9 @@ re-telling the story.
   own icons drawn again); one today's version may not read: refused with the reason. A setting that rightly
   differs: `FROZEN_MAY_DIFFER` in resilience.py, with why. **Every release:** `python sim/make_frozen_excel.py
   <v>` at that release, from its own build (once - never remade), `utils/clean/check.py` on it, judged hits
-  `--allow-line` ("FILE > PART" for a line inside the .xlsx). **Only what we need, no growing chain** (the user,
-  2026-12-03): the family's version's file (their real exports are made by it) and the newest release's - at most
-  two; one that is neither is offered for removal at the release (never deleted unasked).
+  `--allow-line` ("FILE > PART" for a line inside the .xlsx). **Which stay** (the user, 2026-12-17): the family's
+  version's file always (their real exports are made by it - a rule of its own); the last two releases' files always;
+  no frozen Excel file younger than a week is ever removed. Any other may be offered for removal (never deleted unasked).
 - **Before handing over a version:** `utils/ap_tests.py` (over the clock's own
   Wi-Fi: page, settings import, update install, then factory reset + restore
   from the exported Excel file on the setup page, compared with the start).

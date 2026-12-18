@@ -250,11 +250,22 @@ class MailStandIn:
                     n = len(results)
                     results[n] = json.dumps(ans)
                 self.send_response(302)
-                self.send_header("Location", "/result/%d" % n)
+                self.send_header("Location", "%s/result/%d" % (stand.url.rsplit("/", 1)[0], n))   # whole, as Google's
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
             def do_GET(self):
+                # As Google's script.googleusercontent.com (tried 2026-12-18): a GET announcing a body that
+                # isn't there (Content-Length above 0) is refused 400 - what the core's HTTPClient sends when
+                # it follows the 302 itself; Content-Type alone, or Content-Length: 0, is answered.
+                if int(self.headers.get("Content-Length") or 0) > 0:
+                    with stand.lock:
+                        stand.requests.append({"http": 400})
+                    self.send_response(400)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    self.close_connection = True
+                    return
                 m = re.match(r"/result/(\d+)$", self.path)
                 data = results.get(int(m.group(1))) if m else None
                 if data is None:

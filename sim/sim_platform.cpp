@@ -252,9 +252,51 @@ std::string HTTPClient::caArg() {
     return "--cacert \"" + path + "\" ";
 }
 
-// ── POST (the update emails' service): as GET's live path below, with a body; curl -L follows a
-// 302/303 as GET without it, as the core's HTTPClient does. Only jcclock talks to services.
+// ── POST (the update emails' service): as GET's live path below, with a body. Redirects followed as the core's
+// HTTPClient follows them (see HTTPClient.h POST()), one curl request per step. Only jcclock talks to services.
 static void simSleepUntil(uint64_t targetMs);   // below, with the task (Sim::uptimeMs())
+int HTTPClient::sendOnce(const std::string& url, const char* method, const std::string* body,
+                         const std::vector<std::string>& headers, std::string& data,
+                         std::vector<std::pair<std::string, std::string>>& answerHeaders) {
+    data.clear();
+    answerHeaders.clear();
+    std::error_code ec;
+    stdfs::create_directories(Sim::httpCacheDir, ec);
+    std::string base = Sim::httpCacheDir + "/post_" + std::to_string(_getpid()) + "_" + std::to_string((uintptr_t)this);
+    std::string in = base + ".in", out = base + ".out", hdr = base + ".hdr";
+    std::string cmd = "curl.exe -s -m 60 -X " + std::string(method) + " " + caArg();
+    if (!ua_.empty()) cmd += "-A \"" + ua_ + "\" ";
+    for (const std::string& h : headers) cmd += "-H \"" + h + "\" ";
+    if (body) {
+        if (FILE* f = fopen(in.c_str(), "wb")) { fwrite(body->data(), 1, body->size(), f); fclose(f); }
+        cmd += "--data-binary \"@" + in + "\" ";
+    }
+    cmd += "-D \"" + hdr + "\" -o \"" + out + "\" \"" + url + "\"";
+    int rc = simRun(cmd);
+    int status = -1;
+    if (FILE* hf = rc == 0 ? fopen(hdr.c_str(), "rb") : nullptr) {
+        char line[512];
+        while (fgets(line, sizeof(line), hf)) {
+            int c;
+            if (!strncmp(line, "HTTP/", 5) && sscanf(strchr(line, ' ') ? strchr(line, ' ') : line, "%d", &c) == 1) { status = c; answerHeaders.clear(); }
+            else if (const char* colon = strchr(line, ':')) {
+                std::string name(line, colon - line), value(colon + 1);
+                while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ')) value.pop_back();
+                while (!value.empty() && value.front() == ' ') value.erase(0, 1);
+                answerHeaders.emplace_back(name, value);
+            }
+        }
+        fclose(hf);
+    }
+    if (FILE* fp = status > 0 ? fopen(out.c_str(), "rb") : nullptr) {
+        char buf[8192]; size_t n;
+        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) data.append(buf, n);
+        fclose(fp);
+    }
+    stdfs::remove(in, ec); stdfs::remove(out, ec); stdfs::remove(hdr, ec);
+    return status;
+}
+
 int HTTPClient::POST(const String& payload) {
     body_ = String();
     raw_.clear();
@@ -266,38 +308,30 @@ int HTTPClient::POST(const String& payload) {
         simSleepUntil(Sim::uptimeMs() + HTTPCLIENT_DEFAULT_TCP_TIMEOUT);
         return -1;
     }
-    std::error_code ec;
-    stdfs::create_directories(Sim::httpCacheDir, ec);
-    std::string base = Sim::httpCacheDir + "/post_" + std::to_string(_getpid()) + "_" + std::to_string((uintptr_t)this);
-    std::string in = base + ".in", out = base + ".out", hdr = base + ".hdr";
-    if (FILE* f = fopen(in.c_str(), "wb")) { fwrite(payload.c_str(), 1, payload.length(), f); fclose(f); }
-    std::string cmd = "curl.exe -s -m 60 " + std::string(follow_ ? "-L " : "") + caArg();
-    if (!ua_.empty()) cmd += "-A \"" + ua_ + "\" ";
-    for (const std::string& h : headers_) cmd += "-H \"" + h + "\" ";
-    cmd += "--data-binary \"@" + in + "\" -D \"" + hdr + "\" -o \"" + out + "\" \"" + url + "\"";
-    int rc = simRun(cmd);
-    int status = -1;
-    if (FILE* hf = rc == 0 ? fopen(hdr.c_str(), "rb") : nullptr) {
-        char line[512];
-        while (fgets(line, sizeof(line), hf)) {   // the last status line: the answer after any redirect
-            int c;
-            if (!strncmp(line, "HTTP/", 5) && sscanf(strchr(line, ' ') ? strchr(line, ' ') : line, "%d", &c) == 1) { status = c; got_.clear(); }
-            else if (const char* colon = strchr(line, ':')) {   // a header of that answer - kept if asked for (collectHeaders)
-                std::string name(line, colon - line), value(colon + 1);
-                while (!value.empty() && (value.back() == '\r' || value.back() == '\n' || value.back() == ' ')) value.pop_back();
-                while (!value.empty() && value.front() == ' ') value.erase(0, 1);
-                for (const std::string& w : want_) if (_stricmp(w.c_str(), name.c_str()) == 0) got_.emplace_back(name, value);
-            }
-        }
-        fclose(hf);
-    }
+    std::string body(payload.c_str(), payload.length());
+    std::string method = "POST";
+    bool withBody = true;
+    std::vector<std::string> headers = headers_;
+    if (!body.empty()) headers.push_back("Content-Length: " + std::to_string(body.size()));   // the library's, kept on every step
     std::string data;
-    if (FILE* fp = status > 0 ? fopen(out.c_str(), "rb") : nullptr) {
-        char buf[8192]; size_t n;
-        while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) data.append(buf, n);
-        fclose(fp);
+    std::vector<std::pair<std::string, std::string>> answer;
+    int status = -1;
+    const int REDIRECT_LIMIT = 10;   // the library's _redirectLimit default (HTTPClient.h 3.3.x)
+    for (int step = 0; step <= REDIRECT_LIMIT; step++) {
+        status = sendOnce(url, method.c_str(), withBody ? &body : nullptr, headers, data, answer);
+        std::string location;
+        for (auto& kv : answer) if (_stricmp(kv.first.c_str(), "Location") == 0) location = kv.second;
+        if (!follow_ || location.empty() || step == REDIRECT_LIMIT) break;
+        if (location[0] == '/') {   // a path on the same host
+            size_t scheme = url.find("://"), pathAt = scheme == std::string::npos ? std::string::npos : url.find('/', scheme + 3);
+            location = (pathAt == std::string::npos ? url : url.substr(0, pathAt)) + location;
+        }
+        if (status == 302 || status == 303) { method = "GET"; withBody = false; }
+        else if (!((status == 301 || status == 307) && (mode_ == HTTPC_FORCE_FOLLOW_REDIRECTS || method == "GET"))) break;
+        url = location;
     }
-    stdfs::remove(in, ec); stdfs::remove(out, ec); stdfs::remove(hdr, ec);
+    for (auto& kv : answer)
+        for (const std::string& w : want_) if (_stricmp(w.c_str(), kv.first.c_str()) == 0) got_.emplace_back(kv.first, kv.second);
     if (status <= 0) return -1;
     raw_ = data;
     body_ = String(data.c_str());

@@ -50,10 +50,13 @@ public:
         return false;
     }
     void setUserAgent(const String& ua) { ua_ = ua.c_str(); }
-    void setFollowRedirects(followRedirects_t f) { follow_ = f != HTTPC_DISABLE_FOLLOW_REDIRECTS; }
+    void setFollowRedirects(followRedirects_t f) { follow_ = f != HTTPC_DISABLE_FOLLOW_REDIRECTS; mode_ = f; }
     int GET();
-    // As the core's: the body sent; a 302/303 answer followed as GET without it (HTTPClient.cpp's own rule,
-    // what curl does too) - Google's script answers that way (UpdateMail.h).
+    // As the core's (HTTPClient.cpp sendRequest(), 3.3.x), followed one step at a time: a 302/303 as a GET
+    // without the body - but with every header the POST had, its Content-Length included (the library adds that
+    // to its own list and never takes it off; curl -L dropped both, and the simulator passed what the real clock
+    // failed: Google answers such a GET 400 - 2026-12-18); a 301/307 with the same method and body only when
+    // forced. Not followed: the redirect itself, its Location kept if asked for.
     int POST(const String& payload);
     String getString() { return body_; }
     int getSize() { return (int)raw_.size(); }
@@ -94,6 +97,11 @@ private:
     std::vector<std::string> want_;
     std::vector<std::pair<std::string, std::string>> got_;   // the last answer's headers (of want_)
     bool follow_ = false;
+    followRedirects_t mode_ = HTTPC_DISABLE_FOLLOW_REDIRECTS;
     const char* ca_ = nullptr;   // the client's setCACert() roots (nullptr = setInsecure / plain)
     std::string caArg();         // curl's --cacert for them, or ""
+    // One request of POST(): curl without -L; the status, the body, every header of the answer (name, value)
+    int sendOnce(const std::string& url, const char* method, const std::string* body,
+                 const std::vector<std::string>& headers, std::string& data,
+                 std::vector<std::pair<std::string, std::string>>& answerHeaders);
 };
