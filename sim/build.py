@@ -25,7 +25,7 @@ ARDUINOJSON = LIBDEPS / "esp32s3" / "ArduinoJson" / "src"
 
 # The clock's code that decides and draws what is on screen - unchanged.
 CLOCK_SOURCES = ["Calendar", "MessageAggregator", "JewishDateEngine", "Display", "Font",
-                 "lang", "Storage", "SettingsLock", "TimeText", "FileTools", "LogLevel", "GeolocationService", "SunTimes", "ImageLibrary", "Tunables", "NetHealth", "LogTools", "Problems", "ServerWaits"]
+                 "lang", "Storage", "SettingsLock", "TimeText", "FileTools", "LogLevel", "GeolocationService", "SunTimes", "ImageLibrary", "Tunables", "NetHealth", "LogTools", "Problems", "ServerWaits", "HealthRecord"]
 SIM_SOURCES = ["sim_main", "sim_platform", "sim_fs", "sim_modules", "sim_win", "sim_coverage"]
 
 
@@ -63,6 +63,18 @@ def link(cmd, exe):
     the name the program looks for, and moves along with it."""
     import subprocess as sp
     import time
+    # A test program asked only to build (run_all_tests' "build-tests" step, every pass): the same command over the same
+    # sources and headers as its last build here = it builds - not built again (2026-12-20: 5 programs, ~1 min of every
+    # pass, as the simulators' builds are reused by fingerprint). Any other caller builds as ever; every link notes
+    # what it was made from (a failed one leaves no claim).
+    build_only = "--build-only" in sys.argv and Path(sys.argv[0]).stem != "build"
+    marker = exe.with_suffix(".linked")
+    # (the version file counts only for a program that names it - a test program's folder holds it without compiling it)
+    fp = fingerprint(cmd, command_inputs(cmd), skip=() if any(str(c).endswith(VERSION_FILE) for c in cmd) else (VERSION_FILE,))
+    if build_only and exe.exists() and marker.exists() and marker.read_text(encoding="utf-8").strip() == fp:
+        print("OK: built %s (unchanged since its last build - reused)" % exe)
+        sys.exit(0)
+    marker.unlink(missing_ok=True)
     tmp = exe.parent / ".new"
     tmp.mkdir(parents=True, exist_ok=True)
     new = tmp / exe.name
@@ -82,6 +94,10 @@ def link(cmd, exe):
         os.replace(new_pdb, pdb)
     elif pdb.exists():
         pdb.unlink()   # an older build's: its names would not fit this one
+    try:
+        marker.write_text(fp, encoding="utf-8")
+    except OSError:
+        pass   # no claim: the next build-only asks the compiler again
     # A test program asked only to build (run_all_tests' "build-tests" step, 2026-12-06: a test's own build broke
     # with a change and was found only when the test ran, an hour into a loop): built - not run.
     if "--build-only" in sys.argv and Path(sys.argv[0]).stem != "build":
@@ -93,11 +109,18 @@ def link(cmd, exe):
 CODE_SUFFIXES = {".c", ".cpp", ".cc", ".h", ".hpp", ".inc", ".ipp"}   # what a compiler reads (a file named alone counts whatever it is)
 
 
-def fingerprint(cmd, roots=(), extra=""):
+VERSION_FILE = "Version.cpp"   # src/: written by every build from the version it was told (scripts/gen_version.py, build_clock.py)
+
+
+def fingerprint(cmd, roots=(), extra="", skip=()):
     """What a build makes its program from (2026-11-30: an unchanged build is reused, not redone - ~1.5 min of
     every test pass): the whole command, and the contents of every source/header file in `roots` (the -I folders,
     the sources' folders - a folder named in the command counts by its files; ArduinoJson by its path, pinned)
-    plus `extra` (e.g. the pinned version). Any change - a file, a flag, a define, another --tree - changes it."""
+    plus `extra` (e.g. the pinned version). Any change - a file, a flag, a define, another --tree - changes it.
+    `skip`: file names left out - VERSION_FILE for what doesn't compile it (the screen simulator) or names its version
+    in `extra` (the firmware): the version file is rewritten by every other build of another version name (a loop's
+    real-timer firmware build, a copy of the project over it) and made those builds look changed - jcsim, the
+    firmware of a pass and the quick firmware were built again for nothing (2026-12-20)."""
     import hashlib
     h = hashlib.sha256()
     h.update("\0".join(str(c) for c in cmd).encode("utf-8"))
@@ -107,6 +130,8 @@ def fingerprint(cmd, roots=(), extra=""):
         root = Path(root)
         files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file() and p.suffix in CODE_SUFFIXES)
         for p in files:
+            if p.name in skip:
+                continue
             key = str(p.resolve()).lower()
             if key in seen:
                 continue
@@ -114,6 +139,20 @@ def fingerprint(cmd, roots=(), extra=""):
             h.update(key.encode("utf-8"))
             h.update(p.read_bytes())
     return h.hexdigest()
+
+
+def command_inputs(cmd):
+    """What a compile command reads, for fingerprint(): every -I folder, every code file named in it (sources and
+    -include headers) and the folder of each source (a quoted #include is looked for there first). ArduinoJson (-isystem)
+    is pinned by its path, as in every build's fingerprint."""
+    roots = []
+    for i, c in enumerate(cmd):
+        c = str(c)
+        if c == "-I" and i + 1 < len(cmd):
+            roots.append(str(cmd[i + 1]))
+        elif Path(c).suffix in CODE_SUFFIXES and Path(c).is_file():
+            roots += [c, str(Path(c).parent)]
+    return roots
 
 
 def up_to_date(exe, fp):
@@ -173,7 +212,7 @@ def main():
              "-Werror=format"] + WARNINGS   # a log line whose values don't match its text (DiagnosticLog.h record()) stops the build
     sources = [str(SIM / (s + ".cpp")) for s in SIM_SOURCES] + [str(CODE / "src" / (s + ".cpp")) for s in CLOCK_SOURCES]
     # --exe PATH (above): build somewhere else (e.g. while a test is using jcsim.exe).
-    fp = fingerprint(flags + sources, [SIM, CODE / "src", CODE / "include"])
+    fp = fingerprint(flags + sources, [SIM, CODE / "src", CODE / "include"], skip=(VERSION_FILE,))   # not compiled here (sim_modules.cpp has its own)
     if up_to_date(exe, fp) and "--force" not in sys.argv:
         print("OK:", exe, "(unchanged since its last build - reused)")
         return

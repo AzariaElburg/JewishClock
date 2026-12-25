@@ -19,3 +19,10 @@ typedef struct { ip4_addr_t ip4; uint8_t type; } ip_addr_t;   // type 0 = IPv4
 typedef void (*dns_found_callback)(const char* name, const ip_addr_t* ipaddr, void* arg);
 err_t dns_gethostbyname_addrtype(const char* hostname, ip_addr_t* addr, dns_found_callback found, void* arg, uint8_t type);
 err_t dns_gethostbyname(const char* hostname, ip_addr_t* addr, dns_found_callback found, void* arg);
+// The name servers (2026-12-18), as esp-lwip keeps them (ESP-IDF 5.5.5's lwipopts.h): three slots, the network's
+// DHCP never writes the last. sim/sim_net.cpp asks them in turn as lwIP does.
+#define DNS_MAX_SERVERS 3
+#define DNS_FALLBACK_SERVER_INDEX (DNS_MAX_SERVERS - 1)
+void dns_setserver(uint8_t numdns, const ip_addr_t* dnsserver);
+const ip_addr_t* dns_getserver(uint8_t numdns);
+#define ip_addr_isany(ipaddr) ((ipaddr) == nullptr || (ipaddr)->ip4.addr == 0)

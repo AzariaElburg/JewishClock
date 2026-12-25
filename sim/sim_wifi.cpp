@@ -237,7 +237,7 @@ bool Sim::worldBlocks(const std::string& word) {
     return false;
 }
 // A URL's host is a name (not a dotted address): it needs the name service.
-static bool urlHostIsName(const std::string& url) {
+bool Sim::urlHostIsName(const std::string& url) {
     size_t s = url.find("://");
     size_t from = s == std::string::npos ? 0 : s + 3;
     size_t to = url.find_first_of(":/", from);
@@ -247,12 +247,12 @@ static bool urlHostIsName(const std::string& url) {
     return sscanf(host.c_str(), "%u.%u.%u.%u%c", &a, &b, &c, &d, &rest) != 4;
 }
 bool Sim::serviceBlocked(const std::string& what) {
-    // "dns" (2026-12-14): the network's name service doesn't answer - every download by name fails (as no connection)
-    if (what != "ntp" && what.compare(0, 4, "ntp:") != 0 && worldBlocks("dns") && urlHostIsName(what)) return true;
+    // "dns" / "outside_dns": a download's name lookup goes through lwIP's name servers (Sim::nameServersAnswer(),
+    // asked by the HTTPClient stand-in before the download - 2026-12-18), not here
     for (auto& b : g_blocked) {
         if (b.compare(0, 8, "garbage:") == 0 || b.compare(0, 4, "cut:") == 0 || b.compare(0, 10, "emptyjson:") == 0
             || b.compare(0, 10, "ratelimit:") == 0 || b.compare(0, 9, "retry429:") == 0) continue;   // fake answers, not blocked
-        if (b == "dns" || b == "ping") continue;   // whole kinds of traffic (worldBlocks()), not a part of a URL
+        if (b == "dns" || b == "outside_dns" || b == "ping") continue;   // whole kinds of traffic (worldBlocks()), not a part of a URL
         if (what == "ntp" ? b == "ntp" : (b != "ntp" && what.find(b) != std::string::npos)) return true;
     }
     return false;
@@ -278,6 +278,7 @@ void Sim::wifiPumpEvents() {
         Pending p = g_events.front(); g_events.pop_front();
         if (p.ev == ARDUINO_EVENT_WIFI_STA_GOT_IP) {
             if (g_joined < 0) continue;   // dropped meanwhile
+            Sim::dhcpGaveNameServer();   // the lease: its name server in, before the address is announced (as lwIP's DHCP)
             g_ipUp = true; g_status = WL_CONNECTED;
         }
         for (auto& h : WiFi.handlers_) h(p.ev, p.info);

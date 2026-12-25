@@ -6,6 +6,7 @@
 #include "Display.h"
 #include "Texts.h"
 #include "FileTools.h"
+#include "HealthRecord.h"
 
 #include <LittleFS.h>
 #include <esp_system.h>
@@ -119,17 +120,25 @@ int formatLine(char* line, size_t cap, const char* category, const char* msg, bo
     return n;
 }
 
+// The two files' sizes as the log itself knows them (DiagnosticLog::fileBytes() for the hourly health record: read
+// without a lock and without touching the flash). Set where a flush looks at the file anyway.
+std::atomic<size_t> s_curBytes{0}, s_oldBytes{0};
+std::atomic<uint32_t> s_lostLinesTotal{0};   // lines not kept since the start, also lock-free (lostLines())
+
 // "" when the log's file was started anew or had room; else why it couldn't be.
 String rotateIfNeeded() {
     File f = LittleFS.open(LOG_PATH, "r");
     size_t sz = f ? f.size() : 0;
     if (f) f.close();
+    s_curBytes = sz;
     if (sz < MAX_LOG_BYTES) return String();
 
     if (LittleFS.exists(LOG_OLD_PATH) && !FileTools::remove(LOG_OLD_PATH))
         return String(Texts::logRemovingPreviousFileFailedErrorNumber) + errno;
     if (!FileTools::rename(LOG_PATH, LOG_OLD_PATH))
         return String(Texts::logRenamingFileFailedErrorNumber) + errno;
+    s_oldBytes = sz;
+    s_curBytes = 0;
     return String();
 }
 
@@ -180,6 +189,7 @@ void flush() {
             wrote = f.write((const uint8_t*)batch, len);
             err = errno;
             f.close();
+            s_curBytes += wrote;
         }
         if (wrote < len) {   // kept count of, said at the next good write
             uint32_t lines = linesIn(batch + wrote, len - wrote);   // a line cut part-way counts: its end is there
@@ -189,9 +199,11 @@ void flush() {
                 snprintf(s_unsaid.why, sizeof s_unsaid.why, Texts::logOperationFailedErrorAndFlashFree,
                          opened ? "writing" : Texts::logOpeningTheFile, err, (unsigned)FileTools::freeBytes());
             s_stats.lostLines += lines;
+            s_lostLinesTotal += lines;
             s_stats.lostBytes += len - wrote;
         }
         uint32_t us = (uint32_t)(Uptime::us() - t0);
+        HealthRecord::noteLogWrite(us);   // lock-free: the hourly health record's timing of log writes
         s_stats.writes++;
         if (us > LOG_WRITE_SLOW_US)  s_stats.over50ms++;
         if (us > LOG_WRITE_VERY_SLOW_US) s_stats.over100ms++;
@@ -217,8 +229,16 @@ void DiagnosticLog::begin() {
     s_fileMutex = xSemaphoreCreateMutex();
     if (!LittleFS.exists(FS_LOG_DIR)) LittleFS.mkdir(FS_LOG_DIR);
     if (!pendingValid()) pendingClear();   // power-on: noise, not lines
+    for (int old = 0; old < 2; old++) {    // the files' sizes, for fileBytes()
+        File f = LittleFS.open(old ? LOG_OLD_PATH : LOG_PATH, "r");
+        (old ? s_oldBytes : s_curBytes) = f ? f.size() : 0;
+        if (f) f.close();
+    }
     flush();                               // lines from before a restart/crash
 }
+
+size_t DiagnosticLog::fileBytes() { return s_curBytes.load() + s_oldBytes.load(); }
+uint32_t DiagnosticLog::lostLines() { return s_lostLinesTotal.load(); }
 
 size_t DiagnosticLog::growthLeft() {
     size_t used = 0;
@@ -281,6 +301,7 @@ void DiagnosticLog::vrecord(const char* category, const char* fmt, va_list args)
         if (!s_oldestPendingMs) s_oldestPendingMs = nowMs | 1;
     } else {   // the file could not take the waiting lines: this one is lost - counted, said later
         s_dropped++;
+        s_lostLinesTotal++;
         s_droppedBytes += n;
     }
     bool due = s_pending.len >= PENDING_FLUSH_BYTES;   // else loop() writes them

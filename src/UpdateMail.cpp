@@ -80,6 +80,13 @@ int64_t s_statusWait = MAIL_STATUS_FIRST_MS;
 String s_stoppedTo, s_stoppedHow;        // "" = nothing to say (under s_lock)
 String s_stopKey;                        // a stop not handed over yet (stop() -> loop()); under s_lock
 
+// When the clock itself will next ask the service, without anyone pressing anything (published by loop() every
+// pass, read live by questionPending()): "now" (0) for a stop or a setup-page code waiting to go, the queued update
+// email's retry, else the daily question. Ignores the hold and the network: a question due while the service asked
+// the clock to wait (or while offline) goes the moment that ends - it is still coming.
+const int64_t NO_OWN_QUESTION = INT64_MAX;
+std::atomic<int64_t> s_ownQuestionDueAtMs{NO_OWN_QUESTION};
+
 String stoppedText(const String& to, const String& how) {   // Settings' reason: the same words every time for one stop
     return Texts::fill(how == "link" ? Texts::answerEmailStoppedByLink
                        : how == "expired" ? Texts::answerEmailStoppedExpired : Texts::answerEmailStoppedByService, to);
@@ -168,7 +175,7 @@ int ask(WiFiClientSecure& tls, const String& url, const String* body, String& an
     static const char* KEEP_HEADERS[] = { "Retry-After", "Location" };
     http.collectHeaders(KEEP_HEADERS, 2);
     int code = body ? http.POST(*body) : http.GET();
-    NetHealth::requestEnded(code);   // an answer: the internet is there; none: is it?
+    NetHealth::requestEnded(code, NetHealth::Asker::MAIL_SERVICE);   // an answer: the internet is there; none: is it?
     if (code == 429 || code == 503) hold(http.header("Retry-After").toInt(), code);   // its own "come back"
     if (code <= 0 && url.startsWith("https://") && tls.lastError(tlsWhy, tlsWhyLen) == 0) tlsWhy[0] = '\0';
     answer = code == 200 ? http.getString() : String();
@@ -485,7 +492,21 @@ void queueFailed(const String& version, const String& backTo) {
     s_retry.stop();
 }
 
-void loop(AppConfig& cfg) {
+// The moment (uptime) the clock's own next question to the service is due, from the same conditions loop() asks by:
+// a stop that found a request out, an address typed on the setup page (its code), the queued update email (its
+// retry timer), else the daily question - never two kinds at once, as loop() takes them in this order.
+static int64_t ownQuestionDueAtMs(const AppConfig& cfg) {
+    if (!s_queueRead) return NO_OWN_QUESTION;   // the first pass reads the files and starts the daily timer
+    bool stopWaiting;
+    { std::lock_guard<std::mutex> g(s_lock); stopWaiting = s_stopKey.length() > 0; }
+    if (stopWaiting || cfg.mailAskCode) return 0;
+    int64_t now = Uptime::ms();
+    if (s_queued) return s_retry.running() ? now - s_retry.elapsedMs(now) + s_retryWait : 0;
+    if (cfg.mailTo[0] && cfg.mailKey[0] && s_statusTimer.running()) return now - s_statusTimer.elapsedMs(now) + s_statusWait;
+    return NO_OWN_QUESTION;
+}
+
+static void loopStep(AppConfig& cfg) {
     static Timer every;
     if (every.running() && !every.passed(MAIL_LOOP_MINIMUM_GAP_MS)) return;
     every.start();
@@ -551,6 +572,19 @@ void loop(AppConfig& cfg) {
     if (cfg.mailTo[0] && cfg.mailKey[0] && s_statusTimer.passed(s_statusWait)) askStatus(cfg);
 }
 
+void loop(AppConfig& cfg) {
+    loopStep(cfg);
+    // After every pass, also the passes the step skips: the due moment follows what the step just changed. A moment
+    // read between a result's arrival and this line is the old one, which reads "coming" - never "not coming" too early.
+    s_ownQuestionDueAtMs = ownQuestionDueAtMs(cfg);
+}
+
+bool questionPending() {
+    if (s_busy) return true;   // a request is out (ours or the person's), or its answer not yet put into the settings
+    int64_t dueAt = s_ownQuestionDueAtMs;
+    return dueAt != NO_OWN_QUESTION && Uptime::ms() >= dueAt;
+}
+
 void runInTask() {
     Job job;
     {
@@ -566,7 +600,10 @@ void runInTask() {
     r.http = code;
     if (code == 200) {
         JsonDocument d;
-        if (deserializeJson(d, answer)) { r.error = "server"; why = NetHealth::describeAnswer(Texts::answerNotJson, answer); }
+        if (DeserializationError err = deserializeJson(d, answer)) {   // the library's code in the reason (NoMemory is the clock's)
+            r.error = "server";
+            why = NetHealth::describeAnswer((String(Texts::answerNotReadable) + err.c_str()).c_str(), answer);
+        }
         else {
             r.ok = d["ok"] | false;
             r.error = d["error"] | "";

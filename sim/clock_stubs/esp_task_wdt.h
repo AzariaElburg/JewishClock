@@ -1,5 +1,5 @@
 #pragma once
-// PC stand-in (jcclock): the 20 s loop watchdog, kept by sim_clock_main.cpp -
+// PC stand-in (jcclock): the loop watchdog (main.cpp WDT_TIMEOUT_SEC, passed in), kept by sim_clock_main.cpp -
 // a loop() that doesn't come back in time restarts the simulated clock with
 // reset reason TASK_WDT, as on the clock.
 #include "esp_err.h"

@@ -148,10 +148,14 @@ def main():
     if "--no-build" in sys.argv:   # the tree only: nudged_build.py --src takes it on (quick_build.py --variant both)
         print("OK: scrambled tree", TREE)
         return 0
-    # jcclock from the scrambled tree, put where the tests take it; jcsim the same
-    r = subprocess.run([PY, str(ROOT / "sim" / "build_clock.py"), "--tree", str(TREE), "--scrambled"])
-    if r.returncode:
-        return r.returncode
+    # jcclock from the scrambled tree, put where the tests take it; jcsim the same. --no-clock / --no-sim: only the
+    # other one (quick_build.py --variant words takes the full simulator of one build and the screen simulator of another)
+    if "--no-clock" not in sys.argv:
+        r = subprocess.run([PY, str(ROOT / "sim" / "build_clock.py"), "--tree", str(TREE), "--scrambled"])
+        if r.returncode:
+            return r.returncode
+    if "--no-sim" in sys.argv:
+        return 0
     r = subprocess.run([PY, str(ROOT / "sim" / "build.py"), "--tree", str(TREE)])
     return r.returncode
 

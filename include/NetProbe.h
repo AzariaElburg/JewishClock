@@ -22,4 +22,8 @@ enum class Asked : uint8_t { ADDRESS, NONE, FROM_MEMORY, NOT_ASKED };
 // NOT_ASKED; `tookMs`: how long the answer took.
 Asked       askName(const char* name, int64_t waitMs, int& err, int64_t& tookMs);
 
+// The backup name servers (Config.h BACKUP_NAME_SERVERS) put into lwIP's empty slots - called each time the clock
+// gets its address on a network (a lease's start clears the network's slots). Any task; done on lwIP's own.
+void        addBackupNameServers();
+
 }  // namespace NetProbe

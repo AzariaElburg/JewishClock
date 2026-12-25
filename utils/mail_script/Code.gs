@@ -58,9 +58,9 @@ const LIMITS = {
   DAILY_MIN_HOURS: 20,       // daily() does its round at most this often (anyone could call it)
 };
 // The public update feed (Config.h UPDATE_FEED_REPO): each release carries "whats-new.txt" (utils/github_release.py)
-// The first is Config.h's; the second is the retired feed, until it is deleted (2.2.2, the bridge, is only there -
-// CLAUDE.md "One public repository"): asked in order, the first that has the file wins.
-const FEED_REPOS = ['AzariaElburg/JewishClock', 'AzariaElburg/JewishClock-Updates'];
+// Asked in order, the first that has the file wins. Only Config.h's since 2026-12-18: the retired feed (2.2.2, the
+// bridge) is private now - an anonymous fetch can't read it.
+const FEED_REPOS = ['AzariaElburg/JewishClock'];
 const SENDER = 'JewishClock Updates';
 const DAY_MS = 24 * 3600 * 1000;
 
@@ -200,7 +200,8 @@ function register_(req) {
     '',
     'The code is: ' + code,
     '',
-    'Type it into the clock\'s Settings within ' + LIMITS.CODE_MINUTES + ' minutes.',
+    'To confirm it, within ' + LIMITS.CODE_MINUTES + ' minutes: open the clock\'s page in a browser, go to',
+    'Settings > Clock software > Update emails, type the code into the Code box and press Confirm.',
     'If this wasn\'t you, ignore this email: nothing happens without the code.',
   ], null, blockLink_(email));
   return { ok: true, minutes: LIMITS.CODE_MINUTES };

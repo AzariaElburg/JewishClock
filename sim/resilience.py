@@ -47,6 +47,7 @@ from clock_facts import build_words, fill_flash, flash_full_before_its_write, ke
 from pc_time import now as pc_now  # noqa: E402 - the PC's time to the microsecond (time.time() ticks 15.6 ms on Windows)
 from time_relay import ensure_relay  # noqa: E402 - the test clocks' time server
 from restart_watch import follow_restart, report as restart_report  # noqa: E402 - every wait for a restart
+from health_table import Table, HOUR, NOTE, FIRMWARE, REASON, FIXED  # noqa: E402 - the health record's file as a table (its format's own words)
 HOME, AP, CTL = urls("resilience")   # its own ports, not the work simulator's (sim_ports.py)
 SUMMARY = None   # a drill run by --jobs: its own lines file (_logs/<drill>.txt), merged by the parent
 SLOT_PORTS = 20  # --jobs: drill clock k runs on the drills' ports + k * this (8180..8330 for 8 at once)
@@ -252,13 +253,32 @@ def rounds_reading(n, timeout=20):
     return got
 
 
-def point_ntp_at(srv):
-    """The simulated clock's time questions (127.x port 123) to the drill's FakeTimeServers - asked
-    until the simulator says "ok" (2026-11-21, a heavily loaded run: one call before its control port
-    answered was lost, and the whole NTP drill ran against nothing)."""
-    ok = wait(lambda: ctl("/ntp-port?port=%d" % srv.port) == b"ok", 60, 0.5)
-    check("the drill's time servers in place (the simulator answered)", ok)
+def ntp_in_place(srv, what="the stand-in NTP servers"):
+    """The simulated clock's time questions (127.x port 123) go to the drill's FakeTimeServers - from the clock's
+    start: the drill gave the port to the clock when it started it (Clock(ntp_port=srv.port), JC_NTP_LOCAL_PORT),
+    so no question can leave before it is known (2026-12-22; until then /ntp-port told the running clock, and the
+    first question, seconds after the start, could go to nothing). This only checks what the simulator itself says
+    it has (/state "ntpLocalPort"), once it answers - after any start or restart, the drill's or the clock's own."""
+    ok = wait(lambda: state().get("ntpLocalPort") == srv.port, 60, 0.25)
+    check("%s in place from the clock's start (the simulator's own port: %s, the servers': %d)" % (what, state().get("ntpLocalPort"), srv.port), ok)
     return ok
+
+
+def reached_the_servers(c, srv, ip, asked_before, what):
+    """Every question the clock logged as sent to `ip` since its last start reached the stand-in server (a question
+    lost on the way is one fewer there than in the clock's own log - the marker; never a count of seconds). The
+    stand-in's count since the drill's mark `asked_before` (len(srv.asked[ip]) taken before the clock started); the
+    clock's own "packet sent" lines are the other side. At least one question: nothing logged is nothing proved -
+    the first is waited for by its own line (it goes out 5-8 s after a start). A question sent just now may still be
+    on its way: a few seconds for the two to meet."""
+    must(lambda: ntp_asks_in_log(c, ip), 60, 0.25, "%s: the clock's first question to %s logged" % (what, ip))
+
+    def both():
+        sent = len(ntp_asks_in_log(c, ip))
+        return sent if sent and len(srv.asked[ip]) - asked_before == sent else None
+    got = wait(both, 10, 0.1)
+    return check("%s: every question the clock logged as sent reached the time server (clock's log %d, the server %d)"
+                 % (what, len(ntp_asks_in_log(c, ip)), len(srv.asked[ip]) - asked_before), got)
 
 
 def ntp_sync():
@@ -323,6 +343,32 @@ def saved_config(c):
         return json.loads(read_clock_text(c.fs / "config.json"))
     except Exception:
         return {}
+
+
+def internet_checks(c, log=None):
+    """The internet checks this start of the clock began, each by who asked for it: the names (Texts) of the cause lines
+    "internet check started, after <who>" (NetHealth.h Asker; 2026-12-19, the user: "mark the requests so we know which
+    one"). The first to ask is named, the clock adds "and N more" - the whole line starts with the cause's own words.
+    A drill counts the checks of the cause it is testing - and fails on one of another cause that nothing it did explains
+    (a test clock's own first ask of its feed used to be one: the feed stand-in answers it now, no check follows)."""
+    log = c.diag_this_start() if log is None else log
+    causes = {n: W().text(n) for n in W().texts if n.startswith("logInternetCheckAsker")}
+    found = []
+    for (who,) in W().values("logInternetCheckStartedAfter", log):
+        found.append(next((n for n, t in causes.items() if who.startswith(t)), "unknown: " + who))
+    return found
+
+
+def checks_of(c, *causes, log=None):
+    """How many of the clock's internet checks of this start were asked for by one of these causes (Texts names)."""
+    return sum(1 for n in internet_checks(c, log) if n in causes)
+
+
+def no_other_internet_checks(c, what, *causes, log=None):
+    """A failed check, saying which, when an internet check of this start was asked for by none of `causes` - what the
+    drill itself set going. Never skipped: a check nobody here asked for is evidence, not noise."""
+    other = [n for n in internet_checks(c, log) if n not in causes]
+    return check("%s: no internet check asked for by anything but what the drill did" % what, not other, other)
 
 
 def steady(fn, still_s=2.0, timeout=60):
@@ -429,7 +475,7 @@ def keep_logs(d):
 
 class Clock:
     """One fresh simulated clock for one drill."""
-    def __init__(self, name, exe=EXE, world=None, cfg=None, priority=None, real_ntp=False):
+    def __init__(self, name, exe=EXE, world=None, cfg=None, priority=None, real_ntp=False, ntp_port=0):
         # Never beside another clock on the same ports: its notes went to the work
         # simulator and stop() switched that one off (2026-11-07). A clock still ending
         # (the drill before, same slot) gets a few seconds.
@@ -457,6 +503,10 @@ class Clock:
             older_version_flash(self.state, Path(exe).parent.name)
             self.exe = EXE
         self.real_ntp = real_ntp   # the real time servers (the family's version knows the relay too)
+        # The drill's own time servers (FakeTimeServers, started BEFORE the clock): their port goes to the clock at
+        # EVERY start it makes, this one and each start() after a stop() - JC_NTP_LOCAL_PORT, read by the simulator
+        # before the clock runs. Restarts the clock makes itself (power cut, reset, crash: the same supervisor) keep it.
+        self.ntp_port = ntp_port
         self.logf = open(self.dir / "run.log", "wb")
         self.start()
 
@@ -472,6 +522,9 @@ class Clock:
             env.pop("JC_NET_CHECK_LOCAL", None)   # ... and the real internet check, as a clock out there
             env.pop("JC_HEBCAL_STAND_IN", None)   # ... and the real Hebcal
             env.pop("JC_NAME_STAND_IN", None)     # ... and this PC's own name lookups
+        env.pop("JC_NTP_LOCAL_PORT", None)        # a drill's own servers only where it says so - never one inherited from another run
+        if self.ntp_port:
+            env["JC_NTP_LOCAL_PORT"] = str(self.ntp_port)
         self.p = subprocess.Popen([str(exe), "--fs", str(self.fs), "--state", str(self.state), "--verbose"] + ports,
                                   stdout=self.logf, stderr=subprocess.STDOUT, cwd=str(self.dir),
                                   env=dict(env, JC_TITLE="Test (resilience)", **({"JC_PRIORITY": self.priority} if self.priority else {}),
@@ -624,7 +677,7 @@ def drill_boot_line():
         api_post("/api/config", {"rotationMode": 1})   # scrolling: frames go out all the time
         time.sleep(3)   # pause-ok: frames go out for a while before the hang the watchdog must catch
         n1 = starts(c)   # before the hang: the watchdog's reset is the clock's own new start, not "not answering" (a frozen clock)
-        ctl("/panel-stuck?ms=40000")
+        ctl("/panel-stuck?ms=%d" % ((tunables()["WDT_TIMEOUT_SEC"] + 20) * 1000))   # the clock's watchdog + 20 s: it was a typed 40000 (2026-12-19)
         check("a hung step: the watchdog resets the clock", follow_restart(lambda: starts(c), up, n1, "boot_line: the watchdog's restart", log))
         must(synced, 120, 1.0, "boot_line: the clock synced after the watchdog's restart")
         b = boots()
@@ -639,10 +692,11 @@ def drill_no_address():
     """Networks that take the clock but give it no address (2026-11-18, from the coverage list - no
     DHCP, or its pool full): the address taken back while on one -> noticed, connecting again; none
     on any network -> three tries, then its own Wi-Fi (setup mode); addresses again -> back on a
-    network by itself (it tries every 2 minutes) and online."""
+    network by itself (its retry, PORTAL_RETRY_MS) and online."""
     c = Clock("no_address")
     try:
         must(synced, 90, 1.0, "no_address: the clock synced at its start")
+        retry_s = tunables()["PORTAL_RETRY_MS"] / 1000   # the clock's own retry of its networks (asked while its page answers)
         w = default_world()
         for n in w["networks"]:
             n["dhcp"] = False
@@ -654,7 +708,7 @@ def drill_no_address():
         for n in w["networks"]:
             n["dhcp"] = True
         ctl("/world", json.dumps(w).encode())
-        check("addresses again: back on a network by itself", wait(lambda: state().get("sta"), 200, 2))
+        check("addresses again: back on a network by itself (its retry, %.0f s)" % retry_s, wait(lambda: state().get("sta"), retry_s + 90, 2))
         check("... and online (time, page)", wait(synced, 90) and wait(up, 30))
     finally:
         c.stop()
@@ -693,30 +747,47 @@ def low_memory_rounds(c):
                 errors.append("%s: %r" % (kind, e))
                 time.sleep(0.5)   # pause-ok: after an error, the load goes on a moment later
 
-    t0 = time.time()
+    # Whether an amount is too small for the answer is the clock's to say, not assumed: at 0.5% the answer fitted
+    # when no upload had landed before the parse (2026-12-17) and the round failed for it. Each round reads its
+    # refresh's own answer (calendarAsk -> /api/status "calendarDownload"); the drill needs at least one round where
+    # the answer did not fit - else it proved nothing.
+    def answer_to(ask):
+        d = jget(HOME, "/api/status").get("calendarDownload") or {}
+        return d if d.get("ask", 0) >= ask > 0 else None
+
+    t0, too_big = time.time(), []
     for i, pct in enumerate(LOW_MEMORY_ROUNDS):
         ctl("/psram-hog?free_pct=%s" % pct)
         before, ok_before = unusable(), works_again()
-        http(HOME, "/api/calendar/refresh", data=b"")
+        ask = json.loads(http(HOME, "/api/calendar/refresh", data=b"") or b"{}").get("calendarAsk", 0)
         ts = [threading.Thread(target=hammer, args=(k, 100 * i + j + 11)) for j, k in enumerate(["page", "page", "upload"])]
         for th in ts:
             th.start()
-        parsed = wait(lambda b=before: unusable() > b or crashed_or_restarted(c), 60, 0.2)
-        time.sleep(1)   # what follows the failed parse (the document freed, the retry set) - with the page still busy; pause-ok: the overlap on purpose
+        got = wait(lambda: crashed_or_restarted(c) or answer_to(ask), 60, 0.2)
+        time.sleep(1)   # what follows the parse (the document freed, the retry set) - with the page still busy; pause-ok: the overlap on purpose
         stop.set()
         for th in ts:
             th.join()
         stop.clear()
-        check("%s%% free: the calendar's answer too big for memory - said, page and uploads answered, no crash"
-              % pct, parsed and not crashed_or_restarted(c) and not errors, errors[:3])
+        d = answer_to(ask) if got and not crashed_or_restarted(c) else None
+        fitted = bool(d and d.get("ok"))
+        if not fitted:
+            too_big.append(pct)
+        check("%s%% free: the calendar's answer %s - page and uploads answered, no crash"
+              % (pct, "fitted, taken" if fitted else "too big for memory, said as the clock's memory (not the service)"),
+              d is not None and not errors and (fitted or (unusable() > before and W().has("answerCalendarCauseNoMemory", d.get("why", "")))),
+              (d, errors[:3]))
         ctl("/psram-hog?free_pct=-1")
-        if crashed_or_restarted(c):
+        if crashed_or_restarted(c) or d is None:
             break
-        back = wait(lambda b=ok_before: works_again() > b, 90, 0.5)   # the retry (Calendar.cpp retryWaitMs) with memory back
-        check("... memory back: the next download works", back)
-        if not back:
-            break
-    log("   (%d low-memory rounds in %.0f s)" % (len(LOW_MEMORY_ROUNDS), time.time() - t0))
+        if not fitted:
+            back = wait(lambda b=ok_before: works_again() > b, 90, 0.5)   # the retry (Calendar.cpp retryWaitMs) with memory back
+            check("... memory back: the next download works", back)
+            if not back:
+                break
+    check("low memory: at least one round's answer too big for memory (the path this drill is for)", too_big,
+          LOW_MEMORY_ROUNDS)
+    log("   (%d low-memory rounds in %.0f s; too big at %s%%)" % (len(LOW_MEMORY_ROUNDS), time.time() - t0, too_big))
 
 
 EXTREME_DRILLS = {"low_memory", "events_many"}   # JC_NO_EXTREME leaves these out (main())
@@ -811,7 +882,7 @@ def drill_wifi_failover():
     try:
         must(synced, 90, 1.0, "wifi_failover: the clock synced at its start")
         w = default_world()
-        first = state().get("ssid")
+        first = state_reading().get("ssid")
         for n in w["networks"]:
             if n["ssid"] == first:
                 n["up"] = False
@@ -920,8 +991,9 @@ def drill_setup_then_back():
               wait(lambda: state().get("sta"), retry_s + 90, 2) and wait(synced, 90, 1))
         check("... its own Wi-Fi called by the clock's name again (%r), not the setup name" % name,
               wait(lambda: state().get("apSsid") == name, 60, 1), state().get("apSsid"))
-        check("... and its page says what the radio says", jget(HOME, "/api/status").get("apSsid") == state().get("apSsid"),
-              (jget(HOME, "/api/status").get("apSsid"), state().get("apSsid")))
+        radio = state_reading().get("apSsid")   # no answer from the control port = an error saying so, not an empty name
+        check("... and its page says what the radio says", jget(HOME, "/api/status").get("apSsid") == radio,
+              (jget(HOME, "/api/status").get("apSsid"), radio))
     finally:
         c.stop()
 
@@ -991,6 +1063,8 @@ def drill_internet_outage():
     try:
         need("the clock running, its time in", wait(synced, 90))
         need("... its calendar in", wait(lambda: jget(HOME, "/api/calendar").get("hebrewDate"), 120, 2))
+        before = internet_checks(c)   # the clock's own first ask of the feed is answered by the run's stand-in: no check follows
+        check("internet there: no internet check started yet (none asked for)", not before, before)
         T = tunables()
         UNREACH, EVERY_N = stext("screenNoInternet"), T["OFFLINE_NOTICE_EVERY_N_ROUNDS"]
         streak = W().text("logInternetCheckStreakName")
@@ -1008,7 +1082,9 @@ def drill_internet_outage():
         check("internet gone, Wi-Fi up: a request without an answer -> the internet checked, logged with why",
               wait(lambda: W().has("logOperationFailing", c.diag(), streak, None), 30, 0.5)
               and W().has("logRequestNoConnection", c.diag()), c.diag()[-400:])
-        check("... the clock still on its Wi-Fi", state().get("sta"))
+        check("... the check says who asked: a request the cut broke (a lookup, download or feed ask)",
+              wait(lambda: len(internet_checks(c)) > 0, 30, 0.5), internet_checks(c))
+        check("... the clock still on its Wi-Fi", state_reading().get("sta"))
         shown = wait(said, T["OFFLINE_NOTICE_AFTER_MS"] / 1000 + 40, 1)
         check("... \"%s\" on the screen within %.0f s" % (UNREACH, T["OFFLINE_NOTICE_AFTER_MS"] / 1000 + 40), shown,
               "%.0f s after the cut" % (time.time() - cut_at))
@@ -1022,6 +1098,9 @@ def drill_internet_outage():
         back = wait(lambda: W().has("logOperationWorksAgainAfterFailedAttempts", c.diag(), streak, None, None), gap + 30, 1)
         check("internet back: noticed within the checks' spacing (%.0f s), logged" % gap, back, c.diag()[-300:])
         check("... the notice gone from the screen", wait(lambda: not said(), 30, 1))
+        # every check of this drill was asked for by a request the cut broke (or the check watching the outage)
+        no_other_internet_checks(c, "internet_outage", "logInternetCheckAskerPlaceLookup", "logInternetCheckAskerCalendarDownload",
+                                 "logInternetCheckAskerUpdateFeed", "logInternetCheckAskerTimeServer", "logInternetCheckAskerEarlierCheck")
     finally:
         c.stop()
 
@@ -1043,7 +1122,7 @@ def drill_settings_power_cut():
         check("settings: saved change survives a power cut", jget(HOME, "/api/config").get("scrollSpeed") == 5)
         for i in range(3):   # cuts while saving
             api_post("/api/config", {"scrollSpeed": 2 + i % 3})
-            time.sleep(2.0 + 0.1 * i)
+            time.sleep(quiet_s * (1.0 + 0.05 * i))   # pause-ok: the cut straddles the save, which comes after the clock's quiet (asked)
             n0 = starts(c)
             ctl("/power-cut")
             if not follow_restart(lambda: starts(c), up, n0, "settings_power_cut: a cut around a save", log):
@@ -1190,7 +1269,7 @@ def drill_place_follows_network():
         cfg = jget(HOME, "/api/config")
         ssids = [cfg.get("wifiSSID"), cfg.get("wifiSSID2")]
         places = [p.get("city") for p in cfg.get("places", [])]
-        here = state().get("ssid")
+        here = state_reading().get("ssid")
         other = ssids[1] if here == ssids[0] else ssids[0]
         want = places[ssids.index(other)]
         check("a Friday morning on the drill clock (its calendar in)", to_friday_morning())
@@ -1236,6 +1315,123 @@ def drill_log_rotation():
         check("log: current file stays within its cap (%d bytes) + one line" % cap, cur.exists() and cur.stat().st_size <= cap + 1024,
               cur.stat().st_size if cur.exists() else None)
         check("log: the last line is in what the page gets", "drill line %05d" % (lines - 1) in log)
+    finally:
+        c.stop()
+
+
+def drill_health_record():
+    """The hourly health record on the full simulator (2026-12-21, include/HealthRecord.h): the file the clock writes
+    on its own, what GET /api/debug/health serves of it, an hour that ends (the debug time moved an hour on), a
+    restart the clock makes (the hour in progress written first, as a partial line), and a flash that can't take the
+    write (said in the log with its reason, kept, written when there is room - never lost, never the clock stopped).
+    The statistics, the cap, the daily moment and the unreadable file are tested on jcsim (test_health_record.py)."""
+    import re
+    c = Clock("health_record")
+    try:
+        must(synced, 90, 1.0, "health_record: the clock synced at its start")
+        # /api/status uptimeMs carries the pass's --uptime-start (half / wrap / 1000y): "ran long enough" is measured from here
+        up_at_start_ms = jget(HOME, "/api/status").get("uptimeMs", 0)
+        rec = c.fs / "log" / "health_record.txt"
+        old = c.fs / "log" / "health_record.old.txt"
+
+        def tab(path=rec):
+            return Table(file=path)   # the file as the table it is (sim/health_table.py): its header names every column
+        def lines(path=rec):   # the rows the clock wrote (the padding line below is of another width)
+            t = tab(path)
+            return [r for r, c in zip(t.rows, t.cells) if len(c) == len(t.header)]
+        waiting = lambda: jget(HOME, "/api/status").get("writesWaiting", "?")
+        # the unsynced start hour ends when the time comes: the first row of this start, written on a still screen
+        check("the first row (the hour before the first time sync) is written", wait(lambda: lines(), 120, 1), lines())
+        first = lines()[0] if lines() else {}
+        t0 = tab()
+        check("... it is the unsynced hour (no hour in its first cell), names the firmware and the reset reason; the header is the fixed columns first, every row as wide as it",
+              first.get(HOUR) == "" and first.get(FIRMWARE) and first.get(REASON) == "POWERON" and t0.header[:len(FIXED)] == FIXED and t0.whole_width, (first, t0.header[:8]))
+        check("... every value this clock can read is a number, never made up: the simulator has no internal-heap numbers (empty cells), and the rest is plain digits",
+              all(re.fullmatch(r"-?\d*", c) for r in t0.cells for c, name in zip(r, t0.header) if name not in (NOTE, FIRMWARE, REASON))
+              and all(first.get(c, "") == "" for c in t0.columns_of("heapFree") + t0.columns_of("chipTempTenthC")) and t0.columns_of("heapFree"), lines()[-1:])
+
+        def served(part=""):
+            return http(HOME, "/api/debug/health" + part, raw=True)
+        check("GET /api/debug/health is the file as it is on the flash",
+              wait(lambda: served()[0] == 200 and served()[1] == read_clock_bytes(rec), 20, 0.5), (served()[0], len(served()[1]), rec.stat().st_size))
+        code, body = served("?part=old")
+        check("... ?part=old with no previous file: an empty answer", code == 200 and body == b"" and not old.exists(), (code, body[:40]))
+        # an hour ends: the clock moved one hour on (debug time) - its line, on the hour. First the clock has run long enough
+        # for a reading (the first comes HEALTH_FIRST_SAMPLE_MS after the start, the next every HEALTH_SAMPLE_INTERVAL_MS)
+        T = tunables()
+        read_after_ms = T["HEALTH_FIRST_SAMPLE_MS"] + 2 * T["HEALTH_SAMPLE_INTERVAL_MS"]
+        must(lambda: jget(HOME, "/api/status").get("uptimeMs", 0) > up_at_start_ms + read_after_ms, read_after_ms / 1000 + 60, 1.0,
+             "health_record: the clock ran long enough for two readings")
+        n0 = len(lines())
+        code, _ = api_post("/api/debug/time", {"offset": 3600})
+        check("the clock moved an hour on", code == 200, code)
+        check("... the hour that ended is written: one more line", wait(lambda: len(lines()) > n0, 90, 1), (n0, len(lines())))
+        ended = lines()[n0] if len(lines()) > n0 else {}
+        t1 = tab()
+        check("... its row has its hour (a number) and holds the sample's own kinds of numbers (a PSRAM and a flash size, the log's size: all five of each)",
+              ended.get(HOUR, "") != "" and int(ended[HOUR]) > 0 and all(t1.gauge(ended, k) is not None and None not in t1.gauge(ended, k)
+                                                                         for k in ("fsTotalBytes", "logBytes", "psramFree")), ended)
+        check("... nothing is left waiting for the flash (/api/status writesWaiting)", wait(lambda: "HealthRecord" not in waiting(), 30, 1), waiting())
+        # the daily clean-up's moment, as this clock says it (the same rule the screen simulator's test checks): clear of the night's update window and of midnight
+        at, spread, late = T["AUTO_INSTALL_AT_MINUTES"], T["AUTO_INSTALL_SPREAD_MINUTES"], T["AUTO_INSTALL_LATE_MINUTES"]
+        pm = T["HEALTH_PURGE_AT_MINUTES"]
+        check("the clean-up's daily moment (minute %d of the day) is clear of the update window (%d-%d), of midnight and of the full hours by 20 minutes at least, and not on a half hour" % (pm, at - spread, at + spread + late),
+              (pm >= at + spread + late + 20 or pm <= at - spread - 20) and 20 <= pm <= 24 * 60 - 20 and min(pm % 60, 60 - pm % 60) >= 20 and pm % 30 != 0, (pm, at, spread, late))
+        # a restart the clock makes: the hour in progress is written first
+        check("(before the restart: no partial row yet)", not any(ln.get(NOTE) for ln in lines()), [(l.get(HOUR), l.get(NOTE)) for l in lines()])
+        bk = jget(HOME, "/api/backup")
+        n1 = starts(c)
+        for _ in range(12):   # 503 = "checking the name against the networks nearby, ask again" - as the page does
+            code, _ = api_post("/api/restore", {"version": bk.get("version"), "config": bk["config"]})
+            if code != 503:
+                break
+            time.sleep(5)   # pause-ok: the clock said ask again (503), as the page does
+        check("a restart asked for (a backup restored): accepted", code == 200, code)
+        if not follow_restart(lambda: starts(c), up, n1, "health_record: the restart after a restore", log):
+            check("health_record: the clock back after the restore - not reached within 240 s", False)
+        must(synced, 120, 1.0, "health_record: the clock synced after the restart")
+        check("the restart wrote the hour in progress first: a partial row (its note), the rows before it as they were",
+              any(ln.get(NOTE) == "partial" for ln in lines()), [(l.get(HOUR), l.get(NOTE)) for l in lines()])
+        check("... and the new start's first row (the hour before its time sync) names the firmware and a software reset",
+              wait(lambda: any(ln.get(REASON) == "SW" for ln in lines()), 90, 1), [(l.get(HOUR), l.get(REASON)) for l in lines()])
+        check("... the same columns as before the restart: one file, no previous one", not old.exists() and tab().header == t0.header)
+        # the clean-up on this clock: a row older than the retention (an earlier start's, found at the first look after the start)
+        # is dropped - the header and the other rows as they were, no copy left, said in the log
+        c.stop()
+        before = tab()
+        ancient = "\t".join(["1"] + [""] * (len(before.header) - 1)).encode() + b"\n"   # hour 1 = 1970
+        head_end = read_clock_bytes(rec).index(b"\n") + 1
+        have = read_clock_bytes(rec)
+        rec.write_bytes(have[:head_end] + ancient + have[head_end:])
+        c.start()
+        check("the clean-up on the clock: a row older than the retention is dropped at the first look after the start (said in the log with the file and the days)",
+              c.logged("logHealthRecordCleaned", "/log/health_record.txt", T["HEALTH_KEEP_DAYS"], timeout=120)
+              and all(r.get(HOUR) != "1" for r in lines()), (c.log_text()[-300:], [r.get(HOUR) for r in lines()][:3]))
+        must(synced, 120, 1.0, "health_record: the clock synced after the clean-up's restart")
+        check("... the header and every other row as they were, no copy left, nothing waiting for the flash",
+              read_clock_bytes(rec).startswith(have[:head_end]) and len(lines()) >= len(before.rows) and not (c.fs / "log" / "health_record.txt.tmp").exists()
+              and wait(lambda: "HealthRecord" not in waiting(), 60, 1), (waiting(), len(lines()), len(before.rows)))
+        # a flash that can't take the write. The file ends exactly at a block's end (a padding row), so the next row needs
+        # a new block - a row fitting the last block's room would be written even on a full flash
+        c.stop()
+        have = read_clock_bytes(rec)
+        pad = -(len(have) + len(b"\t\n")) % 4096
+        rec.write_bytes(have + b"\t" + b"x" * pad + b"\n")
+        check("(made ready: the file ends at a block's end)", rec.stat().st_size % 4096 == 0, rec.stat().st_size)
+        free = fill_flash(c.fs)
+        check("flash filled to the last block", free > 0, "%d blocks were free" % free)
+        n2 = len(lines())   # the record's own rows (the padding row is of another width)
+        c.start()
+        check("full flash: the clock starts and runs", wait(synced, 120))
+        streak = W().text("logHealthRecordWriteStreakName")
+        check("full flash: the hour that ended (the one before the time sync) could not be written - said in the log with its reason, kept",
+              c.logged("logOperationFailing", streak, None, timeout=90) and "HealthRecord" in waiting(), (waiting(), c.log_text()[-300:]))
+        (c.fs / "filler.bin").unlink()
+        check("room again: written by the clock's own next try, said so", c.logged("logOperationWorksAgainAfterFailedAttempts", streak, None, None, timeout=200)
+              and wait(lambda: len(lines()) > n2 and "HealthRecord" not in waiting(), 60, 1), (n2, len(lines()), waiting()))
+        t2 = tab()
+        check("... the file: whole rows, at most one cut row from the failed try (besides the padding row), the clock running",
+              sum(1 for c2 in t2.odd if not (len(c2) == 2 and c2[0] == "")) <= 1 and up(), t2.odd[:2])
     finally:
         c.stop()
 
@@ -1471,12 +1667,12 @@ def drill_corrupt_files():
 
 
 def drill_roaming():
-    """Mesh: the access point it's on fades - after 30 s weak it moves to a clearly stronger one (serviceRoaming)."""
+    """Mesh: the access point it's on fades - after ROAM_WEAK_FOR_MS weak it moves to a clearly stronger one (serviceRoaming)."""
     c = Clock("roaming")
     try:
         must(synced, 90, 1.0, "roaming: the clock synced at its start")
         w = default_world()
-        here = state().get("ssid")
+        here = state_reading().get("ssid")
         net = next(n for n in w["networks"] if n["ssid"] == here)
         T = tunables()   # the clock's roaming levels and waits (2026-11-21: -86 was a copy - the numbers run moved them)
         weak_rssi = T["ROAM_WEAK_RSSI_DBM"] - 8
@@ -1544,7 +1740,7 @@ def drill_ap_own_password():
         lim = jget(HOME, "/api/limits")
         n_chars, letters = lim["apOwnPasswordChars"], set(lim["apOwnPasswordLetters"])
         must(lambda: state().get("ap"), 60, 1.0, "ap_own_password: its own Wi-Fi up")
-        pw = state().get("apPass", "")
+        pw = state_reading().get("apPass", "")
         check("its own Wi-Fi: a password of its own, %d of its letters/digits, not the fixed one" % n_chars,
               len(pw) == n_chars and set(pw) <= letters and pw != fixed, pw)
         check("... Settings is told it", jget(HOME, "/api/config").get("apPassword") == pw)
@@ -1554,11 +1750,12 @@ def drill_ap_own_password():
         follow_restart(lambda: starts(c), up, n0, "ap_own_password: the power cut", log)
         must(synced, 90, 1.0, "ap_own_password: the clock synced after the power cut")
         must(lambda: state().get("ap"), 60, 1.0, "ap_own_password: its own Wi-Fi up after the power cut")
-        check("... kept over a power cut", state().get("apPass") == pw, state().get("apPass"))
+        kept_pw = state_reading().get("apPass")
+        check("... kept over a power cut", kept_pw == pw, kept_pw)
         n0 = starts(c)
         http(HOME, "/api/factory-reset", form={"body": "{}"})
         check("factory reset -> setup mode", follow_restart(lambda: starts(c), in_setup_mode, n0, "ap_own_password: back after resetting", log))
-        new = state().get("apPass", "")
+        new = state_reading().get("apPass", "")
         check("... a new password, not the old one", len(new) == n_chars and set(new) <= letters and new != pw, new)
         check("... shown on the setup screen", wait(lambda: new in state().get("screen", ""), 60, 0.5), state().get("screen", "")[:200])
     finally:
@@ -1684,7 +1881,7 @@ def drill_update_bad_files():
 
 
 def drill_update_trial_fail():
-    """New version can't get on Wi-Fi: after its trial deadline (TRIAL_CONNECT_DEADLINE_MS) the clock goes back by itself."""
+    """New version can't get on Wi-Fi: after its trial deadline (TRIAL_CONNECT_DEADLINE_MS + TRIAL_STABLE_MS) the clock goes back by itself."""
     c = Clock("update_trial_fail", exe=OLD_EXE)
     try:
         must(synced, 90, 1.0, "update_trial_fail: the clock synced at its start")
@@ -1703,11 +1900,14 @@ def drill_update_trial_fail():
         ota = wait(lambda: (lambda o: o if o and o["slots"][o["boot"]]["state"] == "pending" else None)(state().get("ota")), 60)
         check("trial fail: new version runs on trial", ota and ota["slots"][ota["boot"]]["version"] == new, str(ota)[:120])
         t_trial = time.time()
-        deadline_s = tunables(AP)["TRIAL_CONNECT_DEADLINE_MS"] / 1000   # the version on trial's own (no Wi-Fi: its own)
-        back = wait(lambda: (lambda s: s.get("version") == old and s)(state()), deadline_s + 4 * 60, 5)
+        t_new = tunables(AP)   # the version on trial's own numbers (no Wi-Fi: its own)
+        # Updater.cpp loop(): going back at TRIAL_CONNECT_DEADLINE_MS + TRIAL_STABLE_MS after its start (as update_failed_notice below);
+        # the time counted here starts a few seconds after that start (the restart followed, the world set), so little below it
+        deadline_s = (t_new["TRIAL_CONNECT_DEADLINE_MS"] + t_new["TRIAL_STABLE_MS"]) / 1000
+        back = wait(lambda: (lambda s: s.get("version") == old and s)(state()), deadline_s + 3 * 60, 5)
         took = time.time() - t_trial
         check("trial fail: back to the old version by itself, at its deadline (%.0f s; took %.0f s)" % (deadline_s, took),
-              back and deadline_s - 60 <= took <= deadline_s + 3 * 60, "%.0f s" % took)
+              back and deadline_s - 30 <= took <= deadline_s + 2 * 60, "%.0f s" % took)
         for n in w["networks"]:
             n["up"] = True
         ctl("/world", json.dumps(w).encode())
@@ -2592,7 +2792,7 @@ def drill_events_many():
         notes = json.dumps(jget(HOME, "/api/config").get("textNotes", []), ensure_ascii=False)
         check("... and said in Settings", W().has("answerEventsFileTooManyKeptFirst", notes, most + 1), notes[:200])
         check("events: the page still loads", b"<html" in http(HOME, "/").lower())
-        st = state()
+        st = state_reading()
         log("     PSRAM used with %d events: %.1f MB" % (most, st.get("psramUsed", 0) / 1e6))
     finally:
         c.stop()
@@ -2803,17 +3003,18 @@ def drill_offline_scroll():
         must(synced, 90, 1.0, "offline_scroll: the clock synced at its start")
         check("scroll: a Friday morning on the drill clock (its calendar in)", to_friday_morning())
         api_post("/api/config", {"rotationMode": 1})
-        after_s = tunables()["OFFLINE_NOTICE_AFTER_MS"] / 1000   # asked before its home network goes
+        T = tunables()   # asked before its home network goes (its page is not answering after)
+        after_s, retry_s = T["OFFLINE_NOTICE_AFTER_MS"] / 1000, T["PORTAL_RETRY_MS"] / 1000
         UNREACH_HE = stext("screenNoInternet")   # English in every language, Hebrew settings too (2026-11-14)
         set_world(networks_up=False)
         on = wait(lambda: UNREACH_HE in state().get("screen", ""), after_s + 60, 0.5)
         check("scroll, all networks gone: 'Internet unreachable' in the ticker within %.0f s" % (after_s + 60), on)
-        s = state().get("screen", "")
+        s = state_reading().get("screen", "")
         check("scroll, all networks gone: the rest of the ticker stays", HEB_YEAR in s and PARASHA_ICON in s, s[:160])
         code, page = http(AP, "/", raw=True)
         check("scroll, all networks gone: the page works on the clock's own Wi-Fi", code == 200 and b"<html" in page.lower(), "status %s" % code)
         set_world(networks_up=True)
-        check("scroll, network back: rejoins by itself", wait(lambda: state().get("sta"), 200, 3))
+        check("scroll, network back: rejoins by itself (its retry, %.0f s)" % retry_s, wait(lambda: state().get("sta"), retry_s + 90, 3))
         gone = wait(lambda: (lambda s: s and UNREACH_HE not in s)(state().get("screen") or ""), 90, 1)   # an answer without it
         check("scroll, network back: the notice leaves the ticker", gone)
         api_post("/api/debug/time", {"offset": 0})
@@ -2837,7 +3038,7 @@ def drill_ntp_blocked_at_start():
         check("NTP blocked at start: Wi-Fi up, no time after 60 s", not st.get("synced"), "synced=%s" % st.get("synced"))
         code, page = http(HOME, "/", raw=True)
         check("NTP blocked at start: the page says 'initializing' (no wrong date)", W().has("answerClockInitializing", page.decode("utf-8", "replace")))
-        s = state().get("screen", "")
+        s = state_reading().get("screen", "")
         check("NTP blocked at start: the screen shows no date from 1970", "1970" not in s and HEB_YEAR not in s, s[:120])
         waiting = stext("screenWaitingForTime")
         check("NTP blocked at start: the screen says it waits for the time (Wi-Fi is up)", waiting in s, (waiting, s[:120]))
@@ -2908,6 +3109,23 @@ def hebcal_tries(c, start=None):
         while tries[i] < tries[i - 1]:
             tries[i] += 86400
     return tries
+
+
+def ntp_asks_in_log(c, ip):
+    """When the clock asked time server `ip` since its last start: seconds (log time - the uptime while it has no time,
+    so exact to the millisecond), from the clock's own "packet sent" lines - what the clock asked, which is the
+    marker of its questions (the stand-in's list is what it received: reached_the_servers() compares the two).
+    History (2026-12-21, loop 3 pass 2): a drill told the simulator the stand-in's port after the clock started, the
+    first question (4.7 s or more after the start) went to nothing, and the drill, counting what the stand-in caught,
+    waited its 240 s for a third question that came at 431 s. The port is given at the start now (Clock.ntp_port)."""
+    import re
+    log = c.log_text().rsplit("[sim] JewishClock ", 1)[-1]
+    rx = re.compile(r"\[(\d+):(\d\d):(\d\d\.\d+)\] \[NTP\] " + W().pattern("logTimePacketSent", ip).pattern)
+    asks = [int(h) * 3600 + int(m) * 60 + float(s) for h, m, s, _ip in rx.findall(log)]
+    for i in range(1, len(asks)):   # the log's times carry no date (as hebcal_tries)
+        while asks[i] < asks[i - 1]:
+            asks[i] += 86400
+    return asks
 
 
 def drill_hebcal_down_at_start():
@@ -3073,13 +3291,16 @@ def drill_calendar_late():
         # without a network the home address is gone: Settings as a person then sees it, on the clock's own Wi-Fi
         check("... the Wi-Fi gone: the cause is the Wi-Fi (Settings on the clock's own Wi-Fi)",
               wait(lambda: late_because("answerCalendarCauseNoWifi", AP), within, 2), wait(lambda: problem("calendar", AP), 10, 1))
-        # the network back, its name service down (2026-12-14, the user: the clock checks where the problem is): a
-        # download by name never leaves - the cause is the name service, checked (ping, then well-known names)
-        set_world(networks_up=True, internet=True, blocked=hebcal_down + ["dns"])
-        check("... the network back, its name service (DNS) down: the cause is the name service",
+        # the network back, no name service answering - its own nor the clock's backups (2026-12-14, the user: the
+        # clock checks where the problem is): a download by name never leaves - the cause is the name service,
+        # checked (ping, then well-known names)
+        set_world(networks_up=True, internet=True, blocked=hebcal_down + ["dns", "outside_dns"])
+        check("... the network back, no name service (DNS) answering: the cause is the name service",
               wait(lambda: late_because("answerCalendarCauseNameService"), within + 120, 2), problem("calendar"))
-        set_world(networks_up=True, internet=True, blocked=hebcal_down)   # set_world changes the world as it is now
-        check("... Wi-Fi and internet back, Hebcal still down: Hebcal again",
+        # only the network's own name service down (2026-12-18, the user: the family can't fix the home's router):
+        # the clock's backup name servers answer - names work, so the cause is Hebcal again
+        set_world(networks_up=True, internet=True, blocked=hebcal_down + ["dns"])   # set_world changes the world as it is now
+        check("... only the network's own DNS down: the backup DNS answers - Hebcal again, not the name service",
               wait(lambda: late_because("answerCalendarCauseHebcal"), within + 120, 2), wait(lambda: problem("calendar"), 10, 1))
         p = problem("calendar")
         causes = [W().text(n) for n in ("answerCalendarCauseHebcal", "answerCalendarCauseNoInternet", "answerCalendarCauseNoWifi",
@@ -3104,18 +3325,20 @@ def drill_power_cut_router_down():
     c = Clock("power_cut_router_down")
     try:
         must(synced, 90, 1.0, "power_cut_router_down: the clock synced at its start")
+        retry_s = tunables()["PORTAL_RETRY_MS"] / 1000   # the clock's own retry of its networks (asked while its page answers)
         set_world(networks_up=False)
         ctl("/power-cut")
         time.sleep(60)   # pause-ok: the minute the clock is given, then what it did
-        st = state()
+        # a clock that does not answer is said so (state_reading(): an error with how long) - never read as "not joined" / "blank"
+        st = state_reading(60)
         check("router down + power cut: not joined, its own Wi-Fi on", not st.get("sta") and st.get("ap"), "sta=%s ap=%s" % (st.get("sta"), st.get("ap")))
         code, page = http(AP, "/", raw=True)
         check("router down + power cut: a page answers on its own Wi-Fi", code == 200, "status %s" % code)
         s = st.get("screen", "")
         check("router down + power cut: the screen says something (no blank, no 1970)", s and "1970" not in s, s[:120])
         set_world(networks_up=True)
-        back = wait(lambda: state().get("sta"), 240, 3)
-        check("router back: joins by itself", back)
+        back = wait(lambda: state().get("sta"), retry_s + 90, 3)
+        check("router back: joins by itself (its retry, %.0f s)" % retry_s, back)
         check("router back: time syncs", wait(synced, 90))
         seen = wait(lambda: (lambda x: x if any(HEB_YEAR in t for t in x) else None)(coming()), 90, 2) or coming()   # the calendar a moment after the time
         check("router back: the normal slides", any(HEB_YEAR in s for s in seen), " / ".join(s[:40] for s in seen[:5]))
@@ -3125,7 +3348,8 @@ def drill_power_cut_router_down():
 
 class FakeTimeServers:
     """Time servers on this PC for the NTP drills (2026-11-17): 127.0.0.1-3 (IPS), more by fresh(), one port
-    (the simulator sends 127.x port 123 there - Sim::localNtpPort). Each answers as `how[ip]` says: the PC's
+    (the simulator sends 127.x port 123 there - Sim::localNtpPort, given to the clock at its start: Clock(ntp_port=srv.port),
+    started AFTER these servers, JC_NTP_LOCAL_PORT). Each answers as `how[ip]` says: the PC's
     time plus `off` ms, its travel times, and whatever wrong a reply can carry. `asked[ip]` = when each
     question came (PC time)."""
     IPS = ("127.0.0.1", "127.0.0.2", "127.0.0.3")
@@ -3232,8 +3456,8 @@ def drill_ntp(parts=NTP_PARTS["ntp"], name="ntp"):
     if os.name == "nt":
         import ctypes
         ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x8000)   # ABOVE_NORMAL
-    srv = FakeTimeServers()
-    c = Clock(name, cfg={"ntpServers": list(FakeTimeServers.IPS), "ntpServerCount": 3}, priority="above")
+    srv = FakeTimeServers()   # before the clock: its port goes to the clock at every start it makes (Clock.ntp_port)
+    c = Clock(name, cfg={"ntpServers": list(FakeTimeServers.IPS), "ntpServerCount": 3}, priority="above", ntp_port=srv.port)
     def clock_minus_pc(st):
         """The clock's time minus the PC's, ms, both read by the simulator at one instant (/state utcMs,
         pcUtcUs - sim_win.cpp simPcUtcMs, the clock the time servers serve). 2026-11-30: taken from
@@ -3298,7 +3522,7 @@ def drill_ntp(parts=NTP_PARTS["ntp"], name="ntp"):
         return c.diag()
 
     try:
-        point_ntp_at(srv)
+        ntp_in_place(srv)
         # The clock's own numbers (/api/tunables), never copies (the user, 2026-11-19)
         T = tunables()
         IGNORE, STEP, SLEW = T["IGNORE_THRESHOLD_MS"], T["STEP_THRESHOLD_MS"], T["MAX_SLEW_MS_PER_SEC"]
@@ -3610,12 +3834,15 @@ def drill_ntp(parts=NTP_PARTS["ntp"], name="ntp"):
             f.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
             srv.set(off=0, silent=True)
             t0 = time.time()
-            c.start()
-            point_ntp_at(srv)
+            n_before = len(srv.asked["127.0.0.1"])
+            c.start()   # the servers' port goes with the start (Clock.ntp_port): its first question, seconds on, reaches them
+            ntp_in_place(srv)
             # silent with the internet there: a rest of SAME_SERVER_MIN_MS, doubling while it stays silent (RFC 4330 s10 -
             # 2026-11-21: the test clocks' asking every 16 s for hours got the home address rate-limited)
-            must(lambda: len(asked_since("127.0.0.1", t0)) >= 3, (1 + 2) * SAME_MIN_S + 60, 0.5, "ntp: the restarted clock asked its only silent server three times")
-            asked = asked_since("127.0.0.1", t0)
+            # counted from the clock's own log (ntp_asks_in_log: its "packet sent" lines, to the millisecond)
+            must(lambda: len(ntp_asks_in_log(c, "127.0.0.1")) >= 3, (1 + 2) * SAME_MIN_S + 60, 0.5, "ntp: the restarted clock asked its only silent server three times")
+            asked = ntp_asks_in_log(c, "127.0.0.1")
+            reached_the_servers(c, srv, "127.0.0.1", n_before, "NTP restarted, the only server silent")   # the first one included (2026-12-22)
             gaps = [b - a for a, b in zip(asked, asked[1:])]
             check("NTP unsynced, the only server silent: asked again, never sooner than %.0f s (RFC 4330 s5)" % SAME_MIN_S,
                   len(asked) >= 3 and all(g >= SAME_MIN_S - 0.5 for g in gaps), ["%.1f" % g for g in gaps])
@@ -3623,10 +3850,10 @@ def drill_ntp(parts=NTP_PARTS["ntp"], name="ntp"):
                   len(gaps) >= 2 and gaps[1] >= 1.8 * gaps[0] - 2, ["%.1f" % g for g in gaps])
             check("... its rest logged", W().has("logTimeServerRestingNotAsked", diag(), "127.0.0.1"))
             c.stop()   # rests are the running clock's: a restart starts clean for the RATE case
-            c.start()
-            point_ntp_at(srv)
-            srv.set(off=0, stratum=0, kiss="RATE")
+            srv.set(off=0, stratum=0, kiss="RATE")   # before the start: the clock's first question is the one kissed
             n = len(srv.asked["127.0.0.1"])
+            c.start()
+            ntp_in_place(srv)
             # the kiss given - else "not asked again" below holds for a clock that never asked (2026-11-28 sweep)
             check("NTP the only server: asked after the restart (and kissed RATE)", wait(lambda: len(srv.asked["127.0.0.1"]) > n, 20, 0.25))
             t1 = time.time()
@@ -3643,7 +3870,7 @@ def drill_ntp(parts=NTP_PARTS["ntp"], name="ntp"):
             if kept:
                 c.stop()
                 c.start()
-                point_ntp_at(srv)
+                ntp_in_place(srv)
                 t2 = time.time()
                 check("NTP restarted during the RATE wait: the wait kept (logged with its seconds left)", kept_logged(c, "127.0.0.1"))
                 check("... the server not asked after the restart either (watched 20 s)",
@@ -3671,7 +3898,7 @@ def drill_ntp(parts=NTP_PARTS["ntp"], name="ntp"):
                 for ip in FakeTimeServers.IPS[1:]]}), encoding="utf-8")
             srv.set(off=0)
             c.start()
-            point_ntp_at(srv)
+            ntp_in_place(srv)
             check("NTP first time %d days before the saved 'latest seen': the real time, set after a second reply agreed" % far_days,
                   wait(lambda: abs(err(0) or 1e9) < tol(30), 90, 0.5) and wait(lambda: W().has("logTimeSyncStep", diag(), W().text("logTimeSyncFirstTimeConfirmed")), 10, 0.5), err(0))
             check("... the saved time follows it", wait(lambda: abs(int(read_clock_text(c.fs / "time_seen.txt").split()[0]) - time.time()) < 3600, 60, 1),
@@ -3707,9 +3934,9 @@ def drill_ntp_outages():
     once, and from then on asked last; the whole internet gone in the middle of a question -> nobody blamed, the
     internet watched; back at an odd moment between two of its checks -> the time at once."""
     srv = FakeTimeServers()
-    c = Clock("ntp_outages", cfg={"ntpServers": list(FakeTimeServers.IPS)})
+    c = Clock("ntp_outages", cfg={"ntpServers": list(FakeTimeServers.IPS)}, ntp_port=srv.port)
     try:
-        point_ntp_at(srv)
+        ntp_in_place(srv)
         T = tunables()
         reply_s, same_s = T["REPLY_TIMEOUT_MS"] / 1000, T["SAME_SERVER_MIN_MS"] / 1000
         gap = T["PROBE_MIN_GAP_MS"] / 1000
@@ -3776,8 +4003,43 @@ def drill_ntp_outages():
         c.stop()
 
 
+def drill_ntp_first_question():
+    """The drills' own time servers are in place before the clock's FIRST question, at every start (2026-12-22): the clock's
+    first question goes out 5-8 s after a start, and a port told to the running simulator (/ntp-port, the old way) could
+    arrive after it - the question went to nothing (loop 3 pass 2). The port goes to the clock WITH its start now
+    (Clock(ntp_port=...), JC_NTP_LOCAL_PORT). Judged by the clock's own marker: every question its log says it sent
+    reached the stand-in server - the first one included - after each kind of start: the drill's (stop, start) and the
+    clock's own (a power cut: the same supervisor starts it again, its environment carries the port). Fails with the
+    port left out of the start (shown when this was written: 6 of 6 checks failed - the simulator's port 0, the first
+    question 1 sent / 0 received)."""
+    srv = FakeTimeServers()
+    c = Clock("ntp_first_question", cfg={"ntpServers": ["127.0.0.1", "", ""]}, ntp_port=srv.port)
+    try:
+        srv.set(off=0)
+        ntp_in_place(srv)
+        reached_the_servers(c, srv, "127.0.0.1", 0, "the clock's first start")
+        # the clock's own restart: a power cut (no RTC memory, no time - it asks again)
+        before, n0 = len(srv.asked["127.0.0.1"]), starts(c)
+        ctl("/power-cut")
+        if not follow_restart(lambda: starts(c), up, n0, "ntp_first_question: the power cut", log):
+            check("ntp_first_question: the clock back after the power cut - not reached within 240 s", False)
+            return
+        ntp_in_place(srv, "after the power cut: the servers")
+        reached_the_servers(c, srv, "127.0.0.1", before, "after the clock's own restart (power cut)")
+        # the drill's restart: stopped and started again (its settings and flash as they were)
+        c.stop()
+        before = len(srv.asked["127.0.0.1"])
+        c.start()
+        ntp_in_place(srv, "after stop and start: the servers")
+        reached_the_servers(c, srv, "127.0.0.1", before, "after the drill's stop and start")
+    finally:
+        srv.close()
+        c.stop()
+
+
 def drill_names_down():
-    """The network's name service (DNS) down, the internet up (the user, 2026-12-14: "I would like the clock to check
+    """No name service (DNS) answering - the network's own nor the clock's backups (2026-12-18) - the internet up
+    (the user, 2026-12-14: "I would like the clock to check
     and verify where the problem is"): powered on so, its time servers known by name - checked (ping, then well-known
     names), no server blamed, the time from the address a server last gave good time at (remembered across the power
     cut); that address gone silent: forgotten, not blamed; names back: the time by name again."""
@@ -3785,7 +4047,7 @@ def drill_names_down():
     srv = FakeTimeServers()
     ips = srv.fresh(3)
     names = [test_name(ip) for ip in ips]
-    c = Clock("names_down", cfg={"ntpServers": names, "ntpServerCount": 3})
+    c = Clock("names_down", cfg={"ntpServers": names, "ntpServerCount": 3}, ntp_port=srv.port)
 
     def remembered():
         try:
@@ -3798,7 +4060,7 @@ def drill_names_down():
         return [x["server"] for x in jget(HOME, "/api/status").get("ntpTrouble", []) if x["server"] in names]
 
     try:
-        point_ntp_at(srv)
+        ntp_in_place(srv)
         T = tunables()
         srv.set(off=0)
         must(synced, 90, 1.0, "names_down: the first time, from servers known by name")
@@ -3806,19 +4068,23 @@ def drill_names_down():
                    "names_down: the address that gave the time remembered in the clock's file")
         if not got:
             return
+        before = internet_checks(c)   # the clock's own first ask of the feed is answered by the run's stand-in: no check follows
+        check("names working: no internet check started yet (none asked for)", not before, before)
         check("the address that gave the time remembered: the one its name gave", all(ips[names.index(n)] == a for n, a in got.items()), got)
         name, ip = next(iter(got.items()))
 
-        # powered on with the name service down
-        set_world(blocked=["dns"])
+        # powered on with no name service answering: the network's own nor the clock's backups (2026-12-18)
+        set_world(blocked=["dns", "outside_dns"])
         n0 = starts(c)
         ctl("/power-cut")
         if not follow_restart(lambda: starts(c), up, n0, "names_down: the power cut", log):
             check("names_down: the clock back after the power cut - not reached within 240 s", False)
             return
-        point_ntp_at(srv)   # before its first question: that waits for the names' check
+        ntp_in_place(srv)   # the supervisor's environment carries the port into the restarted clock (its power cut): true before its first question
         check("names down at the start: checked - the name service, not the servers (logged)",
               wait(lambda: W().has("logTimeServerNotBlamedNameServiceDown", c.diag_this_start()), T["NAME_CHECK_WAIT_MS"] / 1000 + 90, 1))
+        check("... that check says who asked: a time server (or its name)",
+              wait(lambda: checks_of(c, "logInternetCheckAskerTimeServer", "logInternetCheckAskerTimeServerName") > 0, 30, 1), internet_checks(c))
         check("... the remembered address used (%s at %s)" % (name, ip),
               wait(lambda: W().has("logTimeServerUsingRememberedAddress", c.diag_this_start(), name, ip), 30, 1))
         check("... the time from it", wait(synced, 60, 1))
@@ -3852,6 +4118,9 @@ def drill_names_down():
               wait(lambda: W().count("logNameResolvedToAddress", c.log_text()) > n_res
                    and any(t >= t_back for ip_ in ips for t in srv.asked[ip_]), 30, 0.5))
         check("... no server marked not recommended all along", not marked(), marked())
+        # names down also breaks the calendar's and the place lookups' downloads (by name) - theirs are the drill's too
+        no_other_internet_checks(c, "names_down", "logInternetCheckAskerTimeServer", "logInternetCheckAskerTimeServerName",
+                                 "logInternetCheckAskerEarlierCheck", "logInternetCheckAskerCalendarDownload", "logInternetCheckAskerPlaceLookup")
     finally:
         set_world(blocked=[])
         srv.close()
@@ -3864,13 +4133,15 @@ def drill_ping_blocked():
     there is still judged right (the internet there: that server marked); the internet then really gone: nobody
     blamed; back: the time asked at once."""
     srv = FakeTimeServers()
-    c = Clock("ping_blocked", cfg={"ntpServers": list(FakeTimeServers.IPS)})
+    c = Clock("ping_blocked", cfg={"ntpServers": list(FakeTimeServers.IPS)}, ntp_port=srv.port)
     try:
-        point_ntp_at(srv)
+        ntp_in_place(srv)
         T = tunables()
         reply_s, same_s = T["REPLY_TIMEOUT_MS"] / 1000, T["SAME_SERVER_MIN_MS"] / 1000
         srv.set(off=0)
         must(synced, 90, 1.0, "ping_blocked: the clock synced at its start")
+        before = internet_checks(c)   # the clock's own first ask of the feed is answered by the run's stand-in: no check follows
+        check("internet working: no internet check started yet (none asked for)", not before, before)
         set_world(blocked=["ping"])
         ips = srv.fresh(3)
         srv.how[ips[0]] = {"silent": True}
@@ -3880,6 +4151,7 @@ def drill_ping_blocked():
         check("... the internet there: the silent server marked not recommended",
               wait(lambda: W().has("logTimeServerMarkedNotRecommended", c.diag(), ips[0]), 30, 1))
         check("... the next server asked, the time kept", wait(lambda: srv.asked[ips[1]], 30, 0.5) and synced())
+        check("... the check says who asked: the silent time server", checks_of(c, "logInternetCheckAskerTimeServer") > 0, internet_checks(c))
 
         # the internet really gone (ping still blocked): the web check finds it - nobody blamed
         n_blocked = W().count("logInternetCheckPingBlockedHere", c.diag())
@@ -3894,6 +4166,9 @@ def drill_ping_blocked():
               wait(lambda: W().has("logInternetAnswersAgainAskingTimeNow", c.diag()), T["PROBE_MIN_GAP_MS"] / 1000 + 30, 1))
         check("... only the silent server marked", [x["server"] for x in jget(HOME, "/api/status").get("ntpTrouble", [])] == [ips[0]],
               jget(HOME, "/api/status").get("ntpTrouble"))
+        # the internet gone also breaks the calendar's, the place's and the feed's requests - theirs are the drill's too
+        no_other_internet_checks(c, "ping_blocked", "logInternetCheckAskerTimeServer", "logInternetCheckAskerEarlierCheck",
+                                 "logInternetCheckAskerCalendarDownload", "logInternetCheckAskerPlaceLookup", "logInternetCheckAskerUpdateFeed")
     finally:
         set_world(blocked=[])
         srv.close()
@@ -3924,7 +4199,7 @@ def drill_country_pool():
         log0 = c.log_text()
 
         # Which network is it on? -> which slot -> which country code was set.
-        here = state().get("ssid")
+        here = state_reading().get("ssid")
         ssids = [base_cfg.get("wifiSSID", ""), base_cfg.get("wifiSSID2", ""), base_cfg.get("wifiSSID3", "")]
         here_idx = ssids.index(here) if here in ssids else 0
         here_cc = cc_by_slot[here_idx]
@@ -4012,9 +4287,9 @@ DRILLS = {f.__name__[6:]: f for f in [drill_boot_ntp, drill_rtc_memory, drill_bo
                                        drill_update_bad_files, drill_update_power_cut_in_trial, drill_update_trial_fail, drill_update_failed_notice,
                                        drill_pictures_fill, drill_uploads_at_once, drill_updates_at_once, drill_bin_read_slowly, drill_event_saves, drill_reset_during_saves, drill_settings_saves, drill_reset_during_settings, drill_restore_during_settings, drill_update_page_being_sent, drill_events_many, drill_complaint_repro, drill_frozen_excel,
                                        drill_settings_roundtrip, drill_day_change, drill_place_follows_network,
-                                       drill_log_rotation, drill_corrupt_files, drill_roaming, drill_setup_portal_save,
+                                       drill_log_rotation, drill_health_record, drill_corrupt_files, drill_roaming, drill_setup_portal_save,
                                        drill_offline_scroll, drill_ntp_blocked_at_start, drill_ntp_next_server, drill_hebcal_down_at_start,
-                                       drill_calendar_runs_out, drill_calendar_late, drill_power_cut_router_down, drill_ap_own_password, drill_ntp, drill_ntp_replies, drill_ntp_rests, drill_ntp_outages, drill_names_down, drill_ping_blocked,
+                                       drill_calendar_runs_out, drill_calendar_late, drill_power_cut_router_down, drill_ap_own_password, drill_ntp, drill_ntp_replies, drill_ntp_rests, drill_ntp_outages, drill_ntp_first_question, drill_names_down, drill_ping_blocked,
                                        drill_service_garbage, drill_flash_full, drill_mount, drill_no_address,
                                        drill_low_memory, drill_weak_signal, drill_country_pool,
                                        drill_ip_api_hold]}

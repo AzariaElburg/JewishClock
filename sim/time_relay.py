@@ -43,6 +43,27 @@ def _serve(sock):
             pass
 
 
+def _serve_names_offline(sock):
+    """Each name its own made-up address (TEST-NET-1, 192.0.2.0/24 - RFC 5737: never on the internet), no
+    question asked of anyone: the relay answers by the name the clock asked (sim_net.cpp), so the address only
+    has to be the name's own. Protocol of sim/name_stand_in.py: the name in, "a.b.c.d" or "none" out."""
+    given = {}
+    while True:
+        try:
+            data, addr = sock.recvfrom(512)
+        except OSError:
+            return
+        name = data.decode("ascii", "replace").strip().rstrip(".").lower()
+        if not name or name == "invalid" or name.endswith(".invalid"):   # RFC 6761 s6.4, as the stand-in
+            a = "none"
+        else:
+            a = given.setdefault(name, "192.0.2.%d" % (len(given) % 254 + 1))
+        try:
+            sock.sendto(a.encode("ascii"), addr)
+        except OSError:
+            pass
+
+
 def ensure_relay(stand_ins=True):
     """The relay of this run: started once (a thread of this process) unless one is already named by
     JC_NTP_RELAY (a parent process's - the lanes and drills inherit it). Returns its port.
@@ -60,6 +81,14 @@ def ensure_relay(stand_ins=True):
     # HTTPClient::GET; 2026-12-05) - the test clocks depend on no outside server for either
     os.environ["JC_NET_CHECK_LOCAL"] = "1"
     if not stand_ins:
+        # ... and its time servers' names without the PC's network (2026-12-18: the rescue tool's test, run on a
+        # laptop with no Wi-Fi, never got the time - the names went to the PC's resolver and failed). The family's
+        # laptop may well be offline when the tool is needed.
+        if not os.environ.get("JC_NAME_STAND_IN"):
+            n = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            n.bind(("127.0.0.1", 0))
+            threading.Thread(target=_serve_names_offline, args=(n,), daemon=True).start()
+            os.environ["JC_NAME_STAND_IN"] = str(n.getsockname()[1])
         return port
     # ... and the place lookup and city search answered by the run's stand-in (sim/place_stand_in.py, 2026-12-06)
     from place_stand_in import ensure_place_stand_in
@@ -70,4 +99,7 @@ def ensure_relay(stand_ins=True):
     # ... and the time servers' names by the run's stand-in: looked up once, kept (sim/name_stand_in.py, 2026-12-14)
     from name_stand_in import ensure_name_stand_in
     ensure_name_stand_in()
+    # ... and the update feed by the run's stand-in: GitHub's answer for "nothing newer" (sim/feed_stand_in.py, 2026-12-19)
+    from feed_stand_in import ensure_feed_stand_in
+    ensure_feed_stand_in()
     return port

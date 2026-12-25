@@ -27,6 +27,30 @@ namespace StringTools {
         return true;
     }
 
+    // How many letters (code points) a UTF-8 text holds: a Hebrew letter is 2 bytes, an emoji 4.
+    inline int utf8Letters(const char* s) {
+        int n = 0;
+        for (; s && *s; s++) if (((unsigned char)*s & 0xC0) != 0x80) n++;
+        return n;
+    }
+
+    // A text as the value of an HTML attribute (written between double quotes) or as page text: the five
+    // characters HTML reads as markup become entities (2026-12-20: the setup page's boxes get their texts this way).
+    inline String htmlAttr(const char* s) {
+        String out;
+        for (; s && *s; s++) {
+            switch (*s) {
+                case '&':  out += "&amp;";  break;
+                case '<':  out += "&lt;";   break;
+                case '>':  out += "&gt;";   break;
+                case '\x22': out += "&quot;"; break;   // the double quote (written as its code: the scrambled build's reader takes a lone quote mark for a text's start)
+                case '\'': out += "&#39;";  break;
+                default:   out += *s;
+            }
+        }
+        return out;
+    }
+
     // Strips non-alphanumeric chars and capitalizes the start of each word,
     // preserving existing case elsewhere so embedded CamelCase (e.g. "JewishClock")
     // survives round-tripping instead of being flattened to "Jewishclock".

@@ -48,6 +48,10 @@ TUNABLE_SHARED(NTP_NOTICE_AFTER_MS)
 static const uint32_t OFFLINE_NOTICE_EVERY_N_ROUNDS = 4;
 TUNABLE_SHARED(OFFLINE_NOTICE_EVERY_N_ROUNDS)
 TUNABLE_SHARED_AS(BOOT_OVERLAY_MS, MessageAggregator::BOOT_OVERLAY_MS)
+// "Every round during the startup minutes" only means something if the offline notice can come due inside them
+// (quick / nudged builds move both - sim/quick_build.py says how much more room a start needs)
+static_assert(OFFLINE_NOTICE_AFTER_MS < MessageAggregator::BOOT_OVERLAY_MS,
+              "the offline notice must come due within the startup minutes");
 
 static std::vector<OnScreenElement> g_elements;
 static uint16_t            g_currentColor = COLOR_TEXT_NORMAL;

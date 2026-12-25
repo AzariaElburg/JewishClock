@@ -41,7 +41,6 @@ std::atomic<bool> g_timeSyncedThisBoot{false};
 time_t sim_time(time_t* out) { if (out) *out = 0; return 0; }
 struct tm* sim_localtime_r(const time_t*, struct tm* out) { *out = tm{}; return out; }
 struct tm* sim_gmtime_r(const time_t*, struct tm* out) { *out = tm{}; return out; }
-uint8_t Logging::focus() { return 0; }
 LogLevel Logging::getLevel() { return LogLevel::ERROR; }   // CLOCK_LOGF's live lines: not printed here
 // Problems (Problems.h): only what BrightnessManager says - listed with its reason, or not
 static std::string g_lightProblem;

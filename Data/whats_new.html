@@ -31,8 +31,26 @@ li{margin:3px 0}
 <h1>JewishClock - What's new</h1>
 <p class="sub">Your events, pictures and settings stay as they are with every update.</p>
 
+<section class="ver" data-version="2.2.5">
+<h2>Version <span class="fwver">2.2.5</span></h2>
+<h3>Fixed</h3>
+<ul>
+  <li>When the clock's memory is too full to read the calendar or the update check, Settings now says so, instead of blaming the online service.</li>
+  <li>The setup page on the clock's own Wi-Fi showed program words in the password and email boxes instead of their hints, and its Show button was cut to "Sh" on a phone. Both are right now.</li>
+  <li>On a phone, a long event name no longer pushes a second event on the same day out of sight: the names shrink and end with dots.</li>
+  <li>The city search now says why it refused: too short, or too long. The search box stops you at the longest city name it takes.</li>
+  <li>A clock name with no English letter or digit in it (Hebrew only, for instance) is no longer "saved" as something else: Settings says that the name needs an English letter or digit.</li>
+  <li>A settings file with a word where a number goes (or text where true or false goes) is now refused, naming the setting, instead of being taken in with that setting put back to its usual value without a word.</li>
+  <li>When a problem in Settings has happened for different reasons, you can read them without pressing <b>OK, seen</b>: the words "different reasons" open the list. The reasons now stand one under the other, and the list scrolls when there are many.</li>
+</ul>
+<h3>Changed</h3>
+<ul>
+  <li>When the building's internet can't look up web addresses, the clock uses a backup service and keeps working.</li>
+</ul>
+</section>
+
 <section class="ver" data-version="2.2.4">
-<h2>Version <span class="fwver">2.2.4</span></h2>
+<h2>Version 2.2.4</h2>
 <h3>Fixed</h3>
 <ul>
   <li>Update emails work now: the code from the email can be confirmed in Settings.</li>
@@ -153,7 +171,7 @@ li{margin:3px 0}
 </ul>
 </section>
 
-<p class="ver-foot">For clock software version <span class="fwver">2.2.4</span></p>
+<p class="ver-foot">For clock software version <span class="fwver">2.2.5</span></p>
 </main>
 <a class="back" href="/" onclick="return backToClock()">&larr; Back to the clock's page</a>
 <script>

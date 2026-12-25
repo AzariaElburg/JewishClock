@@ -52,6 +52,8 @@
 #include "BrightnessManager.h"
 #include "AmbientLight.h"
 #include "DiagnosticLog.h"
+#include "HealthRecord.h"
+#include "HealthSources.h"
 #include "EventsLock.h"
 #include "DisplayLock.h"
 #include "NTPLock.h"
@@ -65,6 +67,7 @@
 #include "Font.h"
 #include "Texts.h"
 #include "Restart.h"
+#include "Tunables.h"
 
 // === TUNABLES ===  (rule: see Config.h header)
 static const unsigned long SERIAL_SPEED_BAUD = 115200;   // the serial port's speed
@@ -77,6 +80,7 @@ static const int64_t LOG_LEVEL_CHECK_INTERVAL_MS = 60000;   // the temporary log
 // stack on top - 20 s leaves comfortable margin without masking a genuine
 // hang for long.
 static const uint32_t WDT_TIMEOUT_SEC = 20;
+TUNABLE_SHARED(WDT_TIMEOUT_SEC)   // sim/test_watchdog_freeze.py asks the clock for it (the simulated watchdog follows it)
 
 // Boot overlay (AP name/address) shown for at least MessageAggregator::BOOT_OVERLAY_MS, so
 // there's time to read it and connect to the clock's own AP - crucial on networks with client
@@ -173,6 +177,8 @@ void setup() {
     if (const char* m = Storage::mountNote()) DiagnosticLog::record("Storage", "%s", m);   // retried, or erased (Storage::begin())
     Problems::begin();   // what Settings listed before the restart - before the loads below report anything new
     ServerWaits::begin();   // servers' waits from before the restart - before anything asks a server
+    HealthSources::registerAll();   // the hourly health record: what it reads (HealthSources.cpp), then its file (HealthRecord.h)
+    HealthRecord::begin(FIRMWARE_VERSION, DiagnosticLog::resetReasonName((int)esp_reset_reason()));
     Storage::loadConfig(g_cfg);
     Access::begin(&g_cfg);   // who may use the pages (its key from the chip's NVS) - before any route answers
     if (UpdateKeyState::adopt(g_cfg)) Storage::saveConfigSoon();   // a new firmware writes its own update key in
@@ -245,6 +251,7 @@ void setup() {
     Restart::writeBeforeRestart([] { NTPManager::writeWaiting(); }, [] { return NTPManager::writeIsWaiting(); }, "NTPManager");
     Restart::writeBeforeRestart([] { OnlineUpdate::writeWaiting(); }, [] { return OnlineUpdate::writeIsWaiting(); }, "OnlineUpdate");
     Restart::writeBeforeRestart([] { ServerWaits::service(true); }, [] { return ServerWaits::writeIsWaiting(); }, "ServerWaits");
+    Restart::writeBeforeRestart([] { HealthRecord::writeWaiting(); }, [] { return HealthRecord::writeIsWaiting(); }, "HealthRecord");   // + the hour in progress, as a partial line
     {
         const char* ntp[NTP_SERVER_SLOTS];
         for (int i = 0; i < NTP_SERVER_SLOTS; i++) ntp[i] = g_cfg.ntpServers[i];
@@ -414,6 +421,7 @@ void loop() {
     TIMED_STEP("DiagnosticLog::loop", DiagnosticLog::loop());
     TIMED_STEP("Storage::loop", Storage::loop(g_cfg));
     TIMED_STEP("Problems::loop", Problems::loop());   // the problems Settings lists, written on a still screen
+    TIMED_STEP("HealthRecord::loop", HealthRecord::loop());   // the hourly health record: a reading when due, an hour's line written (on a still screen)
 
     // A log level set for a while (Settings > Diagnostic log): back to info
     // when its time is up - checked once a minute, once the real time is known.
@@ -432,6 +440,7 @@ void loop() {
 
     // --- Permanent diagnostic: total loop() time, same SLOW_STEP_US threshold.
     uint32_t __loopTotalUs = (uint32_t)(Uptime::us() - __loopStartUs);
+    HealthRecord::notePass(__loopTotalUs);   // the pass's length into the hour's numbers (lock-free)
     if (__loopTotalUs > SLOW_STEP_US) DiagnosticLog::record("Timing", Texts::logSlowLoopTotalMicroseconds, (unsigned)__loopTotalUs);
     #undef TIMED_STEP
 }

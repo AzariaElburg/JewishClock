@@ -140,6 +140,7 @@ def check(xlsx):
     if wanted != have:
         problems.append("pictures differ: file %s, clock %s" % (wanted, have))
     cfg = json.loads(get("/api/backup").decode("utf-8"))["config"]
+    running = json.loads(get("/api/status").decode("utf-8")).get("firmware")
     _, settings = sheet(wb, "Settings")
     compared = 0
     for key, value, *_ in settings:
@@ -148,6 +149,8 @@ def check(xlsx):
         compared += 1
         if key not in cfg:
             problems.append("setting %s: in the file, not on the clock" % key)
+        elif key == "updateKeyBy" and cfg[key] == running:
+            pass   # the version that wrote the update key: the running one rewrites it at its start (as web_ui, resilience)
         elif not same(value, cfg[key]):
             problems.append("setting %s: file %r, clock %r" % (key, value, cfg[key]))
     print("checked: %d events, %d pictures, %d settings" % (len(clock_names), len(have), compared))

@@ -200,6 +200,9 @@ public:
     // why not (the clock's words; a download not possible now is still done later by itself).
     struct DownloadResult { uint32_t ask = 0; bool ok = false; String why; };
     static DownloadResult downloadResult();
+    // Calendar downloads (the main one, the prayer times) finished since the start - for the hourly health record; main loop.
+    struct DownloadCounts { uint32_t ok, failed; };
+    static DownloadCounts downloadCounts();
     // One location lookup (ip-api, background) for network `slot` - the one
     // the clock is on; the answer goes to Location::applyLookup(). Started by
     // update() as soon as no other download runs. Any task. Returns the number this ask

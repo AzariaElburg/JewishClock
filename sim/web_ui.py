@@ -35,6 +35,7 @@ import socket
 import stat
 import subprocess
 import sys
+import threading
 import time
 import traceback
 import urllib.error
@@ -51,7 +52,7 @@ from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402
 EXE = CLOCK_EXE
 OUT = Path("C:/pio3/jc_clean/sim/web_ui") / (time.strftime("%Y%m%d_%H%M%S") + "_%d" % os.getpid())   # + the process: two started in one second shared a folder (2026-11-30, as resilience.py 2026-11-11)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sim_ports import NO_FEED, NO_MAIL, no_real_feed, older_version_flash, ports, urls  # noqa: E402
+from sim_ports import NO_MAIL, no_real_feed, older_version_flash, ports, stop_server, test_feed, urls  # noqa: E402
 from time_relay import ensure_relay  # noqa: E402 - the test clocks' time server
 from restart_watch import follow_restart, report as restart_report  # noqa: E402 - every wait for a restart
 from clock_facts import ClockWords, build_words, fill_flash, flash_full_before_its_write, kept_waits, read_clock_bytes, read_clock_text, screen_text, test_random, whole_log  # noqa: E402 - the clock's words: asked (Texts.h)
@@ -211,7 +212,10 @@ def restart_clock(ui, writes_can_wait=True):
     # still waiting after it = a failed check). An older clock without the field: no wait.
     waiting = lambda: (jget("/api/status") or {}).get("writesWaiting")
     if writes_can_wait and waiting() is not None:
-        limit_s = jget("/api/tunables")["FLASH_WRITE_MAX_WAIT_MS"] / 1000 + 10
+        T = jget("/api/tunables")
+        # + the health record's retry gap (2026-12-21, loop 2 pass 2): a write the full flash refused rests that long before
+        # its next try (HealthRecord.cpp) and counts as waiting meanwhile - the flash filled on purpose by the section before
+        limit_s = T["FLASH_WRITE_MAX_WAIT_MS"] / 1000 + 10 + T.get("HEALTH_WRITE_RETRY_FIRST_MS", 0) / 1000
         check("restart_clock: nothing left waiting to be written before the reset button",
               wait(lambda: waiting() == "", limit_s, 0.5), waiting())
     n0 = starts()
@@ -231,7 +235,12 @@ def mail_off(stand):
     told = bool(jget("/api/config").get("mailTo"))   # the service is told only with an address confirmed (UpdateMail::stop)
     api_post("/api/mail/stop", {})
     if told:
-        wait(lambda: stops() > n, 30, 0.5)
+        must(lambda: stops() > n, 30, 0.5, "mail_off: the stop request arrived at the test's mail stand-in")
+    # The clock done with it too (its own marker, status mail.state "idle" after "stopping"), not only the stop
+    # received: its follow-up request to the service's answer (the 302's result page) was still to come, and a stand-in
+    # shut by then left it hanging until the clock's own timeout, on the clock's one download task (2026-12-19: the
+    # next section's calendar download waited 84 s behind it).
+    must(lambda: (status().get("mail") or {}).get("state") == "idle", 60, 0.5, "mail_off: the clock done with the service (mail state idle)")
     api_post("/api/config", {"mailService": NO_MAIL})
     stand.stop()
 
@@ -884,6 +893,11 @@ READY_MEASURE_MS = 30000   # a page not ready within ACTION_MS fails - after its
 # data says so.
 COLD_S, COLD_MS = 60, 5000
 UI_STARTED = [0.0]
+# Lanes start one after another, each when the one before has its browser up (2026-12-18): all at once, six browsers
+# and clocks starting together stalled a click for 4962 ms (one long task in the page, CPU 68%). The mark is a file in
+# the lane's folder; a lane that ends (or takes LANE_START_WAIT_S) without one lets the next start anyway.
+LANE_BROWSER_UP = "browser_up"
+LANE_START_WAIT_S = 90
 
 
 def cold():
@@ -1186,6 +1200,7 @@ class UI:
         global _PAGE
         _PAGE = self.page
         PAGE[0] = self.page
+        (OUT / LANE_BROWSER_UP).write_text("", encoding="utf-8")   # the next lane starts now (run_lanes)
 
     def _cov(self, kind, key, info):
         if kind == "seen":
@@ -1409,10 +1424,13 @@ class Parts:
             return len(found) == len(want)
         wait(all_found, max([p[3] for p in want] + [20]), 0.3)
 
+        def strict_slides():   # for "must not show": a clock that does not answer is an error, not "none shown"
+            return [s for r in rounds_reading(n) for s in r]
+
         def none_bad():
-            return not any(pred(s) for _, pred, _, _ in absent for s in slides() if s)
+            return not any(pred(s) for _, pred, _, _ in absent for s in strict_slides() if s)
         gone = not absent or (wait(none_bad, 20, 0.3) and stays(none_bad, 2, 0.5))
-        bad = {label: next((s for s in slides() if s and pred(s)), None) for label, pred, _, _ in absent}
+        bad = {label: next((s for s in (strict_slides() if absent else []) if s and pred(s)), None) for label, pred, _, _ in absent}
         for label, _, is_absent, _ in self.pending:
             if is_absent:
                 check(label, gone and not bad[label], bad[label] or "on none of the next %d rounds" % n)
@@ -1479,6 +1497,32 @@ def clock_state_rounds(n):
         return json.loads(ctl("/state?rounds=%d" % n) or b"{}").get("nextRounds", [])
     except ValueError:
         return []
+
+
+def rounds_reading(n, timeout=20):
+    """The clock's next n rounds for a check of ABSENCE ("must not show"): asked until it answers with some; none within
+    `timeout` = an error saying so. An empty reply (ctl() gives b"" when the clock does not answer - clock_state_rounds()
+    turns it into []) judged "the notice is gone" while the clock was not answering at all - a running clock always has
+    slides to come ("Nothing heard is not fine", CLAUDE.md; resilience.py rounds_reading())."""
+    def ask():
+        b = ctl("/state?rounds=%d" % n)
+        try:
+            return (json.loads(b).get("nextRounds") or None) if b else None
+        except ValueError:
+            return None
+    got = wait(ask, timeout, 0.25)
+    if not got:
+        raise RuntimeError("the clock's control port gave no rounds for %d s" % timeout)
+    return got
+
+
+def clock_state_reading(timeout=20):
+    """/state of a clock that should be running, for a check made of it (one that holds when a value is ABSENT or
+    different): asked until it answers; none within `timeout` = an error saying so, not {} read as "not that"."""
+    got = wait(lambda: clock_state() or None, timeout, 0.25)
+    if not got:
+        raise RuntimeError("the clock's control port gave no /state for %d s" % timeout)
+    return got
 
 
 def section_failed_evidence(ui, name):
@@ -1570,7 +1614,7 @@ def never_rounds(bad, n, timeout=240):
     2026-11-15; watched in real time before), once the change has reached the clock (up to 20 s),
     and still so 2 s later. timeout: kept for the callers, unused."""
     def none_bad():
-        return not any(s and bad(s) for r in clock_state_rounds(max(n, 2)) for s in r)
+        return not any(s and bad(s) for r in rounds_reading(max(n, 2)) for s in r)   # no answer = an error, never "absent"
     return bool(wait(none_bad, 20, 0.3) and stays(none_bad, 2, 0.5))
 
 
@@ -1601,6 +1645,79 @@ def seen_tag(pg, which):
     return int(pg.get_attribute(sel, "data-tag") or 0) if pg.locator(sel).count() else 0
 
 
+REASONS_LAYOUT_JS = r"""() => {
+  const list = document.querySelector('#cf-body .cf-list');
+  const box = r => ({top: r.top, bottom: r.bottom, left: r.left, right: r.right});
+  const rows = [...document.querySelectorAll('#cf-body [data-reason]')].map(e => ({...box(e.getBoundingClientRect()), text: e.textContent}));
+  const btns = [...document.querySelectorAll('#cf-buttons button')].map(b => ({...box(b.getBoundingClientRect()), text: b.textContent}));
+  const out = {rows, btns, vw: document.documentElement.clientWidth, vh: innerHeight, scrollW: document.documentElement.scrollWidth,
+               title: document.getElementById('cf-title').textContent, modal: box(document.querySelector('#modal-confirm .modal-content').getBoundingClientRect())};
+  if (list) {
+    const cs = getComputedStyle(list), kids = [...list.children];
+    out.list = {...box(list.getBoundingClientRect()), scrollH: list.scrollHeight, clientH: list.clientHeight, scrollW: list.scrollWidth, clientW: list.clientWidth,
+                maxH: parseFloat(cs.maxHeight), overflowY: cs.overflowY, direction: cs.flexDirection};
+    list.scrollTop = list.scrollHeight;   // to the end: the last reason must come into view
+    const last = kids.length ? kids[kids.length - 1].getBoundingClientRect() : null, l2 = list.getBoundingClientRect();
+    out.endInView = !!last && last.bottom <= l2.bottom + 1 && last.top >= l2.top - 1;
+    list.scrollTop = 0;
+  }
+  return out;
+}"""
+
+
+def reasons_layout(pg, label, shown, expect_overflow=False):
+    """The pop-up with the problem's reasons, measured in the browser (2026-12-22, the user: the reasons stood side by
+    side - with 5 or 20 of them each would be a sliver): one under the other (each row starts below the one before it, all
+    at one left edge), no sideways scroll, the list scrolling inside the pop-up when it is taller than its limit, the
+    buttons in the window. `shown`: how many reasons the clock lists."""
+    m = pg.evaluate(REASONS_LAYOUT_JS)
+    rows, lst = m["rows"], m.get("list") or {}
+    stacked = len(rows) == shown and all(rows[i]["top"] >= rows[i - 1]["bottom"] - 0.5 and abs(rows[i]["left"] - rows[0]["left"]) < 1
+                                         and abs(rows[i]["right"] - rows[0]["right"]) < 1 for i in range(1, len(rows)))
+    check("%s: the %d reasons stand one under the other (each below the one before, one left edge)" % (label, shown), stacked and lst.get("direction") == "column",
+          [(round(r["top"]), round(r["bottom"]), round(r["left"]), round(r["right"])) for r in rows])
+    check("%s: no sideways scrolling (page %d px, list %s of %s px, window %d)" % (label, m["scrollW"], lst.get("scrollW"), lst.get("clientW"), m["vw"]),
+          bool(lst) and m["scrollW"] <= m["vw"] + 1 and lst["scrollW"] <= lst["clientW"] + 1 and all(r["right"] <= lst["right"] + 1 for r in rows), (m["scrollW"], lst))
+    content = (rows[-1]["bottom"] - rows[0]["top"]) if rows else 0   # the rows with the gaps between them, as laid out (scrolled to the top)
+    over = lst.get("scrollH", 0) > lst.get("clientH", 0) + 1
+    check("%s: the list never grows past its limit (%s px), and scrolls inside the pop-up exactly when its rows are taller (%d px)" % (label, lst.get("maxH"), content),
+          lst.get("clientH", 9e9) <= lst.get("maxH", 0) + 1 and lst.get("overflowY") == "auto" and over == (content > lst.get("maxH", 0) + 1), lst)
+    if expect_overflow:   # the case itself must overflow, else the scroll checks prove nothing
+        check("%s: the case is tall enough to scroll (%d px of rows in a %s px list)" % (label, content, lst.get("maxH")), over, lst)
+        check("%s: scrolled to the end, the last reason is in view" % label, m.get("endInView") is True, lst)
+    btn_in = all(b["top"] >= 0 and b["bottom"] <= m["vh"] and b["left"] >= 0 and b["right"] <= m["vw"] for b in m["btns"])
+    check("%s: the pop-up and its buttons are inside the window (%d x %d), under the list" % (label, m["vw"], m["vh"]),
+          bool(lst) and btn_in and bool(m["btns"]) and m["modal"]["top"] >= 0 and m["modal"]["bottom"] <= m["vh"] and all(b["top"] >= lst["bottom"] - 1 for b in m["btns"]),
+          (m["btns"], m["modal"], lst.get("bottom")))
+    return m
+
+
+def reasons_popup_of(pg, which, how, label, expect_overflow=False):
+    """Problem `which`'s "N different reasons" link, used (a click, or Enter on the focused link): the pop-up shows the clock's
+    own record, row by row (text, how often, when last, the clock's order), Close is its only button (no 'OK, seen all'), it is
+    measured in the window (reasons_layout); Close leaves the problem unseen."""
+    link = '[data-problem="%s"] [data-reasons-link]' % which
+    if how == "click":
+        pg.click(link)
+    else:
+        pg.focus(link)
+        pg.keyboard.press("Enter")
+    opened(pg, "modal-confirm")
+    now = problems_now().get(which) or {}
+    rs = now.get("reasons") or []
+    m = reasons_layout(pg, label, len(rs), expect_overflow)
+    check("%s: its title says how many times; each row is a reason of the clock's record - its text, how often, when last, in the clock's order" % label,
+          PW().has("problemReasonsTitle", m["title"], now.get("count"))
+          and [r["text"] for r in m["rows"]] == [(PW().text("problemReasonMany", r["text"], r["count"], r["last"] or PW().text("problemTimeNotKnown")) if r["count"] > 1
+                                                  else PW().text("problemReasonOnce", r["text"], r["last"] or PW().text("problemTimeNotKnown"))) for r in rs],   # (no time yet when it was found: "time not known")
+          (m["title"], now.get("count"), [r["text"] for r in m["rows"]], [(r["text"], r["count"], r["last"]) for r in rs]))
+    check("%s: Close is its only button (no 'OK, seen all')" % label, [b["text"] for b in m["btns"]] == ["Close"], [b["text"] for b in m["btns"]])
+    pg.click("#cf-buttons button")
+    check("%s: Close closes it, the problem is still listed and NOT seen (the clock's own mark, and the page's button)" % label,
+          wait(lambda: not modal_open(pg, "modal-confirm"), 8) and problem_seen(which) is False and pg.is_visible("#seen-" + which),
+          problem_seen(which))
+
+
 def click_seen(pg, which):
     """Settings' "OK, seen" for problem `which` - after proving a "seen" for another occurrence is refused (the
     user, 2026-12-06: a page still showing an earlier occurrence must not mark a later one, never shown, as
@@ -1620,6 +1737,7 @@ def click_seen(pg, which):
         check("... %d reasons: each on its own line, with its count, before 'OK, seen all'" % len(reasons),
               len(lines) == len(reasons) and all(any(r["text"] in l and (r["count"] == 1 or str(r["count"]) in l) for l in lines) for r in reasons),
               (lines, [(r["text"], r["count"]) for r in reasons]))
+        reasons_layout(pg, "'OK, seen' pop-up", len(reasons))   # (2026-12-22: they stood side by side)
         pg.click("#cf-buttons button:has-text(%s)" % json.dumps(PW().text("problemSeenAll")))
 
 
@@ -3063,7 +3181,7 @@ def wifi(ui, clock):
         if not names[n]:
             check("network %d is set in the test clock's settings" % n, False)
             continue
-        if sim_state().get("ssid") == names[n]:   # already there: Connect is hidden for it - go elsewhere first
+        if clock_state_reading().get("ssid") == names[n]:   # already there: Connect is hidden for it - go elsewhere first
             other = 3 if n != 3 else 2
             ui.dialog_answer[0] = True
             ui.clear_toast()
@@ -3074,7 +3192,7 @@ def wifi(ui, clock):
         ui.dialog_answer[0] = False
         n0 = len(ui.dialogs)
         row_menu(pg, n, "cfg-wifi-connect-%d" % n)
-        check("Connect %d asks first (No: stays)" % n, any(names[n] in m for _, m in ui.dialogs[n0:]) and sim_state().get("ssid") != names[n])
+        check("Connect %d asks first (No: stays)" % n, any(names[n] in m for _, m in ui.dialogs[n0:]) and clock_state_reading().get("ssid") != names[n])
         ui.dialog_answer[0] = True
         ui.clear_toast()
         row_menu(pg, n, "cfg-wifi-connect-%d" % n)
@@ -3690,7 +3808,7 @@ def _online_update(ui, clock, part):
     damaged = bytearray(data); damaged[len(damaged) // 2] ^= 0xFF
 
     F = {"code": 200, "tag": "v99.0.0", "state": "uploaded", "draft": False, "size": None, "file": data,
-         "serve": None, "dl_code": 200, "junk": False, "repo": 200, "hits": 0}
+         "serve": None, "dl_code": 200, "junk": False, "repo": 200, "hits": 0, "refused": 0, "refused_times": []}
     REPO = "/repos/uit/JewishClock-Updates"   # GitHub's shape: the feed is <repo>/releases/latest
     class Feed(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -3705,7 +3823,10 @@ def _online_update(ui, clock, part):
             elif self.path == REPO + "/releases/latest":
                 F["hits"] += 1
                 if F["code"] != 200:
-                    self.send_response(F["code"]); self.send_header("Content-Length", "0"); self.end_headers(); return
+                    self.send_response(F["code"]); self.send_header("Content-Length", "0"); self.end_headers()
+                    F["refused_times"].append(time.monotonic())   # pc-time-ok: order of this stand-in's own answers
+                    F["refused"] += 1   # (counted once the answer is out)
+                    return
                 size = len(F["file"]) if F["size"] is None else F["size"]
                 body = b"{not json" if F["junk"] else json.dumps({"tag_name": F["tag"], "draft": F["draft"], "prerelease": False, "assets": [
                     {"name": "notes.pdf", "browser_download_url": "http://127.0.0.1:%d/nope" % port, "size": 1, "state": "uploaded"},
@@ -3733,9 +3854,31 @@ def _online_update(ui, clock, part):
     def online():
         return status().get("online", {})
 
+    own_asks = {}   # clock start number -> times this test pressed Check now in it
+
+    def own_timer_ask_done():
+        """The clock's own first check after its last start (OnlineUpdate.cpp: FIRST_CHECK_AFTER_MS after its time is known,
+        then daily) has been made: more asks in this start's log than the ones this test made itself."""
+        asks = W().count("logAskingUpdateFeedWithRunningVersionAndKey", W().this_start(log_text()))
+        return asks > own_asks.get(starts(), 0)
+
+    def own_first_check_over(what):
+        """Wait until the clock's own first check of its feed after its last start (a timer, FIRST_CHECK_AFTER_MS after its time is
+        known; the feed it asks is whatever this test has configured, in the state `feed()` left) has been made AND has ended - its
+        state is idle again (its log line is written before the state turns "checking", so the ask alone is not "over"). For any
+        read of what the clock knows that is not an answer to this test's own press: such a read inside that ask, or just before
+        it, sees a clock that changes under it (2026-12-25, loop 2 pass 4: "known" read '' at 04:50:10, the timer's ask at
+        04:50:11 offered 99.0.0 from the feed's default state, the 500 press at :12 kept it - "unchanged" failed; loop 3 pass 1:
+        a read inside the ask, state "checking"). Sound only while this start has no press of the test's own that the timer's ask
+        could have merged with (the clock keeps one "check wanted" flag - see the night part): call it before the first
+        check_now() of a start, never after."""
+        return must(lambda: own_timer_ask_done() and online().get("state") == "idle",
+                    jget("/api/tunables")["FIRST_CHECK_AFTER_MS"] / 1000 + 120, 1, what)
+
     def check_now():
         """Check now (the page's button); the clock's answer once it has asked the feed."""
         h = F["hits"]
+        own_asks[starts()] = own_asks.get(starts(), 0) + 1   # this start's asks that are ours, not the clock's own timer's
         pg.locator("#online-check").scroll_into_view_if_needed()
         wait(lambda: not pg.is_disabled("#online-check"), 30, 0.3)
         pg.click("#online-check")
@@ -3797,6 +3940,9 @@ def _online_update(ui, clock, part):
             # ── the feed ──
             # A failed check changes nothing about what the clock knew: another section in this lane
             # may have left a version offered (random order, 2026-11-20) - still offered, Install still works
+            # ... what it knew is read only once the clock's own first check of this start is over (own_first_check_over: the
+            # timer's ask is answered from the feed's default state - 99.0.0 offered - and may fall just after this read)
+            own_first_check_over("online_update: the clock's own first check of its feed after its start (before the feed cases)")
             known = online().get("available", "")
             feed(code=500)
             o = check_now()
@@ -3945,12 +4091,14 @@ def _online_update(ui, clock, part):
             pg.select_option("#cfg-log-level", "info")
             wait(lambda: status()["logLevel"] == "info", 5)
             n1 = W().count("logOnlineUpdateFeedAnswered", log_text())
+            asked1 = W().count("logAskingUpdateFeedWithRunningVersionAndKey", log_text())
             check_now()
-            # Until the A -> B -> C phone test is over, the update check is an area the clock logs at
-            # debug by itself (LogLevel.h Focus, the user 2026-11-15) - its lines come at Info too.
-            # When that is removed, this goes back to: Info -> a check leaves none (stays(), 3 s).
-            check("... Info: the check's debug lines still come (its update area is at debug by itself, for the phone test)",
-                  wait(lambda: W().count("logOnlineUpdateFeedAnswered", log_text()) > n1, 10, 0.5) and status()["logLevel"] == "info", log_text()[-300:])
+            # Info: the check itself is in the log (its Info line), its debug line not (2026-12-18: the update areas'
+            # debug-by-itself of the A -> B -> C phone test removed - C installed itself from B on the family's clock)
+            check("... Info: the check happened (its Info line) and left no debug line",
+                  wait(lambda: W().count("logAskingUpdateFeedWithRunningVersionAndKey", log_text()) > asked1, 10, 0.5)
+                  and stays(lambda: W().count("logOnlineUpdateFeedAnswered", log_text()) == n1, 3)
+                  and status()["logLevel"] == "info", log_text()[-300:])
             feed()
             o = check_now()
             check("Check now: the newer version found, Install offered",
@@ -3965,7 +4113,13 @@ def _online_update(ui, clock, part):
             for want in (True, False):
                 pg.click("#cfg-autoupdate + .sl")
                 check("Install new versions at night by themselves: %s - saved" % ("off" if not want else "on"), wait_cfg("autoUpdate", want), cfg().get("autoUpdate"))
-            check("... nothing installed meanwhile (nothing newer offered)", status()["firmware"] == fw0 and online().get("state") == "idle", online())
+            # The clock's own first check of its feed (a timer, FIRST_CHECK_AFTER_MS after its time is known - this part restarted
+            # the clock above) may be in flight right now: its state is "checking" until the feed answered (2026-12-25, loop 3
+            # pass 1: the read fell inside that ask - 02:05:40.2 - and the detail, read a moment later, said "idle"). What "nothing
+            # installed" needs is that the clock ends IDLE - an install would stay "downloading" and this wait would run out.
+            ended_idle = wait(lambda: online().get("state") == "idle", 15, 0.3)
+            check("... nothing installed meanwhile (nothing newer offered)", bool(ended_idle) and status()["firmware"] == fw0,
+                  {"firmware": status()["firmware"], "firmware before": fw0, "online": online()})
         if part == "download":
             # ── the download ──
             # each: the clock's message for it (Texts.h) and its filled parts
@@ -3994,6 +4148,28 @@ def _online_update(ui, clock, part):
             check("... Settings says how many times, first and last, and how many reasons",
                   wait(lambda: PW().has("problemTimesMany", problem_text(pg, "install"), len(cases), rec.get("first"), rec.get("last"))
                        and PW().has("problemReasonsCount", problem_text(pg, "install"), min(len(cases), keep)), 10, 0.3), problem_text(pg, "install"))
+            # ... "N different reasons" is a link to the reasons, without "OK, seen" (2026-12-22, the user: the reasons
+            # showed only after pressing "OK, seen"; and they stood side by side - with 5 or 20 each a sliver)
+            link = '[data-problem="install"] [data-reasons-link]'
+            shown_n = len(rec.get("reasons") or [])
+            reasons_popup = lambda how, label, expect_overflow: reasons_popup_of(pg, "install", how, label, expect_overflow)
+            check("... the 'N different reasons' is a button (reached with the keyboard), saying how many the clock lists",
+                  wait(lambda: pg.locator(link).count() == 1 and pg.is_visible(link), 10, 0.3)
+                  and pg.evaluate("(s) => document.querySelector(s).tagName", link) == "BUTTON"
+                  and pg.inner_text(link) == PW().text("problemReasonsCount", shown_n), pg.locator(link).count())
+
+            reasons_popup("click", "the reasons link (window 1280x900)", True)
+            reasons_popup("keyboard", "the reasons link, by keyboard (Enter)", True)
+            try:
+                pg.set_viewport_size(PHONE_VIEWPORT)
+                page_settled(pg)
+                reasons_popup("click", "the reasons link at 390 px wide", True)
+                pg.set_viewport_size({"width": PHONE_VIEWPORT["width"], "height": 500})   # a short window (a phone turned, a keyboard up)
+                page_settled(pg)
+                reasons_popup("click", "the reasons link in a 390 x 500 px window", True)
+            finally:
+                pg.set_viewport_size({"width": 1280, "height": 900})
+                page_settled(pg)
             # ... and still said after a restart, with when (2026-12-06, the user: a failure at night, the page opened
             # hours or days later - until then a restart forgot it)
             want = cases[-1][2]
@@ -4113,29 +4289,40 @@ def _online_update(ui, clock, part):
                   bool(got) and sent and not any("notes" in r for r in sent)
                   and (all(("- " + n) in got[-1]["body"] for n in feed_notes) if release else "- " not in got[-1]["body"]),
                   (got[-1]["body"][:300] if got else mail.sent))
-            # Debug by itself in each update area, the setting untouched (the user, 2026-11-15: the
-            # A -> B -> C phone test - nobody at the clock sets anything; Updater::debugFocus)
+            # The download's steps in the log at Info, in order (2026-12-18: they were Debug lines, seen only through
+            # the phone test's debug-by-itself; the family's night install was read from them)
             lvl = status()["logLevel"]
-            trial_over = ("logDebugLevelBackToSetting", lvl, W().text("logDebugReasonTrialOverWebFilesInPlace"))
-            lt = wait(lambda: (lambda t: t if W().has(*trial_over[:1], t, *trial_over[1:]) else None)(log_text()), 120, 2) or log_text()
+            lt = log_text()
             # the last of each: earlier installs in this section said the same (the clock's lines, Texts.h)
-            order = [W().last_at(n, lt, *f) for n, *f in (("logDebugLevelOnByItself", W().text("logDebugReasonDownloadingUpdate")), ("logOnlineUpdateDownloadAnswered", "200"),
-                                                         ("logDebugLevelBackToSetting", lvl, W().text("logDebugReasonDownloadOver")),
-                                                         ("logDebugLevelOnByItself", W().text("logDebugReasonNewVersionOnTrial")), trial_over)]
-            check("... the log at debug by itself while downloading and on trial (setting %s): each start and end said, in order" % lvl,
+            order = [W().last_at(n, lt, *f) for n, *f in (("logUpdateDownloadStartedExpectedBytes", "99.0.0"), ("logOnlineUpdateDownloadAnswered", "200"),
+                                                         ("logUpdateDownloadEndedWithBytes",), ("logUpdateTrialPassedKept",))]
+            check("... the download's steps in the log at %s, in order" % lvl,
                   lvl != "debug" and all(i >= 0 for i in order) and order == sorted(order), order)
-            check("... the setting itself unchanged (Settings shows it, not the areas' debug)", status()["logLevel"] == lvl, (status()["logLevel"], lvl))
             # ── automatic, at night ──
             # from midday on the clock, whatever the real hour: run at 03:xx it would install the
             # moment it heard of the version, before the watch below (2026-11-20, the night run)
-            today = clock_today().isoformat()
+            T = jget("/api/tunables")
+            # The clock's own first check of its feed after its start (a timer: FIRST_CHECK_AFTER_MS after its time is known) is
+            # waited for BEFORE this test's first Check now of this start - never after it. The clock keeps one "check wanted"
+            # flag: a press and the timer falling together (the debug time moved below makes the clock fetch that day's calendar,
+            # which holds its one network task ~2 s) become ONE ask, and the count "the clock asked more often than this test
+            # pressed" then never holds (2026-12-21, loop 1 pass 3: 1 ask for the timer's and the press; 145 s, none more).
+            # Waited for first, the log's asks are the timer's alone, and every press after it is an ask of its own.
+            own_first_check_over("online_update: the clock's own first check of its feed after its start (before the night)")
+            # nights apart: a night's try blocks the next for INSTALL_RETRY_GAP_HOURS (asked; the numbers run moves it) - the
+            # same moment of the night, so whole days: at least two (as it was), more when the gap is longer
+            nights_apart = max(2, -(-(T["INSTALL_RETRY_GAP_HOURS"] * 60 + 30) // (24 * 60)))
+            # The test's own "tonight" lies nights_apart days after the clock's real day (2026-12-21, loop 1 pass 2: the
+            # clock started at 02:55 PC time, inside its own night window, and made its night try by itself - recorded in
+            # /night_install_try.txt; the test's 03:00 of the SAME day was then blocked by the gap, no night's ask came).
+            # A day that far on has no try on record whatever the PC's hour; the rest of the section counts from it.
+            today = (clock_today() + datetime.timedelta(days=nights_apart)).isoformat()
             api_post("/api/debug/time", {"local": today + "T12:00"})
             api_post("/api/config", {"autoUpdate": True})
             ui.goto(HOME + "/")
             ui.settings()
             check_now()
             watch_restart()
-            T = jget("/api/tunables")
             # The night's moment is drawn anew each night (AUTO_INSTALL_AT_MINUTES +- SPREAD - asked, the numbers run moves
             # them): at the latest one a night can draw, every night's has come and its window is still open
             latest = T["AUTO_INSTALL_AT_MINUTES"] + T["AUTO_INSTALL_SPREAD_MINUTES"]
@@ -4146,14 +4333,25 @@ def _online_update(ui, clock, part):
             nothings = lambda: W().count("logOnlineUpdateNightNothingToInstall", log_text())
             n_night = nights()
             # 1. The feed not answering at night (the user, 2026-12-17): the version the day's check found is installed
+            # The refusal counted must be the night's: the clock's own first check after its last start (a timer, FIRST_CHECK_AFTER_MS
+            # after its time is known) must be over before the feed is told to refuse - else it takes the refusal and the night's
+            # question is answered (then the next own check is a day away, so nothing else is due). It was waited for above, before
+            # the first press of this start (its sign: the clock's log has more asks of the feed in this start than the ones this
+            # test pressed); the presses since have each been answered by the stand-in (check_now()).
             feed(code=500)
             h = F["hits"]
+            armed_at = time.monotonic()   # pc-time-ok: order of this stand-in's own answers
             api_post("/api/debug/time", {"local": today + at})
+            # its night's one question refused (one answered after the clock was moved to the night), the feed answers again
+            # at once: the build it installs may ask before its trial is over (2026-12-19: quick timers, nudged - told 500
+            # then, and its next check is a day later)
+            must(lambda: any(t > armed_at for t in F["refused_times"]), T["FLASH_WRITE_MAX_WAIT_MS"] / 1000 + 60, 0.2,
+                 "online_update: the clock asks its feed at its night moment")
+            feed()   # answering again, offering 99.0.0
             check("%s, the feed not answering then, a newer version found during the day, the key: installed by itself, "
                   "the clock restarts into it" % at[1:], back_after("online_update: the install at night", pv), (online(), seen))
             check("... the feed was asked at night first", F["hits"] > h, (F["hits"], h))
             check("... logged as the night's", nights() == n_night + 1, nights() - n_night)
-            feed()   # answering again, offering 99.0.0
             watch_restart()   # from here: a restart = a second try
             # One try a night, across the restart the install makes (2026-12-06: the try was a timer in memory - after
             # the restart, still in the night's hour, the clock installed again 40 s later; a release failing its trial
@@ -4171,8 +4369,8 @@ def _online_update(ui, clock, part):
             check("... the clock knows 99.0.0 before the next night", online().get("available") == "99.0.0", online())
             feed(tag="v" + pv)
             h, n_nothing = F["hits"], nothings()
-            # two days on: a night's try blocks the next for INSTALL_RETRY_GAP_HOURS (20 - the numbers run may make it 25)
-            api_post("/api/debug/time", {"local": night_of(2)})
+            # a night past the gap on (the last try was at `at` of day 0)
+            api_post("/api/debug/time", {"local": night_of(nights_apart)})
             asked = wait(lambda: F["hits"] > h and nothings() > n_nothing, T["FLASH_WRITE_MAX_WAIT_MS"] / 1000 + 60, 1)
             check("a later night, the feed now offering nothing newer: asked at night, 'nothing to install' logged",
                   asked, (F["hits"] - h, nothings() - n_nothing))
@@ -4182,18 +4380,18 @@ def _online_update(ui, clock, part):
             feed()
             watch_restart()
             h = F["hits"]
-            api_post("/api/debug/time", {"local": night_of(4)})
+            api_post("/api/debug/time", {"local": night_of(2 * nights_apart)})
             check("a night after that, a version the day's check never saw: found at night, installed by itself, the clock "
                   "restarts into it", back_after("online_update: found and installed at night", pv), (online(), seen))
             check("... the feed asked at night, logged as the night's", F["hits"] > h and nights() == n_night + 2,
                   (F["hits"] - h, nights() - n_night))
-            api_post("/api/config", {"updateFeed": NO_FEED})
+            api_post("/api/config", {"updateFeed": test_feed()})   # the run's feed stand-in: "nothing newer", as every test clock's
             must(synced, 90, 1, "online_update: the clock synced after the feed was switched off")
             mail_off(mail)
     finally:
-        srv.shutdown()
+        stop_server(srv)
         api_post("/api/debug/time", {"offset": 0})
-        api_post("/api/config", {"updateFeed": NO_FEED, "autoUpdate": True})
+        api_post("/api/config", {"updateFeed": test_feed(), "autoUpdate": True})
         # A version the stand-in offered stays known to the clock until its next check (in memory) - the feed
         # stand-in is gone now, so a later section moving the time into the night's install hour had the clock
         # try it: "no connection", an install problem on the screen for the sections after (night of
@@ -4220,7 +4418,7 @@ def online_update_download(ui, clock):
 @section
 def online_update_install(ui, clock):
     """Updates from the internet, installed: a version one major ahead, Install (through the redirect,
-    trial passed, debug by itself around it), the night's automatic install without a key and with it."""
+    trial passed, its steps in the log), the night's automatic install without a key and with it."""
     _online_update(ui, clock, "install")
 
 
@@ -4233,6 +4431,7 @@ def update_emails(ui, clock):
     pg = ui.page
     stand = MailStandIn().start()
     api_post("/api/config", {"mailService": stand.url})
+    watch_done, own_samples = threading.Event(), []   # watch_own_question() below: its looks at the clock's own question
     try:
         ui.goto(HOME + "/")
         ui.settings()
@@ -4324,11 +4523,57 @@ def update_emails(ui, clock):
         t = jget("/api/tunables")
         held_s = lambda s: s + max(t["WAIT_MARGIN_MIN_MS"] / 1000, s * t["WAIT_MARGIN_PERCENT"] / 100)
         held_min = lambda s: -(-held_s(s) // 60)
+        first_s = t["MAIL_STATUS_FIRST_MS"] / 1000
+        statuses = lambda: sum(1 for r in stand.requests if (r.get("req") or {}).get("action") == "status")
+        # The clock's own question to the service (UpdateMail.cpp: the daily "status", first MAIL_STATUS_FIRST_MS after each
+        # start) is out for a while, as on a loaded PC (2026-12-22, loop 5 pass 3: it met the test's armed 429 and its click
+        # - "Still waiting for the mail service", then a 1-minute wait instead of 2). The step that arms the service for ITS
+        # request (or expects its click to be the next one) waits for the clock's own sign first: /api/status mail.questionPending.
+        stand.delay_s = {"status": 5}   # long enough to be caught out by the watcher below, short of the clock's own 20 s limit
+        mail_pending = lambda: bool((status().get("mail") or {}).get("questionPending"))
+
+        def watch_own_question():
+            """While the stand-in holds one of the clock's own questions (a request out, unanswered), ask the clock what it
+            says: (questions answered so far, questionPending). A sample counts only if the question stayed held through
+            the read - the clock's request was out the whole time, so the marker must be true. In a thread: the question
+            comes whenever the clock's wait ends, in the middle of the test's own steps."""
+            while not watch_done.is_set():
+                if stand.held_now > 0:
+                    n_answered = statuses()
+                    try:
+                        said = mail_pending()
+                    except Exception:
+                        said = None
+                    if said is not None and stand.held_now > 0 and statuses() == n_answered:
+                        own_samples.append((n_answered, said))
+                watch_done.wait(0.05)
+        threading.Thread(target=watch_own_question, daemon=True).start()
+
+        def quiet_service(why):
+            """No request out and none about to go on the clock's own: the next request the stand-in gets is the test's."""
+            return must(lambda: not mail_pending(), 30, 0.25, "update_emails: the clock's own question to the service done - " + why)
+
+        def own_question_answered(n_before, why):
+            """The clock's own daily question after its start (n_before = the stand-in's status questions at that start):
+            asked, answered, and the clock says nothing is out or coming any more - never a pause. While it is out (the
+            stand-in holds it, delay_s) the clock must say so too: the marker itself is checked, true then, false after."""
+            answered = must(lambda: statuses() > n_before, first_s + 120, 0.2, "update_emails: the clock's own daily question %s asked and answered" % why)
+            quiet = quiet_service("after its own question %s" % why)
+            mine = [s for n, s in own_samples if n >= n_before]   # taken while that question was out
+            check("... the clock's own question %s: asked and answered, then none out or coming" % why, bool(answered and quiet),
+                  (statuses() - n_before, mail_pending()))
+            check("... while that question was out the clock said so on every look (mail.questionPending, %d looks)" % len(mine),
+                  bool(mine) and all(mine), mine)
+            return bool(answered and quiet and mine and all(mine))
 
         def kept_through_restart(asked_s, t_set):
             """The service's wait kept across a restart (ServerWaits.h - the user, 2026-12-14: every server's wait):
             in the clock's waits file first (kind 2: the clock has finished), the reset button, then still obeyed -
-            nothing asked of the service. Then waited out (the service asked for it) before the next step asks it."""
+            nothing asked of the service. Then waited out (the service asked for it) before the next step asks it - and
+            the clock's own first question after this start (deferred by that wait, it goes the moment the wait ends)
+            asked and answered, so the next step's click and armed answer are not met by it."""
+            quiet_service("before the restart")   # no question of the old start still out: its answer would count as the new one's
+            n_status = statuses()
             ok = wait(lambda: kept_waits(clock.fs), t["FLASH_WRITE_MAX_WAIT_MS"] / 1000 + 20, 0.25)   # the only wait then: the service's
             ok = bool(ok) and restart_clock(ui)
             n_r = len(stand.requests)
@@ -4337,9 +4582,11 @@ def update_emails(ui, clock):
             pg.click("#mail-send")
             ok = ok and wait(lambda: W().has("answerEmailServiceAskedToWait", state()), 10, 0.25) and stays(lambda: len(stand.requests) == n_r, 4, 0.5)
             time.sleep(max(0.0, t_set + held_s(asked_s) + 1 - time.time()))   # pause-ok: the service's own wait, out before it is asked again
+            ok = own_question_answered(n_status, "after this start") and ok
             ui.goto(HOME + "/")   # the page as the next step expects it, as after restart_clock(): the address form closed
             ui.settings()
             return ok
+        quiet_service("before the service is armed for the daily-limit answer")
         stand.force = {"error": "rate", "retryAfter": 4}
         pg.click("#mail-change")
         pg.fill("#mail-address", "x@example.com")
@@ -4354,6 +4601,7 @@ def update_emails(ui, clock):
               (state(), len(stand.requests) - n, held_min(4)))
         check("... a restart doesn't end the wait (still obeyed after it), then waited out", kept_through_restart(4, t_set), state())
         # ... and an HTTP 429 with Retry-After
+        quiet_service("before the service is armed for its HTTP 429")   # the restart's own question settled above; nothing else is due
         stand.http_wait = 4
         pg.click("#mail-change")
         pg.fill("#mail-address", "x@example.com")
@@ -4377,11 +4625,10 @@ def update_emails(ui, clock):
         check("the stop page's button pressed (the stand-in, as Code.gs stopFromLink())", stand.stop_by_link(cid))
         check("... its owner told by email, no Stop link in that one",
               any(m["to"] == mom and "stopped" in m["subject"] for m in stand.sent), [(m["to"], m["subject"]) for m in stand.sent])
-        statuses = lambda: sum(1 for r in stand.requests if (r.get("req") or {}).get("action") == "status")
+        quiet_service("before the restart after the press")   # the question of the restart before it is settled: only the new start's counts
         n_status = statuses()
         check("... the clock restarted after the press (its first question comes after a start)", restart_clock(ui))
         t_up = time.time()
-        first_s = t["MAIL_STATUS_FIRST_MS"] / 1000
         asked = wait(lambda: statuses() > n_status, first_s - (time.time() - t_up) + 60, 1)
         check("the daily question: asked after the start (after the press)", asked, first_s)
         ui.goto(HOME + "/")
@@ -4417,6 +4664,7 @@ def update_emails(ui, clock):
               wait(lambda: sum(1 for m in stand.sent if m["to"] == mom and "stopped" in m["subject"]) == 2, 10, 0.5),
               [(m["to"], m["subject"]) for m in stand.sent])
     finally:
+        watch_done.set()
         # stopped as its sections end (2026-12-10: a section ended early left the address set - settings can't put
         # it back, only Stop): mail_off() - a Stop of nothing is harmless. Its own failure (the clock gone) said, not
         # put in place of the section's.
@@ -4544,8 +4792,24 @@ def page_access(ui, clock):
     L = jget("/api/limits")
     PW1 = "Test-Pass-%04d" % test_random("page_access").randrange(10000)
     state = lambda c=None: json.loads(raw("GET", "/api/access", cookie=c)[2] or b"{}")
-    still = lambda: json.loads(ctl("/state") or b"{}").get("still", "")
+    still = lambda: clock_state_reading().get("still", "")   # "no code on the screen" is asked of a clock that answers
     shown_code = lambda: (lambda v: v[0][0].replace(" ", "") if v else "")(W().values("screenAccessCode", still()))
+    def code_to_type(ask):
+        """The code the clock's screen shows right now, as a person reads it just before typing. Gone (it stays
+        SCREEN_CODE_SHOW_MS): ask for a new one with `ask` - again while the clock says wait (its gap, doubled after a code
+        not used: 429), as a person would."""
+        gap_s = t["SCREEN_CODE_GAP_MS"] / 1000
+        end = time.monotonic() + 3 * gap_s + 60   # pc-time-ok: the longest the clock's gap can ask a person to wait
+        while time.monotonic() < end:   # pc-time-ok: as above
+            c = shown_code()
+            if c:
+                return c
+            ask()
+            if wait(lambda: shown_code(), 10, 0.25):
+                continue
+            time.sleep(1.0)   # pause-ok: the clock's gap before a new code (429) runs out; asked again each second
+        return ""
+
     jar = {"c": ""}   # the test's own logged-in cookie (from the clock's Set-Cookie)
     jc = lambda path: json.loads(raw("GET", path, cookie=jar["c"])[2] or b"{}")   # the test's requests, logged in
     clock_log = lambda: whole_log(lambda path: raw("GET", path, cookie=jar["c"])[2].decode("utf-8", "replace"))
@@ -4716,12 +4980,20 @@ def page_access(ui, clock):
         pg.click("#forgot")
         check("Forgot the password: a code on the clock's screen", wait(lambda: shown_code(), 10, 0.25) and pg.is_visible("#code"), still())
         tries = t["SCREEN_CODE_TRIES"]
-        for i in range(tries - 1):
-            pg.fill("#code", "000000" if shown_code() != "000000" else "111111")
+        ask_again = lambda: pg.click("#forgot")   # a person whose code has gone from the screen asks for a new one
+        # The code leaves the screen after SCREEN_CODE_SHOW_MS (30 s on quick builds, 24 s nudged): each step reads what the
+        # screen shows right before it types, and a code gone is asked for again (a new code = the count of tries starts again)
+        live, wrong = None, 0
+        while wrong < tries - 1:
+            cur = code_to_type(ask_again)
+            if cur != live:
+                live, wrong = cur, 0
+            pg.fill("#code", "000000" if cur != "000000" else "111111")
             pg.click("#send")
-            wait(lambda: W().has("answerAccessWrongCodeTriesLeft", pg.inner_text("#msg"), str(tries - 1 - i)), 10, 0.25)
+            wait(lambda: W().has("answerAccessWrongCodeTriesLeft", pg.inner_text("#msg"), str(tries - 1 - wrong)), 10, 0.25)
+            wrong += 1
         check("... wrong codes: how many tries are left", W().has("answerAccessWrongCodeTriesLeft", pg.inner_text("#msg"), "1"), pg.inner_text("#msg"))
-        pg.fill("#code", shown_code())
+        pg.fill("#code", code_to_type(ask_again))
         pg.click("#send")
         check("... the right one: the password off, the settings page - and nothing more (no screen-code rights)",
               wait(lambda: state().get("lock") == "off" and not pg.url.endswith("/login"), 15, 0.25)
@@ -4776,11 +5048,17 @@ def page_access(ui, clock):
             pg.click("button[onclick='downloadData()']")
             check("Export with settings: the page asks for the code on the clock's screen",
                   wait(lambda: pg.is_visible("#screen-code-box") and shown_code(), 15, 0.25), still())
-            pg.fill("#screen-code-box", "000000" if shown_code() != "000000" else "111111")
+            def ask_export_again():   # the code has gone from the screen: cancel, press Export again - a new code is asked
+                if pg.is_visible("#screen-code-box"):
+                    pg.click("#cf-buttons button:has-text('Cancel')")
+                pg.click("button[onclick='downloadData()']")
+                wait(lambda: pg.is_visible("#screen-code-box"), 10, 0.25)
+            cur = code_to_type(ask_export_again)
+            pg.fill("#screen-code-box", "000000" if cur != "000000" else "111111")
             pg.click("#cf-buttons button:has-text('OK')")
             wait(lambda: pg.is_visible("#screen-code-box") and W().has("answerAccessWrongCodeTriesLeft", pg.inner_text("#cf-body"), str(tries - 1)), 10, 0.25)
             check("... a wrong code: asked again, saying so", W().has("answerAccessWrongCodeTriesLeft", pg.inner_text("#cf-body"), str(tries - 1)), pg.inner_text("#cf-body"))
-            pg.fill("#screen-code-box", shown_code())
+            pg.fill("#screen-code-box", code_to_type(ask_export_again))
             pg.click("#cf-buttons button:has-text('OK')")
         path = Path(dl.value.path()) if dl.value else None
         check("... the right one: the file downloads", path is not None and path.stat().st_size > 1000, path)
@@ -4934,8 +5212,10 @@ def storage_problems(ui, clock):
         n = flash_full_before_its_write(clock.fs, lambda: api_post("/api/config", {"scrollSpeed": speed % 9 + 1}),
                                         lambda: api_post("/api/config", {"scrollSpeed": speed}), saved_speed, speed,
                                         T["CONFIG_SAVE_QUIET_MS"] / 1000, stays, wait)
+        refused_at[0] = time.monotonic()   # pc-time-ok: a bound on the clock's doubling retry gap, not a decision
         check("%s: the flash full before the clock's write (%s)" % (what, "attempt %d" % n if n else "3 attempts, the clock wrote first each time"), n > 0)
 
+    refused_at = [0.0]   # when the first refused save happened (the clock's retries: FIRST, then twice as long each time)
     not_listed_yet("save")
     full_before_its_write("settings the flash refused")
     try:
@@ -4948,9 +5228,13 @@ def storage_problems(ui, clock):
               and wait(lambda: seen_now(pg, "save") and W().has("answerSettingsSaveProblemKeepsTrying", probs("save")), 10, 0.5), probs("save"))
     finally:
         (clock.fs / "filler.bin").unlink(missing_ok=True)
+    # The clock's tries (Storage.cpp cfgSaved): at FIRST, then 3 x FIRST, 7 x FIRST... after the first refusal (each gap twice
+    # the one before). The next try after room came back is at most one gap away, and a gap is never longer than the time
+    # since the first refusal + FIRST: that is the limit (the clock shows no sign of its next try, so it is its rule).
+    since_refused_s = time.monotonic() - refused_at[0]   # pc-time-ok: bound of the clock's doubling gap
     check("... room again: saved by the clock's next try, gone from Settings",
           wait(lambda: not probs("save") and json.loads(read_clock_text(clock.fs / "config.json")).get("scrollSpeed") == speed % 9 + 1,
-               T["CFG_RETRY_FIRST_MS"] / 1000 + 90, 1), probs("save"))
+               since_refused_s + T["CFG_RETRY_FIRST_MS"] / 1000 + 90, 1), probs("save"))
     api_post("/api/config", {"scrollSpeed": speed})
     # ... and the clock restarting while its save still fails: those changes are lost - said after the restart (a
     # note in the chip's NVS: memory and LittleFS can't carry it), until "OK, seen" (the user, 2026-12-06)
@@ -5503,6 +5787,11 @@ def limits(ui, clock):
     check("... the page shows it in full and asks for a shorter one", long_name in note and W().has("answerAtMostLettersAndDigits", note, tb["projectName"])
           and "field-missing" in (pg.get_attribute("#cfg-name", "class") or ""), note)
     check("... the page lists the separator and the event too", "Separator" in note and "UIT Cut" in note, note[:300])
+    # the problem's several reasons: its "N different reasons" link, in this box (not Settings' other one), opens them
+    check("... its 'N different reasons' link is in this box, saying how many the clock lists",
+          wait(lambda: pg.locator('#kept-texts [data-reasons-link]').count() == 1, 10, 0.3)
+          and PW().has("problemReasonsCount", problem_text(pg, "texts"), len(problems_now().get("texts", {}).get("reasons") or [])), problem_text(pg, "texts"))
+    reasons_popup_of(pg, "texts", "click", "the texts problem's reasons link (its own box)")
     code, b = api_post("/api/config", {"projectName": long_name, "use24Hour": c0["use24Hour"]})
     check("... saving with it unchanged still works (it doesn't block the rest), its note stays", code == 200
           and any(n["key"] == "projectName" for n in cfg()["textNotes"]), (code, b[:120]))
@@ -5618,7 +5907,10 @@ def advanced(ui, clock):
             except OSError:
                 return
     threading.Thread(target=_deny_serve, daemon=True).start()
-    # asked until the simulator says "ok" (a single call before its control port answered was lost, 2026-11-21)
+    # asked until the simulator says "ok" (a single call before its control port answered was lost, 2026-11-21).
+    # A mid-run change on a clock that has been running for the whole section - the one use of /ntp-port left: no question
+    # to 127.0.0.1 can leave before the next line puts that server on the list (a clock started for a stand-in server gets
+    # its port at its start instead: resilience.py Clock(ntp_port=...), JC_NTP_LOCAL_PORT)
     check("the DENY server in place (the simulator answered)", wait(lambda: ctl("/ntp-port?port=%d" % deny_port) == b"ok", 60, 0.5))
     api_post("/api/config", {"ntpServers": ["127.0.0.1", c0["ntpServers"][0], ""]})
     ui.goto(HOME + "/"); ui.settings()
@@ -7310,7 +7602,7 @@ def from_family(ui, clock):
     def _():
         pg = st["pg"]
         pg.goto(ap + "/", wait_until="load")
-        pg.wait_for_function("events.length > 0 && el('cfg-name').value !== ''", timeout=60000)
+        pg.wait_for_function("document.documentElement.dataset.ready === '1'", timeout=60000)
         check("over the clock's own Wi-Fi: the page with their events", pg.evaluate("events.length") == len(st["before"]["events"]),
               (pg.evaluate("events.length"), len(st["before"]["events"])))
         bad = pages_are(st["pages_from"])
@@ -7401,12 +7693,13 @@ def from_family(ui, clock):
 
 @section
 def family_night(ui, clock):
-    """The night the family's clock is to take two releases by itself (the user, 2026-12-17): their version,
-    just started (the family's restart), learns of the next release on ITS feed, downloads and installs it at its
-    night hour; that version learns of a newer one on ITS feed and installs it at its own night moment. Two feeds,
-    as on GitHub: each version asks the one built into it (Config.h UPDATE_FEED_URL at its tag - checked below); a
-    test clock can't reach GitHub, so the clock is pointed at the stand-in's copy of each (config updateFeed): the
-    old one while their version runs, the new one as soon as the next has started (before its first check).
+    """The family's clock taking releases by itself at night (the user, 2026-12-17): their version, just started
+    (the family's restart), learns of this build on ITS feed, downloads and installs it at its night (2.2.1: the
+    hour; since 2.2.2: a moment drawn in a window - their version's own tunables say which); this build learns of a
+    newer one on ITS feed and installs it at its own night moment - the same night after a version without a
+    night-try record (2.2.1), else the next (one try a night, INSTALL_RETRY_GAP_HOURS). Each version asks the feed
+    built into it (Config.h UPDATE_FEED_REPO at its tag - read below): until 2.2.1 the old feed, since 2.2.2 the
+    public one; a test clock can't reach GitHub, so the clock is pointed at the stand-in's copy (config updateFeed).
     The newer release is this build's package named the next patch version (as online_update's 99.0.0): the clock
     runs this build again after it - what is tested is how this build finds and installs it."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer   # not "import http.server": it hides http()
@@ -7422,9 +7715,15 @@ def family_night(ui, clock):
     a, b, c_ = re.match(r"(\d+)\.(\d+)\.(\d+)", pv).groups()
     nv = "%s.%s.%d" % (a, b, int(c_) + 1)
     old_repo, new_repo = "/repos/stand-in/JewishClock-Updates", "/repos/stand-in/JewishClock"
+    built_in = subprocess.run(["git", "show", "v%s:include/Config.h" % FROM[0]], cwd=ROOT, capture_output=True,
+                              text=True, encoding="utf-8").stdout
+    theirs_old = bool(re.search(r'#define UPDATE_FEED_REPO "[^"]*/JewishClock-Updates"', built_in))
+    first_repo = old_repo if theirs_old else new_repo   # the feed their version asks
     data = pkg.read_bytes()
     feeds = {old_repo: {"tag": "v" + pv, "file": data, "hits": 0, "downloads": 0},
              new_repo: {"tag": "v" + nv, "file": package_as_version(data, nv), "hits": 0, "downloads": 0}}
+    if not theirs_old:   # one feed for both: this build on offer first, the newer one once this build runs
+        feeds[new_repo].update(tag="v" + pv, file=data)
 
     class Feed(BaseHTTPRequestHandler):   # GitHub's shape: <repo>/releases/latest, the asset's download address
         def log_message(self, *a):
@@ -7460,8 +7759,14 @@ def family_night(ui, clock):
     if real:
         log("   on GitHub itself: %s from the old feed, then %s from the new one" % (pv, nv))
 
-    def their_settings(cfg):   # their night install on (as on their clock - their backups of 2026-11-27), the old feed
-        cfg.update(autoUpdate=True, updateFeed=feed_url(old_repo), mailService=NO_MAIL)
+    def their_settings(cfg):   # their night install on (as on their clock - their backups of 2026-11-27), their feed
+        cfg.update(autoUpdate=True, updateFeed=feed_url(first_repo), mailService=NO_MAIL)
+        # Step 1 needs "not its night yet": a pass started at the real night (2026-12-19, 03:41) had the clock
+        # downloading at its first time. The clock can't be moved before its first time (409), and at its night it
+        # acts at once - so it starts at midday by the saved debug offset (the PC's noon, its own place's within
+        # +-8 hours of the PC's); step 1 checks it is out of its window by the clock's own time.
+        now = datetime.datetime.now()   # pc-time-ok: only to start the clock at midday, checked by the clock's time below
+        cfg["debugTimeOffset"] = int((now.replace(hour=12, minute=0, second=0, microsecond=0) - now).total_seconds())
 
     def st_():
         try:
@@ -7476,50 +7781,87 @@ def family_night(ui, clock):
     def log_text():
         return whole_log(lambda path: http(home, path).decode("utf-8", "replace"))
 
-    built_in = subprocess.run(["git", "show", "v%s:include/Config.h" % FROM[0]], cwd=ROOT, capture_output=True,
-                              text=True, encoding="utf-8").stdout
-    check("their version %s asks the old feed (built in at its tag)" % FROM[0],
-          re.search(r'#define UPDATE_FEED_REPO "[^"]*/JewishClock-Updates"', built_in), "UPDATE_FEED_REPO at v" + FROM[0])
+    check("their version %s's feed read from its tag: the %s one" % (FROM[0], "old" if theirs_old else "public"),
+          re.search(r'#define UPDATE_FEED_REPO "[^"]*/JewishClock(-Updates)?"', built_in), "UPDATE_FEED_REPO at v" + FROM[0])
     c = start_family_clock(OUT / "family_night_clock", "family_night", "Test (family_night)", their_settings)
     try:
         if not must(lambda: st_().get("synced"), 120, 1, "family_night: their version starts and syncs"):
             return
         T1 = jget("/api/tunables", home)   # their version's own numbers
+        # its night (2.2.1: the hour; since 2.2.2: the middle of the window) - the start must be hours away from it
+        night_min = T1["AUTO_INSTALL_HOUR"] * 60 if "AUTO_INSTALL_HOUR" in T1 else T1["AUTO_INSTALL_AT_MINUTES"]
+        s0 = st_()
+        local_min = (s0["utcTime"] + s0.get("utcOffsetSec", 0)) // 60 % (24 * 60)
+        if not check("their version starts hours away from its night (its own time)",
+                     min(abs(local_min - night_min), 24 * 60 - abs(local_min - night_min)) >= 120,
+                     "%02d:%02d, night at %02d:%02d" % (local_min // 60, local_min % 60, night_min // 60, night_min % 60)):
+            return
         # 1. Just started (the family's restart): it asks its feed by itself and learns of the next release
         heard = wait(lambda: st_().get("online", {}).get("available") == pv, T1["FIRST_CHECK_AFTER_MS"] / 1000 + 60, 2)
-        check("their version, just started: learns of %s on the old feed by itself" % pv, heard and (real or hits()[0] >= 1),
+        check("their version, just started: learns of %s on its feed by itself" % pv, heard and (real or feeds[first_repo]["hits"] >= 1),
               (st_().get("online"), hits()))
         if not real:
-            check("... downloads nothing yet (it downloads when it installs)", feeds[old_repo]["downloads"] == 0, feeds[old_repo]["downloads"])
-        # 2. Its night hour: the clock's time set to two minutes before it (debug time, its own date)
-        hour = T1["AUTO_INSTALL_HOUR"]
+            check("... downloads nothing yet (it downloads when it installs)", feeds[first_repo]["downloads"] == 0, feeds[first_repo]["downloads"])
+        # 2. Its night: 2.2.1 installs in its hour - the clock's time set to two minutes before it; since 2.2.2 at a
+        # moment drawn in [AT - SPREAD, AT + SPREAD] (said at Info only since 2.2.5) - set to AT + SPREAD, at or past
+        # any moment it drew and still in its window (debug time, its own date)
+        if "AUTO_INSTALL_HOUR" in T1:
+            when, night = "%02d:58" % ((T1["AUTO_INSTALL_HOUR"] - 1) % 24), "at %02d:00" % T1["AUTO_INSTALL_HOUR"]
+        else:
+            last = T1["AUTO_INSTALL_AT_MINUTES"] + T1["AUTO_INSTALL_SPREAD_MINUTES"]
+            when, night = "%02d:%02d" % (last // 60, last % 60), "in its night window"
         n0 = c["starts"]()
-        api_post("/api/debug/time", {"local": "%sT%02d:58" % (clock_day(), (hour - 1) % 24)}, base=home)
-        got = must(lambda: c["starts"]() > n0 if real else feeds[old_repo]["downloads"] >= 1, 600, 1,
-                   "family_night: their version downloads at %02d:00" % hour)
+        api_post("/api/debug/time", {"local": "%sT%s" % (clock_day(), when)}, base=home)
+        got = must(lambda: c["starts"]() > n0 if real else feeds[first_repo]["downloads"] >= 1, 600, 1,
+                   "family_night: their version downloads %s" % night)
+        # 3a. This build answers: the stand-in offers the newer release, and the clock is pointed at it, as soon as their
+        # version's download has been seen - before the restart is followed: the new build's first check comes
+        # FIRST_CHECK_AFTER_MS after its time is known (20-25 s on quick / nudged builds), and a slow follow_restart
+        # could lose that race (2026-12-19: asked 5 s before "trial passed", told "up to date", the next check a day later)
+        h_old, h_new = hits()
+        first_downloads = feeds[first_repo]["downloads"]   # (the same feed is reset below when theirs is the public one)
+        if got and not real:
+            feeds[new_repo].update(tag="v" + nv, file=package_as_version(data, nv), downloads=0)
+            try:   # their version is installing (restarts in seconds): the setting is written once more after the restart if it was lost
+                api_post("/api/config", {"updateFeed": feed_url(new_repo)}, base=home)
+            except Exception:
+                pass
         back = got and follow_restart(c["starts"], lambda: up(home), n0, "family_night: their version's night install", log)
+        if back and not real and jget("/api/config", home).get("updateFeed") != feed_url(new_repo):
+            api_post("/api/config", {"updateFeed": feed_url(new_repo)}, base=home)
         kept = back and wait(lambda: st_().get("firmware") == pv and st_().get("updateState") == "ok", 400, 2)
-        check("at %02d:00 it downloaded %s from the old feed and installed it by itself: restarted into it, trial passed"
-              % (hour, pv), kept, (st_().get("firmware"), st_().get("updateState"), feeds[old_repo]["downloads"]))
+        check("%s it downloaded %s from its feed and installed it by itself: restarted into it, trial passed"
+              % (night, pv), kept, (st_().get("firmware"), st_().get("updateState"), first_downloads))
         if not kept:
             return
-        # 3. The new version: the feed built into it is the new one - the clock pointed at its stand-in before its first check
+        # 3. This build: the feed built into it is the public one (its stand-in offering the newer release since 3a)
         T2 = jget("/api/tunables", home)
-        check("%s asks the new feed (built in)" % pv, str(T2.get("UPDATE_FEED_REPO", "")).endswith("/JewishClock"), T2.get("UPDATE_FEED_REPO"))
-        h_old = hits()[0]
-        if not real:
-            api_post("/api/config", {"updateFeed": feed_url(new_repo)}, base=home)
+        check("%s asks the public feed (built in)" % pv, str(T2.get("UPDATE_FEED_REPO", "")).endswith("/JewishClock"), T2.get("UPDATE_FEED_REPO"))
         found = wait(lambda: st_().get("online", {}).get("available") == nv, T2["FIRST_CHECK_AFTER_MS"] / 1000 + 60, 2)
-        check("%s, a few minutes after its start: learns of %s on the new feed" % (pv, nv), found and (real or hits()[1] >= 1),
+        check("%s, a few minutes after its start: learns of %s on the public feed" % (pv, nv), found and (real or hits()[1] > h_new),
               (st_().get("online"), hits()))
-        # 4. Its night moment, drawn between AT - SPREAD and AT + SPREAD (said in its log while on trial - else the earliest)
+        # 4. Its night moment, drawn between AT - SPREAD and AT + SPREAD when a day begins (an Info line). After 2.2.1
+        # (no night-try record) the same night; after a version that keeps one, the next - one try a night.
         at, spread, late = T2["AUTO_INSTALL_AT_MINUTES"], T2["AUTO_INSTALL_SPREAD_MINUTES"], T2["AUTO_INSTALL_LATE_MINUTES"]
+        day = clock_day()
+        if "AUTO_INSTALL_HOUR" not in T1:
+            # A night past the last try's INSTALL_RETRY_GAP_HOURS (asked - the numbers run moves it): the last try was
+            # their version's, at or before AT + SPREAD of today. The earliest moment a night can draw is AT - SPREAD,
+            # so (the gap + the two spreads + a minute and a half's slack) later is a day that always lies past it.
+            gap_min = T2["INSTALL_RETRY_GAP_HOURS"] * 60
+            days_on = max(1, -(-(gap_min + 2 * spread + 30) // (24 * 60)))
+            day = (datetime.date.fromisoformat(day) + datetime.timedelta(days=days_on)).isoformat()
+            moments0 = W().count("logOnlineUpdateNightMoment", log_text())
+            api_post("/api/debug/time", {"local": day + "T00:05"}, base=home)
+            must(lambda: W().count("logOnlineUpdateNightMoment", log_text()) > moments0, 60, 1,
+                 "family_night: %s draws the next night's moment as the day begins" % pv)
         drawn = W().values("logOnlineUpdateNightMoment", log_text())
         moment = int(drawn[-1][0]) * 60 + int(drawn[-1][1]) if drawn else at - spread
-        check("... its night moment tonight lies in its window", at - spread <= moment <= at + spread, (moment, at, spread, bool(drawn)))
+        check("... its night moment lies in its window, said in the log", bool(drawn) and at - spread <= moment <= at + spread,
+              (moment, at, spread, bool(drawn)))
         nights0 = W().count("logOnlineUpdateAutomaticAtNight", log_text())
         n1 = c["starts"]()
-        api_post("/api/debug/time", {"local": "%sT%02d:%02d" % (clock_day(), (moment - 1) // 60, (moment - 1) % 60)}, base=home)
+        api_post("/api/debug/time", {"local": "%sT%02d:%02d" % (day, (moment - 1) // 60, (moment - 1) % 60)}, base=home)
         wait_s = (at + spread + late - moment + 2) * 60
         got = must(lambda: c["starts"]() > n1 if real else feeds[new_repo]["downloads"] >= 1, wait_s + 300, 1,
                    "family_night: %s downloads %s at its night moment" % (pv, nv))
@@ -7530,12 +7872,12 @@ def family_night(ui, clock):
               done and W().count("logOnlineUpdateAutomaticAtNight", log_text()) == nights0 + 1,
               (st_().get("firmware"), st_().get("updateState"), feeds[new_repo]["downloads"],
                W().count("logOnlineUpdateAutomaticAtNight", log_text()) - nights0))
-        if not real:
+        if not real and theirs_old:
             check("the old feed not asked since %s runs" % pv, hits()[0] == h_old, (h_old, hits()))
     finally:
         stop_family_clock(c, ctl_url)
         if srv:
-            srv.shutdown()
+            stop_server(srv)
 
 
 @section
@@ -7632,6 +7974,674 @@ def refusals(ui, clock):
     check("the clock as it was at the start", wait(lambda: kept() == before, 10, 1))
 
 
+# ── odd input from one ordinary person (2026-12-20) ───────────────────────────
+# Not a fuzzer: one person typing, pasting and importing things that are a little odd - a name of a thousand letters,
+# quote marks and markup characters, a settings file saved wrong, an Excel sheet with a column missing. What matters:
+# the clock refuses with a reason, or keeps what is valid (whole letters); the page shows names as TEXT; and nothing
+# restarts, half-saves or breaks a file on the way.
+ODD_TITLE = "UIT <b>x</b> & \"q\" 'a' \\ שלום 😀"   # markup, an ampersand, both quote marks, a backslash, Hebrew, an emoji
+
+
+def odd_files_fine(clock):
+    """The clock's settings and events files as they lie on its flash, and the backup it serves, all read: (True, "") or
+    (False, why). Half-saved = a file that does not parse."""
+    why = []
+    for name in ("config.json", "events.json"):
+        try:
+            json.loads((clock.fs / name).read_text(encoding="utf-8"))
+        except Exception as e:
+            why.append("%s: %s" % (name, str(e)[:80]))
+    try:
+        bk = jget("/api/backup")
+        if not (isinstance(bk, dict) and isinstance(bk.get("config"), dict)):
+            why.append("the backup has no settings")
+        json.dumps(jget("/api/events/list"))
+    except Exception as e:
+        why.append("backup / events: %s" % str(e)[:80])
+    return not why, "; ".join(why)
+
+
+def odd_after(clock, label, starts0, restart_ok=False):
+    """What every case ends with: the files whole and readable, and (unless the case is one that restarts the clock by
+    design) no restart."""
+    ok, why = odd_files_fine(clock)
+    check("%s: the settings and events files are whole, the backup reads" % label, ok, why)
+    if not restart_ok:
+        check("%s: the clock did not restart" % label, starts() == starts0, "starts %d -> %d" % (starts0, starts()))
+
+
+def whole_letters(s):
+    """True if the text is made of whole letters: it encodes as UTF-8 (a half emoji, a lone surrogate, does not)."""
+    try:
+        s.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
+def odd_events_xlsx(src, dst, fn):
+    """A copy of an events export with fn(sheet xml) -> xml applied to the Events sheet only (the one with our events)."""
+    return xlsx_edit(src, dst, lambda name, x: fn(x) if "UIT Odd A" in x else x)
+
+
+def odd_row(x, name):
+    """(row number, row xml) of the sheet row whose first cell is `name`."""
+    for m in re.finditer(r'<row r="(\d+)"[^>]*>(.*?)</row>', x, re.S):
+        if ">%s<" % name in m.group(2):
+            return int(m.group(1)), m.group(0)
+    return 0, ""
+
+
+def odd_settings_xlsx(src, dst, fn):
+    """A copy of a settings export with fn(sheet xml) -> xml applied to the Settings sheet only."""
+    return xlsx_edit(src, dst, lambda name, x: fn(x) if "projectName" in x else x)
+
+
+def odd_setting_cell(x, key, text, kind=None):
+    """The Settings sheet with setting `key`'s value cell as a text `text` (and its kind cell `kind`, if given)."""
+    def row(m):
+        n, rest = m.group(1), m.group(3)
+        rest = re.sub(r'<c r="B%s"[^>]*?(?:/>|>.*?</c>)' % n, "", rest, flags=re.S)
+        cell = '<c r="B%s" t="inlineStr"><is><t xml:space="preserve">%s</t></is></c>' % (n, text)
+        if kind is not None:
+            rest = re.sub(r'(<c r="C%s"[^>]*><is><t[^>]*>)[^<]*' % n, lambda c: c.group(1) + kind, rest)
+        c_at = rest.find('<c r="C%s"' % n)
+        return '<row r="%s">%s%s%s%s</row>' % (n, m.group(2), cell, rest[:c_at] if c_at > 0 else "", rest[c_at:] if c_at >= 0 else rest)
+    return re.sub(r'<row r="(\d+)">(<c r="A\1"[^>]*><is><t[^>]*>%s</t></is></c>)(.*?)</row>' % re.escape(key), row, x, flags=re.S)
+
+
+@section
+def odd_input(ui, clock):
+    """Odd but reasonable input: a name of 1000 letters (event, clock, place), markup and quote marks in names (stored, shown as text, on the screen), a settings file cut off / wrong type / extra key, an Excel sheet with a column missing, extra, blank rows, a long cell, a date typed as text."""
+    pg = ui.page
+    today = clear_of_midnight()
+    lim = jget("/api/limits")
+    tb = lim["textBytes"]
+    remove_test_events()
+    starts0 = starts()
+    c0 = cfg()
+    ui.goto(HOME + "/")
+
+    # ── 1. A thousand letters in a name: refused with the reason, or kept cut at the limit on whole letters ──
+    def ev_body(name, **kw):
+        e = {"name": name, "hasG": True, "gD": 3, "gM": 5, "gY": 1980, "hasJ": False, "jD": 0, "jMonth": "", "jYNum": 0,
+             "isAdarII": False, "afterSunset": False, "type": "other", "icon": "", "warn": 0, "image": ""}
+        e.update(kw)
+        return e
+
+    for label, sent in (("1000 plain letters", "UIT" + "x" * 1000), ("1000 Hebrew letters", "UIT" + "ש" * 1000),
+                        ("1000 emoji (4 bytes each)", "UIT" + "😀" * 1000), ("200 words", "UIT" + " word" * 200)):
+        n0 = starts()
+        code, b = api_post("/api/events/upsert", ev_body(sent))
+        said = b.decode("utf-8", "replace")
+        stored = [e["name"] for e in events() if e["name"].startswith("UIT") and e["name"] != ODD_TITLE]
+        if code == 400:
+            ok = W().has("answerAtMostCharactersAndHebrewCount", said, tb["name"]) and not stored
+            how = "refused, says the limit"
+        else:
+            cut = stored[0] if stored else ""
+            ok = code == 200 and sent.startswith(cut) and whole_letters(cut) and 0 < len(cut.encode()) <= tb["name"]
+            how = "kept cut to %d bytes" % len(cut.encode())
+        check("event name of %s, sent to the clock: refused with the reason, or kept cut on whole letters (%s)" % (label, how), ok, (code, said[:140], [s[-6:] for s in stored]))
+        odd_after(clock, "event name, " + label, n0)
+        remove_test_events()
+    # the same typed (pasted) in the page's own dialog: the box stops at the limit on whole letters, and what is saved is what the box holds
+    for label, sent in (("plain", "UIT" + "x" * 1000), ("Hebrew", "UIT" + "ש" * 1000), ("emoji", "UIT" + "😀" * 1000)):
+        n0 = starts()
+        pg.click("button.fab")
+        opened(pg)
+        pg.fill("#ev-name", sent)
+        typed = pg.input_value("#ev-name")
+        pg.check("#ev-has-g")
+        check("event dialog, %s name of 1000 letters pasted: the box keeps whole letters up to the clock's limit" % label,
+              whole_letters(typed) and sent.startswith(typed) and tb["name"] - 4 <= len(typed.encode()) <= tb["name"], (len(typed), len(typed.encode()) if whole_letters(typed) else "broken letters"))
+        said = ui.click_msg("#modal-event button:has-text('Save')")
+        e = wait(lambda: find_event(typed), 8)
+        check("... saved as the box held it, the dialog closed (message: %s)" % said[:40], bool(e) and wait(lambda: not modal_open(pg), 8), (said, [x["name"][-6:] for x in events() if x["name"].startswith("UIT")]))
+        odd_after(clock, "event dialog, " + label, n0)
+        remove_test_events()
+    n0 = starts()
+    for label, sent in (("1000 plain letters", "N" * 1000), ("1000 digits", "9" * 1000), ("a name of 1000 spaced words", "word " * 200)):
+        code, b = api_post("/api/config", {"projectName": sent})
+        diff = settings_changed(c0, cfg())
+        check("clock name of %s: refused, says it is too long, nothing changed" % label,
+              code == 400 and W().has("answerFieldTooLong", b, None) and W().text("answerLabelClockName") in b.decode("utf-8", "replace") and not diff, (code, b[:140], diff))
+        odd_after(clock, "clock name, " + label, n0)
+    # a name with no English letter or digit at all (Hebrew only, signs only, empty): refused with the reason - never "Saved" for a name that was not kept
+    for label, sent in (("Hebrew only", "שעון הבית"), ("signs only", "!? - _ ."), ("empty", "")):
+        code, b = api_post("/api/config", {"projectName": sent})
+        diff = settings_changed(c0, cfg())
+        check("clock name, %s: refused, says it needs an English letter or digit, nothing changed" % label,
+              code == 400 and W().has("answerClockNameNeedsEnglishLetterOrDigit", b, W().text("answerLabelClockName")) and not diff, (code, b[:140], diff))
+        odd_after(clock, "clock name, " + label, n0)
+    ui.settings()
+    pg.fill("#cfg-name", "N" * 1000)
+    check("the clock's name box in Settings: 1000 letters pasted, the box stops at the limit", len(pg.input_value("#cfg-name")) == tb["projectName"], len(pg.input_value("#cfg-name")))
+    pg.fill("#cfg-name", "שעון הבית")
+    said = ui.click_msg("button:has-text('Save Wi-Fi')")
+    check("the clock's name box in Settings: Hebrew only, Save Wi-Fi: the page shows the reason, not 'Saved'",
+          W().has("answerClockNameNeedsEnglishLetterOrDigit", said, W().text("answerLabelClockName")) and cfg()["projectName"] == c0["projectName"], (said, cfg()["projectName"]))
+    pg.fill("#cfg-name", c0["projectName"])
+    # a place of 1000 letters: slot 1's place, sent to the clock as a script would
+    ui.goto(HOME + "/")
+    place0 = cfg()["places"][0]
+    n0 = starts()
+    body = {"slot": 0, "city": "ש" * 1000, "country": place0.get("country", ""), "lat": place0.get("lat"), "lon": place0.get("lon"),
+            "tzid": place0.get("tzid", ""), "offsetSec": place0.get("offsetSec", 0)}
+    code, b = api_post("/api/location/place", body)
+    got = wait(lambda: (lambda c: c if c != place0.get("city") else None)(cfg()["places"][0].get("city")), 10, 0.5) if code == 200 else None
+    check("a place name of 1000 letters, sent to the clock: refused with a reason, or kept cut on whole letters",
+          (code == 400 and len(b) > 0 and cfg()["places"][0].get("city") == place0.get("city"))
+          or (code == 200 and got and body["city"].startswith(got) and whole_letters(got) and len(got.encode()) < len(body["city"].encode())), (code, b[:120], (got or "")[-8:]))
+    odd_after(clock, "place name", n0)
+    api_post("/api/location/place", dict(body, city=place0.get("city", "")))
+    wait(lambda: cfg()["places"][0].get("city") == place0.get("city"), 10, 0.5)
+    # ... and the city search: sent to the clock as a script would, each case says its own reason; typed in the page, the box stops at the limit
+    n0 = starts()
+    for label, sent, reason in (("1000 Hebrew letters", "ש" * 1000, "answerPlaceSearchTooLong"), ("1000 plain letters", "x" * 1000, "answerPlaceSearchTooLong"),
+                                ("nothing but spaces", "   ", "answerPlaceSearchTooShort")):
+        code, b = api_post("/api/location/search", {"q": sent})
+        said = b.decode("utf-8", "replace")
+        other = "answerPlaceSearchTooShort" if reason == "answerPlaceSearchTooLong" else "answerPlaceSearchTooLong"
+        check("the city search with %s, sent to the clock: refused with its own reason (too %s)" % (label, "long" if "Long" in reason else "short"),
+              code == 400 and W().has(reason, said, None) and not W().has(other, said, None), (code, said[:140]))
+    code, b = api_post("/api/location/search", {"q": "x" * tb["placeSearch"]})
+    check("... the longest search the clock takes is not refused for its length", code == 200, (code, b[:100]))
+    if code == 200:   # let that search end before the next step (it asks the place service)
+        ask = json.loads(b)["ask"]
+        wait(lambda: (lambda r: r.get("ask") == ask and r.get("state") not in ("running", "waiting", None))(jget("/api/location/search-result")), 30, 0.5)
+    check("... one byte more is", api_post("/api/location/search", {"q": "x" * (tb["placeSearch"] + 1)})[0] == 400)
+    ui.settings()
+    row_menu(pg, 1, "place-change-1")
+    pg.fill("#place-q-1", "ש" * 1000)
+    typed = pg.input_value("#place-q-1")
+    check("the city search box in Settings: 1000 Hebrew letters pasted, the box stops at the clock's limit, on whole letters",
+          whole_letters(typed) and ("ש" * 1000).startswith(typed) and tb["placeSearch"] - 2 <= len(typed.encode()) <= tb["placeSearch"], (len(typed), len(typed.encode())))
+    check("... and says so", PW().has("limitToast", wait(ui.toast, 3) or "", None, PW().text("limitCharsHeb", tb["placeSearch"], tb["placeSearch"] // 2)), ui.toast())
+    row_menu(pg, 1, "place-change-1")
+    odd_after(clock, "city search", starts0)
+    ui.goto(HOME + "/")
+
+    # ── 2. Names with markup, quotes, an ampersand, a backslash, Hebrew, an emoji: kept as typed, shown as text ──
+    n0 = starts()
+    add_event(name=ODD_TITLE, hasG=True, gD=today.day, gM=today.month, gY=0, type="other")
+    e = find_event(ODD_TITLE)
+    check("a name with markup, both quote marks, &, a backslash, Hebrew and an emoji: stored exactly as sent", bool(e), [x["name"] for x in events() if x["name"].startswith("UIT")])
+    ui.goto(HOME + "/")
+    pill = pg.locator(".pill", has_text="<b>x</b>")
+    check("the calendar's chip shows it as text", wait(lambda: pill.count() == 1, 10, 0.25) and ODD_TITLE in pill.inner_text(), pill.all_inner_texts())
+    check("... not as markup (no bold element made of the name)", pill.count() == 1 and pill.locator("b").count() == 0 and "<b>x</b>" not in pill.inner_html(), pill.inner_html()[:200] if pill.count() else "")
+    pg.fill("#search-input", "UIT <b>")
+    item = pg.locator("#search-results .search-item")
+    check("search finds it, shows it as text", wait(lambda: item.count() == 1, 10, 0.25) and ODD_TITLE in item.inner_text()
+          and item.locator("bdi b").count() == 0 and "<b>x</b>" not in item.inner_html(), item.all_inner_texts())
+    item.click()
+    check("the event's dialog holds it as typed", wait(lambda: modal_open(pg) and pg.input_value("#ev-name") == ODD_TITLE, 10))
+    pg.click("#modal-event button:has-text('Save')")
+    check("... saved again unchanged (no quote or backslash doubled or lost)", wait(lambda: not modal_open(pg), 8) and find_event(ODD_TITLE) is not None
+          and len([x for x in events() if x["name"].startswith("UIT")]) == 1, [x["name"] for x in events() if x["name"].startswith("UIT")])
+    shown, seen_s = screen_shows(lambda s: ODD_TITLE in s or "UIT <b>x</b>" in s, 90)
+    check("the clock's own screen shows it too (today)", shown, seen_s[-3:])
+    # the Excel file: written escaped, read back whole; the page's answer box shows the names as text
+    ui.settings()
+    pg.click("#scope-events")
+    xfile = download(pg, "button[onclick='downloadData()']")
+    check("Export events with that name: a file", bool(xfile), xfile)
+    if xfile:
+        renamed = xlsx_edit(xfile, OUT / "files" / "odd_renamed.xlsx", lambda n, x: x.replace(">UIT &lt;b&gt;x&lt;/b&gt;", ">UIT2 &lt;b&gt;x&lt;/b&gt;"))
+        said = import_file(pg, renamed)
+        offered = pg.locator("#data-result button", has_text="Import events").count() == 1
+        if offered:
+            data_button(pg, "Import events")
+        box = pg.inner_html("#data-result") if pg.is_visible("#data-result") else ""
+        check("the renamed file imports; the answer box names both as text, with no markup made of them",
+              offered and "<b>x</b>" not in box and "&lt;b&gt;x&lt;/b&gt;" in box and find_event("UIT2 <b>x</b> & \"q\" 'a' \\ שלום 😀") is not None, (said[:160], box[:200]))
+        if offered:
+            data_button(pg, "Undo this import")
+            check("... undone: the first name is back, exactly", wait(lambda: find_event(ODD_TITLE) and not find_event("UIT2 <b>x</b> & \"q\" 'a' \\ שלום 😀"), 15), [x["name"] for x in events()][-3:])
+        data_button(pg, "Close") if pg.locator("#data-result button", has_text="Close").count() else None
+    # deleted: the recycle bin lists it as text too
+    http(HOME, "/api/events/delete", form={"id": find_event(ODD_TITLE)["id"]}, raw=True)
+    ui.goto(HOME + "/")
+    ui.settings()
+    check("the recycle bin lists the deleted event as text", wait(lambda: pg.locator("[data-bin-sel]").count() >= 1, 10, 0.25)
+          and pg.evaluate("[...document.querySelectorAll('[data-bin-sel]')].some(i => i.parentElement.textContent.includes('<b>x</b>') && !i.parentElement.querySelector('b'))"), "")
+    remove_test_events()
+    odd_after(clock, "markup in names", n0)
+
+    # ── 3. A settings file cut off, one with a wrong value type, one with an unknown extra key - through Import ──
+    ui.goto(HOME + "/")
+    ui.settings()
+    pg.click("#scope-settings")
+    sfile = download(pg, "button[onclick='downloadData()']")
+    check("Export settings: a file to damage", bool(sfile), sfile)
+    if sfile:
+        sc = lim["ranges"]["scrollSpeed"]
+        raw = Path(sfile).read_bytes()
+        cut = OUT / "files" / "settings_cut.xlsx"
+        cut.write_bytes(raw[:len(raw) * 6 // 10])
+        n0 = starts()
+        said = import_file(pg, str(cut))
+        check("a settings file cut off in the middle (the download stopped): refused, says it is not a file from this clock, nothing changed",
+              PW().has("notExported", said) and PW().has("nothingChanged", said) and pg.locator("#data-result button", has_text="Import").count() == 0, said[:200])
+        data_button(pg, "Close")
+        odd_after(clock, "settings file cut off", n0)
+        whole_json = json.dumps({"version": status()["firmware"], "config": jget("/api/backup")["config"]}, ensure_ascii=False)
+        # (the clock first asks whether the backup's clock name is free to take - a wait for its Wi-Fi scan, answered 503 with
+        # Retry-After: asked again then, as the page does)
+        for _ in range(16):
+            code, b = http(HOME, "/api/restore", form={"body": whole_json[:len(whole_json) * 3 // 5]}, raw=True)
+            if code != 503:
+                break
+            wait(lambda: False, 2, 0.5)
+        check("the same cut off on its way to the clock (the JSON ends in the middle): refused, says why", code == 400 and W().has("answerInvalidBackupFormat", b), (code, b[:120]))
+        odd_after(clock, "settings JSON cut off", n0)
+        halved = odd_settings_xlsx(sfile, OUT / "files" / "settings_half_sheet.xlsx", lambda x: x[:len(x) // 2])
+        said = import_file(pg, halved)
+        offered = pg.locator("#data-result button", has_text="Import settings").count()
+        check("the settings sheet itself cut off in the middle: nothing is imported, the box says so", offered == 0 and bool(said.strip()) and not settings_changed(c0, cfg()), (offered, said[:200]))
+        data_button(pg, "Cancel") if pg.locator("#data-result button", has_text="Cancel").count() else data_button(pg, "Close")
+        odd_after(clock, "settings sheet cut off", n0)
+        # a number typed as text where the file says "number": the page names the row
+        words = odd_settings_xlsx(sfile, OUT / "files" / "settings_number_word.xlsx", lambda x: odd_setting_cell(x, "scrollSpeed", "fast"))
+        said = import_file(pg, words)
+        row = odd_row(next(v for v in xlsx_sheets(words).values() if "projectName" in v), "scrollSpeed")[0]
+        check("a number cell holding a word (the kind says number): refused, row and setting named, Import settings not offered",
+              "scrollSpeed" in said and ("row %d" % row) in said.lower() and pg.locator("#data-result button", has_text="Import settings").count() == 0, (row, said[:240]))
+        data_button(pg, "Cancel")
+        check("... nothing changed", not settings_changed(c0, cfg()))
+        odd_after(clock, "a word in a number cell", n0)
+        # a setting whose kind says text, holding a word where the clock keeps a number: taken in (restart), the clock stays valid
+        for label, fn, expect_keys in (
+                ("a number setting saved as text (kind text, value a word)", lambda x: odd_setting_cell(x, "scrollSpeed", "fast", "text"), {"scrollSpeed"}),
+                ("an unknown extra setting row", lambda x: x.replace("</sheetData>", '<row r="9999"><c r="A9999" t="inlineStr"><is><t xml:space="preserve">uitUnknownSetting</t></is></c>'
+                                                                  '<c r="B9999" t="inlineStr"><is><t xml:space="preserve">hello</t></is></c><c r="C9999" t="inlineStr"><is><t xml:space="preserve">text</t></is></c></row></sheetData>'), set())):
+            variant = odd_settings_xlsx(sfile, OUT / "files" / "settings_variant.xlsx", fn)
+            said = import_file(pg, variant)
+            offered = pg.locator("#data-result button", has_text="Import settings").count() == 1
+            n0 = starts()
+            if not offered:
+                check("%s: refused with a reason (nothing offered), nothing changed, no restart" % label,
+                      bool(said.strip()) and not settings_changed(c0, cfg()) and stays(lambda: starts() == n0, 3, 0.5), said[:200])
+                data_button(pg, "Cancel")
+                odd_after(clock, label, n0)
+                continue
+            if expect_keys:   # a word in a number's place: the clock refuses the restore and names the setting (it was taken as the default, unsaid, until 2026-12-20)
+                data_button(pg, "Import settings")
+                box = lambda: pg.inner_text("#data-result") if pg.is_visible("#data-result") else ""
+                wait(lambda: W().has("answerRestoreRefusedWrongKindOfValue", box(), None), 30, 0.25)   # (first the clock's name is checked: "Making sure this name is available...")
+                said = box()
+                check("%s: the clock refuses it, says the kind of value that was expected and names the setting, nothing changed, no restart" % label,
+                      W().has("answerRestoreRefusedWrongKindOfValue", said, None) and W().has("answerSettingWrongKindOfValue", said, "scrollSpeed", None, None)
+                      and not settings_changed(c0, cfg()) and stays(lambda: starts() == n0, 3, 0.5), said[:240])
+                data_button(pg, "Close")
+                odd_after(clock, label, n0)
+                continue
+            data_button(pg, "Import settings")
+            restarted = follow_restart(starts, up, n0, "odd_input: %s" % label, log)
+            check("%s: taken in, the clock restarts as for any settings import" % label, restarted)
+            check("... and the page reloads by itself", wait(lambda: pg.evaluate("performance.now() < 60000 && !!document.getElementById('view-calendar')"), 90, 1))
+            must(synced, 90, 1, "odd_input: the clock synced after %s" % label)
+            c1 = cfg()
+            moved = {k for k, _, _ in settings_changed(c0, c1)}
+            check("... every setting valid afterwards (scroll speed a number inside %s), only what the file changed differs" % (sc,),
+                  isinstance(c1.get("scrollSpeed"), int) and sc[0] <= c1["scrollSpeed"] <= sc[1] and moved <= expect_keys | {"textNotes"}, (c1.get("scrollSpeed"), moved))
+            check("... the unknown setting is not shown as a setting of the clock", "uitUnknownSetting" not in c1, [k for k in c1 if k.startswith("uit")])
+            odd_after(clock, label, starts0, restart_ok=True)
+            api_post("/api/config", {"scrollSpeed": c0["scrollSpeed"]})
+            ui.goto(HOME + "/")
+            ui.settings()
+
+    # the same sent to the clock as a script would: a restore holding a value of the wrong kind (a word for a number, text for true/false,
+    # a number for text) is refused whole, each such setting named; a right one (the clock's own backup) is not
+    n0 = starts()
+    own = jget("/api/backup")["config"]
+    for label, key, value, want in (("a word for a number", "scrollSpeed", "fast", ("scrollSpeed", "answerValueKindNumber", "answerValueKindText")),
+                                    ("text for true/false", "use24Hour", "yes", ("use24Hour", "answerValueKindTrueOrFalse", "answerValueKindText")),
+                                    ("a number for text", "language", 5, ("language", "answerValueKindText", "answerValueKindNumber"))):
+        code, b = api_post("/api/restore", {"version": status()["firmware"], "config": dict(own, **{key: value})})
+        said = b.decode("utf-8", "replace")
+        check("a restored settings file with %s in '%s': refused, the kinds said" % (label, key),
+              code == 400 and W().has("answerRestoreRefusedWrongKindOfValue", said, None)
+              and W().has("answerSettingWrongKindOfValue", said, want[0], W().text(want[1]), W().text(want[2]))
+              and not settings_changed(c0, cfg()), (code, said[:200]))
+        odd_after(clock, "restore, " + label, n0)
+    code, b = api_post("/api/restore", {"version": status()["firmware"], "config": dict(own, scrollSpeed="fast", use24Hour=7)})
+    said = b.decode("utf-8", "replace")
+    check("... two wrong kinds: both are said at once", code == 400 and "scrollSpeed" in said and "use24Hour" in said, (code, said[:200]))
+    odd_after(clock, "restore, two wrong kinds", n0)
+
+    # ── 4. An Excel events file with something wrong in it - through Import ──
+    ui.goto(HOME + "/")
+    add_event(name="UIT Odd A", hasG=True, gD=14, gM=3, gY=1990, type="birthday")
+    add_event(name="UIT Odd B", hasJ=True, jD=7, jMonth="אב", jYNum=5740, jY="תש״מ", type="yahrzeit")
+    ui.settings()
+    pg.click("#scope-events")
+    efile = download(pg, "button[onclick='downloadData()']")
+    check("Export events: a file to damage", bool(efile), efile)
+    if efile:
+        snap = lambda: sorted(ev_key(e) for e in events())
+        before = snap()
+        sheet = next(v for v in xlsx_sheets(efile).values() if "UIT Odd A" in v)
+        row_a, row_b = odd_row(sheet, "UIT Odd A")[0], odd_row(sheet, "UIT Odd B")[0]
+
+        def refused_file(label, path, want_rows):
+            n0 = starts()
+            ids = [e["id"] for e in events()]   # (an import that was taken gives every event a new id)
+            said = import_file(pg, path)
+            check("%s: nothing can be imported, every problem said with its row (%s)" % (label, ", ".join("row %d" % r for r in want_rows)),
+                  pg.locator("#data-result button", has_text="Import events").count() == 0 and all(("Row %d" % r) in said for r in want_rows), said[:400])
+            data_button(pg, "Cancel")
+            check("... the events before and after are as they were", snap() == before and [e["id"] for e in events()] == ids)
+            odd_after(clock, label, n0)
+            return said
+
+        def accepted_file(label, path):
+            n0 = starts()
+            said = import_file(pg, path)
+            offered = pg.locator("#data-result button", has_text="Import events").count() == 1
+            check("%s: taken (the page offers the import)" % label, offered, said[:300])
+            if offered:
+                data_button(pg, "Import events")
+                check("... the events after the import are the same as before", wait(lambda: snap() == before, 15, 0.5), len(events()))
+                data_button(pg, "Close") if pg.locator("#data-result button", has_text="Close").count() else None
+            else:
+                data_button(pg, "Cancel")
+            odd_after(clock, label, n0)
+
+        # a missing column (the Gregorian month): the rows with a Gregorian date are named
+        no_month = odd_events_xlsx(efile, OUT / "files" / "odd_no_month.xlsx", lambda x: re.sub(r'<c r="C\d+"[^>]*?(?:/>|>.*?</c>)', "", x, flags=re.S))
+        refused_file("Excel with the Gregorian month column missing", no_month, [row_a])
+        # an extra column nobody asked for
+        extra_col = odd_events_xlsx(efile, OUT / "files" / "odd_extra_col.xlsx", lambda x: re.sub(
+            r'(<row r="(\d+)"[^>]*>.*?)</row>', lambda m: m.group(1) + '<c r="Z%s" t="inlineStr"><is><t>%s</t></is></c></row>' % (m.group(2), "Remarks" if m.group(2) == "1" else "a note"), x, flags=re.S))
+        accepted_file("Excel with an unknown extra column", extra_col)
+
+        # blank rows between the events: the rows renumbered, an empty row in every gap
+        def blank_rows(x):
+            def spread(m):
+                r = int(m.group(1))
+                if r < 3:   # the heading and the first event stay where they are
+                    return m.group(0)
+                body = re.sub(r'(<c r="[A-Z]+)%d"' % r, lambda c: c.group(1) + '%d"' % (2 * r - 2), m.group(3))
+                return '<row r="%d"></row><row r="%d"%s>%s</row>' % (2 * r - 3, 2 * r - 2, m.group(2), body)
+            return re.sub(r'<row r="(\d+)"([^>]*)>(.*?)</row>', spread, x, flags=re.S)
+        accepted_file("Excel with a blank row between the events", odd_events_xlsx(efile, OUT / "files" / "odd_blank_rows.xlsx", blank_rows))
+
+        # a cell of 1000 letters (the name), and one in the type column, in two rows at once: both named
+        def long_cells(x):
+            x = x.replace(">UIT Odd A<", ">UIT Odd A" + "x" * 1000 + "<", 1)
+            return re.sub(r'(<row r="%d"[^>]*>.*?<c r="B%d"[^>]*><is><t>)[^<]*' % (row_b, row_b), lambda m: m.group(1) + "yahrzeit" * 125, x, count=1, flags=re.S)
+        said = refused_file("Excel with a name of 1000 letters (one row) and 1000 letters in the type column (another)",
+                            odd_events_xlsx(efile, OUT / "files" / "odd_long_cells.xlsx", long_cells), [row_a, row_b])
+        check("... the too-long name is said to be too long, the type cell is said not to be a type", PW().has("cellTooLong", said) and PW().has("notOneOf", said), said[:300])
+
+        # dates typed as text: the day a word, and a whole date in the month cell
+        def day_word(x):
+            r, rowx = odd_row(x, "UIT Odd A")
+            return x.replace(rowx, re.sub(r'<c r="D%d"[^>]*>.*?</c>' % r, '<c r="D%d" t="inlineStr"><is><t>fourteenth</t></is></c>' % r, rowx, count=1, flags=re.S))
+
+        def date_in_month_cell(x):
+            r, rowx = odd_row(x, "UIT Odd A")
+            return x.replace(rowx, re.sub(r'<c r="C%d"[^>]*>.*?</c>' % r, '<c r="C%d" t="inlineStr"><is><t>14/03/1990</t></is></c>' % r, rowx, count=1, flags=re.S))
+        refused_file("Excel with the Gregorian day typed as a word", odd_events_xlsx(efile, OUT / "files" / "odd_day_word.xlsx", day_word), [row_a])
+        refused_file("Excel with a whole date typed as text in the month cell", odd_events_xlsx(efile, OUT / "files" / "odd_date_text.xlsx", date_in_month_cell), [row_a])
+    remove_test_events()
+
+
+# ── the pages at a phone's size (2026-12-20) ──────────────────────────────────
+# One browser engine (Chrome and Edge both are Chromium; no other browser is installed for this): a phone-sized window,
+# touch, a mobile user agent, on the same clock. Judged in the page itself: sideways scrolling, a control outside the
+# window or under another element, a button's text cut off or running over its edge.
+PHONE_VIEWPORT = {"width": 390, "height": 844}
+PHONE_AGENT = ("Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+PHONE_SCAN_JS = r"""(scope) => {
+  const root = scope ? document.querySelector(scope) : document.body;
+  const vw = document.documentElement.clientWidth;
+  const out = {vw, scrollW: document.documentElement.scrollWidth, n: 0, hidden: 0, outside: [], covered: [], cut: [], spill: [], small: [], keys: [], offenders: []};
+  if (!root) { out.missing = true; return out; }
+  const SEL = 'button, a[href], select, textarea, input:not([type=hidden]), [onclick], summary, [role=button]';
+  const visible = e => { for (let p = e; p && p.nodeType === 1; p = p.parentElement) { const c = getComputedStyle(p);
+      if (c.display === 'none' || c.visibility === 'hidden') return false; }
+    const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  const scroller = e => { for (let p = e.parentElement; p && p !== document.body; p = p.parentElement) { const o = getComputedStyle(p).overflowX;
+      if ((o === 'auto' || o === 'scroll') && p.scrollWidth > p.clientWidth + 1) return true; } return false; };
+  const target = e => (e.type === 'checkbox' || e.type === 'radio') ? ((e.parentElement && e.parentElement.querySelector('.sl')) || e.nextElementSibling || e) : e;
+  const name = e => e.id ? '#' + e.id : ((e.getAttribute('onclick') || '').slice(0, 40) || (e.tagName.toLowerCase() + ':' + String(e.getAttribute('aria-label') || e.title || e.textContent || e.placeholder || e.className).trim().replace(/\s+/g, ' ').slice(0, 30)));
+  const describe = e => e ? (e.tagName.toLowerCase() + (e.id ? '#' + e.id : '') + (e.className && typeof e.className === 'string' ? '.' + e.className.trim().split(/\s+/).join('.') : '')) : 'nothing';
+  const done = new Set();
+  for (const e of root.querySelectorAll(SEL)) {
+    const t = target(e);
+    if (done.has(t)) continue;
+    done.add(t);
+    if (!visible(t) || getComputedStyle(t).pointerEvents === 'none') { out.hidden++; continue; }
+    const key = name(e);
+    out.n++; out.keys.push(key + (t.closest('.wide-only') ? ' [wide-only]' : ''));
+    let r = t.getBoundingClientRect();
+    const chip = t.classList.contains('pill');   // (a calendar chip: judged by its own check in the test - it sits in a row that clips it)
+    if ((r.left < -1 || r.right > vw + 1) && !scroller(t) && !chip) out.outside.push([key, Math.round(r.left), Math.round(r.right)]);
+    if (r.width < 24 || r.height < 24) out.small.push([key, Math.round(r.width), Math.round(r.height)]);
+    t.scrollIntoView({block: 'center', inline: 'nearest', behavior: 'instant'});
+    r = t.getBoundingClientRect();
+    const first = [...t.getClientRects()].find(x => x.width > 0 && x.height > 0) || r;   // (a link wrapped over two lines: its first line)
+    const cx = Math.min(Math.max(first.left + first.width / 2, 1), vw - 1), cy = Math.min(Math.max(first.top + first.height / 2, 1), innerHeight - 1);
+    const top = document.elementFromPoint(cx, cy), lab = t.closest('label');
+    if (!chip && (!top || !(t.contains(top) || (lab && lab.contains(top))))) out.covered.push([key, describe(top)]);
+    if (t.matches('button, .mbtn, .rail-item, .icobtn, .arrow, a.mbtn')) {
+      const c = getComputedStyle(t);
+      if (((c.overflowX !== 'visible' || c.textOverflow === 'ellipsis') && t.scrollWidth > t.clientWidth + 1) || (c.overflowY !== 'visible' && t.scrollHeight > t.clientHeight + 3)) out.cut.push([key, t.scrollWidth, t.clientWidth, t.scrollHeight, t.clientHeight]);
+      const rg = document.createRange(); rg.selectNodeContents(t); const tr = rg.getBoundingClientRect();
+      if (tr.width && (tr.right > r.right + 1 || tr.left < r.left - 1)) out.spill.push([key, Math.round(tr.left - r.left), Math.round(tr.right - r.right)]);
+    }
+  }
+  for (const e of root.querySelectorAll('*')) {
+    if (!visible(e) || scroller(e) || getComputedStyle(e).position === 'fixed') continue;
+    const r = e.getBoundingClientRect();
+    if (r.right > vw + 1 && e.children.length === 0) out.offenders.push([describe(e), Math.round(r.right)]);
+  }
+  out.offenders = out.offenders.slice(0, 8);
+  window.scrollTo(0, 0);
+  return out;
+}"""
+
+
+def phone_check(mp, label, scope=None, menu_open=False):
+    """One state of a page, looked at in the phone-sized window: no sideways scrolling, nothing outside the window, no control
+    under another element, no button text cut off or running over its edge. Targets under 24 px (WCAG 2.2's smallest) are
+    listed, not failed. Returns the scan."""
+    r = mp.evaluate(PHONE_SCAN_JS, scope)
+    if r.get("missing"):
+        check("phone, %s: the part of the page is there (%s)" % (label, scope), False)
+        return r
+    # (a row's open menu rightly lies over the next rows' ⋯ buttons)
+    covered = [c for c in r["covered"] if not (menu_open and c[0] == "toggleRowMenu(this)")]
+    failed0 = sum(1 for x in results if not x[2])
+    check("phone, %s: no sideways scrolling (page %d px wide in a %d px window; %d controls looked at)" % (label, r["scrollW"], r["vw"], r["n"]),
+          r["scrollW"] <= r["vw"] + 1 and r["n"] > 0, r["offenders"])
+    check("phone, %s: every control inside the window" % label, not r["outside"], r["outside"][:6])
+    check("phone, %s: no control under another element (by hit test at its middle)" % label, not covered, covered[:6])
+    check("phone, %s: no button text cut off or running over its edge" % label, not r["cut"] and not r["spill"], (r["cut"][:4], r["spill"][:4]))
+    if sum(1 for x in results if not x[2]) > failed0:   # what the phone showed, to look at
+        try:
+            mp.screenshot(path=str(OUT / ("phone_%s.png" % re.sub(r"\W+", "_", label)[:60])), timeout=5000)
+        except Exception:
+            pass
+    if r["small"]:
+        log("   phone, %s: %d of %d controls under 24 px: %s" % (label, len(r["small"]), r["n"], json.dumps(r["small"][:8], ensure_ascii=False)))
+    return r
+
+
+def phone_trial(mp, label, selectors):
+    """Playwright's own actionability on the main controls: visible, stable, enabled and not covered (a click that is only tried)."""
+    for sel in selectors:
+        try:
+            mp.locator(sel).first.click(trial=True)
+            check("phone, %s: %s can be pressed (visible, enabled, nothing over it)" % (label, sel), True)
+        except Exception as e:
+            check("phone, %s: %s can be pressed (visible, enabled, nothing over it)" % (label, sel), False, str(e).splitlines()[0][:160] + " | " + " / ".join(str(e).splitlines()[1:6])[:200])
+
+
+def phone_tap(mp, selector):
+    """A touch on a control, as a person's finger: the page settled before and after."""
+    page_settled(mp)
+    mp.locator(selector).first.tap()
+    page_settled(mp)
+
+
+@section
+def phone(ui, clock):
+    """The pages in a phone-sized window (390x844, touch, mobile browser): calendar (Greg / Heb, search, long and Hebrew names), the event dialog, Settings, the Wi-Fi rows and a place's fields, the restore page, the setup page - no sideways scrolling, nothing covered or cut off."""
+    today = clear_of_midnight()
+    st = status()
+    lim = jget("/api/limits")
+    tb = lim["textBytes"]
+    remove_test_events()
+
+    def fit(text):   # the text, cut to what the clock keeps in a name (whole letters)
+        while len(text.encode("utf-8")) > tb["name"]:
+            text = text[:-1]
+        return text
+    other_days = [d for d in (5, 6, 10, 11) if d != today.day][:2]   # two more days of this month, for the longest names
+    for nm in ("UIT כהן לוי שפירא", "UIT Phone mixed (123) שלום"):   # an ordinary day: two names as the family has them
+        add_event(name=nm, hasG=True, gD=today.day, gM=today.month, gY=0, type="other")
+    add_event(name=fit("UIT Phone " + "ordinary words " * 12), hasG=True, gD=other_days[0], gM=today.month, gY=0, type="other")   # as long as the clock keeps
+    add_event(name=fit("UITPhoneLong" + "W" * 200), hasG=True, gD=other_days[1], gM=today.month, gY=0, type="other")   # ... and without a space
+    add_event(name="UIT Phone Hebrew day", hasJ=True, jD=int(st["todayHDay"]), jMonth=st["todayHMonth"], jYNum=0, type="other")
+    ctx = ui.browser.new_context(viewport=PHONE_VIEWPORT, device_scale_factor=3, is_mobile=True, has_touch=True, user_agent=PHONE_AGENT, accept_downloads=True)
+    try:
+        for js in (ACTIVITY_JS, DIALOG_TIMING_JS):
+            ctx.add_init_script(js)
+        ctx.set_default_timeout(ACTION_MS)
+        ctx.set_default_navigation_timeout(30000)
+        mp = ctx.new_page()
+        ui._hook(mp)
+        mp.goto(HOME + "/", wait_until="load")
+        ready(mp)
+        check("phone: the page asks for a phone (a mobile window, touch, narrower than the page's breakpoint)",
+              mp.evaluate("matchMedia('(max-width:760px)').matches && ('ontouchstart' in window) && /Mobile/.test(navigator.userAgent)"))
+        shape = {}
+        # ── Calendar ──
+        wait(lambda: mp.locator(".pill").count() >= 5, 15, 0.25)
+        r = phone_check(mp, "calendar", "#view-calendar")
+        shape["calendar"] = r["keys"]
+        phone_trial(mp, "calendar", ["button.rail-item[data-view=calendar]", "button.rail-item[data-view=settings]", "button.fab", "#search-input", "button.arrow",
+                                     "#month-select", "button.icobtn", "#btn-view-g", "#btn-view-h", ".pill >> nth=0", ".dayrow >> nth=3"])
+        # the page's end: the last day's row can be scrolled clear of the bottom bar
+        low = mp.evaluate("""() => { window.scrollTo(0, document.documentElement.scrollHeight); const rows = [...document.querySelectorAll('.dayrow')];
+            const last = rows[rows.length - 1].getBoundingClientRect(), rail = document.getElementById('rail').getBoundingClientRect();
+            const gap = rail.top - last.bottom; window.scrollTo(0, 0); return [Math.round(last.bottom), Math.round(rail.top), Math.round(gap)]; }""")
+        check("phone, calendar: scrolled to the end, the last day's row stands clear of the bottom bar", low[2] >= -1, low)
+        clipped = lambda text: mp.evaluate("""(text) => [...document.querySelectorAll('.pill')].filter(p => p.textContent.includes(text)).map(p => {
+            const row = p.closest('.pill-row').getBoundingClientRect(), b = p.getBoundingClientRect();
+            return [Math.round(b.right), Math.round(row.right), p.scrollWidth > p.clientWidth + 1]; })""", text)
+        failed_chips = sum(1 for x in results if not x[2])
+        two = clipped("UIT Phone mixed") + clipped("UIT כהן")
+        check("phone, calendar: a day with two ordinary events (as the family has) shows both chips whole", len(two) == 2 and all(c[0] <= c[1] + 1 for c in two), two)
+        for what, text in (("as long as the clock keeps (with spaces)", "UIT Phone ordinary"), ("as long as the clock keeps, without a space", "UITPhoneLong")):
+            got = clipped(text)
+            check("phone, calendar: a name %s: its chip ends inside its row (shrunk with an ellipsis, or wrapped), not run on past the window's edge" % what,
+                  len(got) == 1 and got[0][0] <= got[0][1] + 1, got)
+        if sum(1 for x in results if not x[2]) > failed_chips:   # what the phone showed, to look at
+            mp.locator(".pill", has_text="UIT Phone ordinary").first.scroll_into_view_if_needed()
+            mp.screenshot(path=str(OUT / "phone_calendar_chips.png"), timeout=5000)
+        # Hebrew view: the days in letters
+        phone_tap(mp, "#btn-view-h")
+        wait(lambda: mp.locator(".daylbl").first.inner_text() == "א׳", 10, 0.25)
+        phone_check(mp, "calendar, Hebrew view (days in letters)", "#view-calendar")
+        check("phone, calendar: the Hebrew view's day rows read right to left as letters", mp.locator(".daylbl").first.inner_text() == "א׳", mp.locator(".daylbl").first.inner_text())
+        phone_tap(mp, "#btn-view-g")
+        # search
+        mp.fill("#search-input", "UIT")
+        wait(lambda: mp.locator("#search-results .search-item").count() >= 4, 10, 0.25)
+        phone_check(mp, "search results", "#search-results")
+        sr = mp.evaluate("[document.documentElement.scrollWidth, document.getElementById('search-results').getBoundingClientRect().right]")
+        check("phone, search results: the list ends inside the window", sr[1] <= 391 and sr[0] <= 391, sr)
+        mp.fill("#search-input", "")
+        # ── The event dialog ──
+        phone_tap(mp, "button.fab")
+        opened(mp)
+        r = phone_check(mp, "event dialog (new)", "#modal-event")
+        mp.fill("#ev-name", "UIT Phone typed שלום עולם")
+        mp.fill("#ev-j-d", "טו")
+        mp.select_option("#ev-j-m", "ניסן")
+        mp.fill("#ev-j-y", "תשנ")
+        mp.click("#ev-name")
+        page_settled(mp)
+        r = phone_check(mp, "event dialog with Hebrew in the name and the Hebrew date", "#modal-event")
+        phone_trial(mp, "event dialog", ["#ev-name", "#ev-g-d", "#ev-j-d", "#ev-j-m", "#modal-event button:has-text('Save')", "#modal-event button:has-text('Cancel')", "#modal-event .close-x"])
+        mp.locator("#modal-event button", has_text="Cancel").click()
+        check("phone, event dialog: Cancel closes it", wait(lambda: not modal_open(mp), 8))
+        mp.locator(".pill", has_text="UITPhoneLong").first.click()
+        opened(mp)
+        phone_check(mp, "event dialog of the long name", "#modal-event")
+        mp.click("#modal-event .close-x")
+        check("phone, event dialog: ✕ closes it", wait(lambda: not modal_open(mp), 8))
+        # ── Settings ──
+        phone_tap(mp, "button.rail-item[data-view=settings]")
+        wait(lambda: mp.is_visible("#view-settings"), 10, 0.2)
+        r = phone_check(mp, "settings", "#view-settings")
+        shape["settings"] = r["keys"]
+        phone_trial(mp, "settings", ["#settings-search", "#cfg-name", "button:has-text('Save Wi-Fi')", "#scope-events", "#scope-settings", "#scope-both",
+                                     "button[onclick='downloadData()']", "button[onclick=\"el('data-upload-input').click()\"]", "button[onclick='confirmForget()']",
+                                     "button[onclick='factoryReset()']", "#wifi-networks .rowmenu-btn"])
+        # ── The Wi-Fi rows: the menu, a network's fields, a place's fields ──
+        mp.locator("#wifi-networks .rowmenu-btn").first.click()
+        wait(lambda: mp.locator("#wifi-networks .rowmenu").first.is_visible(), 5, 0.2)
+        r = phone_check(mp, "Wi-Fi rows, a row's menu open", "#wifi-networks", menu_open=True)
+        mr = mp.evaluate("(() => { const m = [...document.querySelectorAll('#wifi-networks .rowmenu')].find(x => x.offsetParent); if (!m) return null; const b = m.getBoundingClientRect(); return [Math.round(b.left), Math.round(b.right), innerWidth]; })()")
+        check("phone, Wi-Fi rows: the row's menu lies inside the window", mr is not None and mr[0] >= 0 and mr[1] <= mr[2], mr)
+        mp.click("#cfg-wifi-change-1")
+        page_settled(mp)
+        phone_check(mp, "Wi-Fi rows, network 1's fields open", "#wifi-networks")
+        mp.locator("#wifi-networks .rowmenu-btn").first.click()
+        mp.click("#place-change-1")
+        page_settled(mp)
+        phone_check(mp, "Wi-Fi rows, a place's fields open", "#wifi-networks")
+        phone_trial(mp, "place fields", ["#place-q-1", "#place-edit-1 button:has-text('Search')"])
+        # ── The restore page (the same page the clock's setup page links to) ──
+        mp.goto(HOME + "/restore", wait_until="load")
+        ready(mp)
+        r = phone_check(mp, "the restore page", "#restore-view")
+        # ── The setup page, as the firmware has it (the clock only serves it while it has no Wi-Fi - set up here from the firmware's own text) ──
+        src = (ROOT / "src" / "WiFiManager.cpp").read_text(encoding="utf-8")
+        html = src.split('R"rawliteral(', 1)[1].split(')rawliteral"', 1)[0]
+        # the tokens the clock fills when it serves the page: the hints are its own texts, as it escapes them (an attribute's value)
+        import html as html_lib
+        for k, v in (("<<PROJECT_NAME>>", "Jewish Clock"), ("<<SSID_MAX>>", "32"), ("<<PASS_MAX>>", "64"), ("<<MAIL_MAX>>", "80"),
+                     ("<<PASS_HINT>>", html_lib.escape(W().text("answerSetupPagePasswordLabelNoneForOpenNetwork"), quote=True)),
+                     ("<<MAIL_HINT>>", html_lib.escape(W().text("answerSetupPageEmailForUpdateNoticesLabel"), quote=True))):
+            html = html.replace(k, v)
+        check("phone, the setup page: every <<token>> of the page is one this test fills (a new one would show as written)", "<<" not in html, re.findall(r"<<\w+>>", html))
+        mp.set_content(html)
+        mp.evaluate("""() => { const l = document.getElementById('ssidList');
+          for (const [n, r] of [['Home network', -45], ['A very long network name with spaces in it - second floor', -61], ['x'.repeat(32), -70], ['שם רשת בעברית', -75], ['Guest', -80], ['Neighbour 5G', -85]]) {
+            const o = document.createElement('option'); o.value = n; o.textContent = n + ' (' + r + ' dBm locked)'; l.append(o); } }""")
+        r = phone_check(mp, "the setup page", None)
+        holders = mp.evaluate("[...document.querySelectorAll('input')].map(i => i.placeholder)")
+        check("phone, the setup page: the boxes' hints are words (none is left as the name of a text in the program)", not any("::" in h for h in holders), holders)
+        check("phone, the setup page: the password and email boxes hint with the clock's own texts",
+              holders[1:3] == [W().text("answerSetupPagePasswordLabelNoneForOpenNetwork"), W().text("answerSetupPageEmailForUpdateNoticesLabel")], holders)
+        check("phone, the setup page: the password box and Show lie side by side inside the window",
+              mp.evaluate("(() => { const a = document.getElementById('passwordInput').getBoundingClientRect(), b = document.getElementById('togglePassword').getBoundingClientRect(); return b.right <= innerWidth && a.right <= b.left + 1; })()"))
+        # ── what the desktop page shows, the phone page shows too (apart from what the page marks wide-only) ──
+        pg = ui.page
+        for view, opener in (("calendar", ui.calendar), ("settings", ui.settings)):
+            ui.goto(HOME + "/")
+            opener()
+            page_settled(pg)
+            d = pg.evaluate(PHONE_SCAN_JS, "#view-" + view)
+            gone = sorted(set(k for k in d["keys"] if "[wide-only]" not in k) - set(k.replace(" [wide-only]", "") for k in shape[view]))
+            log("   phone, %s: %d controls on the desktop page, %d on the phone page; on the desktop only: %s" % (view, len(d["keys"]), len(shape[view]), json.dumps(gone[:12], ensure_ascii=False)))
+            check("phone, %s: every control the desktop page shows is also on the phone page (%d of them)" % (view, len(d["keys"])), not gone, gone[:10])
+    finally:
+        try:
+            ctx.close()
+        except Exception:
+            pass
+        remove_test_events()
+        ui.goto(HOME + "/")
+
+
 #SECTIONS_HERE
 
 
@@ -7686,6 +8696,11 @@ def run_side_by_side(only, jobs, base_off, args):
                "--out", str(d), "--lane", "--from", FROM[0]] + (["--package", PACKAGE[0]] if PACKAGE[0] else []) \
             + [a for a in args if a in ("--show",)] \
             + (["--js-coverage", args[args.index("--js-coverage") + 1]] if "--js-coverage" in args else [])
+        if procs:   # the lane before: its browser up (LANE_BROWSER_UP), or it ended
+            _k, prev_d, prev_p = procs[-1]
+            if not wait(lambda: (prev_d / LANE_BROWSER_UP).exists() or prev_p.poll() is not None, LANE_START_WAIT_S, 0.2):
+                log("lane %d: lane %d's browser not up within %d s - starting anyway" % (k, _k, LANE_START_WAIT_S))
+        (d / LANE_BROWSER_UP).unlink(missing_ok=True)
         log("lane %d (~%d s last time): %s" % (k, sum(took.get(n, 60) for n in lane), ", ".join(lane)))
         procs.append((k, d, subprocess.Popen(cmd, stdout=open(d / "out.txt", "wb"), stderr=subprocess.STDOUT)))
     sections = {}

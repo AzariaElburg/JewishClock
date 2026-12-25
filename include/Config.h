@@ -410,8 +410,13 @@ static constexpr char AP_OWN_PASSWORD_LETTERS[] = "abcdefghjkmnpqrstuvwxyz234567
 // The internet check's ping (NetHealth.h, 2026-12-14): well-known fixed addresses that answer ping - Google's, Cloudflare's
 // and Quad9's public name servers. By address: no name service needed. One reply = the internet is there.
 #define INTERNET_PING_ADDRESSES { "8.8.8.8", "1.1.1.1", "9.9.9.9" }
-// Do names work? Well-known names asked of the network's own name service, in turn: the first real answer decides.
+// Do names work? Well-known names asked of the clock's name servers (the network's, then the backups below), in
+// turn: the first real answer decides.
 #define NAME_CHECK_NAMES { "connectivitycheck.gstatic.com", "one.one.one.one", "dns.google" }
+// Backup name servers (2026-12-18, the user: the family can't restart the home's router, so the clock carries on by
+// itself): Google's and Cloudflare's public DNS, asked when the network's own doesn't answer (NetProbe.h
+// addBackupNameServers()). Exactly two: lwIP's second slot (when the network gives only one) and its third.
+#define BACKUP_NAME_SERVERS { "8.8.8.8", "1.1.1.1" }
 #define TIME_SEEN_PATH  "/time_seen.txt"            // NTPManager: the latest real time seen (NTP era pivot)
 #define UPDATE_FAILED_PATH "/update_failed.txt"   // Updater: an update that went back by itself (shown until "OK, seen")
 #define TEXT_NOTES_PATH "/text_notes.json"         // Storage: texts found too long in the clock's files - said until changed
@@ -442,6 +447,13 @@ inline String customImagePath(const char* name) { return String(FS_CUSTOM_DIR "/
 // list, and every ~9 lines LittleFS compacted it - ~250 ms of flash work,
 // a visible screen hitch.
 #define FS_LOG_DIR       "/log"
+// The hourly health record (HealthRecord.h, 2026-12-21): numbers about memory, storage, network and timing, one table
+// row per clock hour (its first line names the columns); the second file is the previous table, kept whole when the
+// columns changed. How long and how big: HealthRecord.cpp TUNABLES. In FS_LOG_DIR: isClockDataPath() below already covers
+// the folder - an update never removes them, a factory reset does, and uploadfs wipes them with the rest (the
+// sync script carries them across, like the log).
+#define HEALTH_RECORD_PATH     FS_LOG_DIR "/health_record.txt"
+#define HEALTH_RECORD_OLD_PATH FS_LOG_DIR "/health_record.old.txt"
 // Files the clock could not read (settings, events, the recycle bin), moved here instead of being
 // written over (FileTools::setAside(), 2026-12-02): kept for whoever repairs them by hand - the
 // sync script and the USB rescue tool fetch them.
@@ -469,6 +481,7 @@ inline bool isClockDataPath(const String& p) {
         "/jewish_calendar_data.json",
         TIME_SEEN_PATH, UPDATE_FAILED_PATH, TEXT_NOTES_PATH, FEED_MISSING_PATH, NIGHT_TRY_PATH, ONLINE_FAILED_PATH, NTP_TROUBLE_PATH, MAIL_QUEUE_PATH, MAIL_STOPPED_PATH,
         FS_UNREADABLE_SEEN_PATH, PROBLEMS_PATH, SERVER_WAITS_PATH,
+        HEALTH_RECORD_PATH, HEALTH_RECORD_OLD_PATH,   // (inside FS_LOG_DIR, which the folder test below covers - named here too: a file moved out of it stays safe)
     };
     for (const char* f : files) {
         if (p.equalsIgnoreCase(f) || p.equalsIgnoreCase(String(f) + ".tmp")) return true;   // + writeJsonAtomic()'s temp file
@@ -541,6 +554,13 @@ static constexpr int NTP_SERVER_MAX_CHARS = 63;
 // / eventProblems(). The page stops typing at the limit (/api/limits "textBytes").
 static constexpr int EVENT_NAME_MAX_BYTES    = 127;   // ~63 Hebrew letters
 static constexpr int SEPARATOR_MAX_BYTES     = 15;    // between slides in scroll mode (settings import only)
+// The city search (Settings > a Wi-Fi network's place > Search, 2026-12-20): what a person types to find a place -
+// at least this many letters, at most this many bytes (the page stops typing there: data-limit-bytes="placeSearch").
+// A place's name is never longer (the lookup service's own names are far shorter); the search is not stored.
+static constexpr int PLACE_SEARCH_MIN_LETTERS = 2;
+static constexpr int PLACE_SEARCH_MAX_BYTES   = 60;
+static_assert(PLACE_SEARCH_MIN_LETTERS >= 1 && PLACE_SEARCH_MIN_LETTERS * 4 <= PLACE_SEARCH_MAX_BYTES,
+              "the city search must have room for its shortest accepted text (4 bytes a letter at most)");
 // Wi-Fi: a network name is at most 32 bytes (802.11). A password is the home
 // network's business - no minimum (open networks have none, old WEP ones 5 or 13);
 // at most 64, all the Wi-Fi driver takes (STA.cpp: 63 letters or a 64-digit key).

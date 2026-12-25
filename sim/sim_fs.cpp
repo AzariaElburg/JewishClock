@@ -7,6 +7,7 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include "sim_platform.h"
+#include "sim_disk_call.h"
 #include <algorithm>
 #include <chrono>
 #include <cerrno>
@@ -39,7 +40,17 @@ static std::string pcPath(const char* clockPath) {
 // work. Until the web server's requests ran beside the main loop here (sim_web.cpp), the simulator's one lock did
 // that by accident; now this does it on purpose, as the library.
 static std::recursive_mutex& lfsLock() { static std::recursive_mutex m; return m; }
-#define LFS_LOCK std::lock_guard<std::recursive_mutex> lfsLk_(lfsLock())
+// The main loop's wait for it is marked (sim_disk_call.h): if the holder is inside a disk call the PC holds, that wait is
+// the PC's freeze too (the watchdog excuses it, only then). Only a wait that really happens: an owner or a free lock isn't one.
+struct LfsLk {
+    std::unique_lock<std::recursive_mutex> l;
+    LfsLk() : l(lfsLock(), std::defer_lock) {
+        if (l.try_lock()) return;
+        SimLockWait waiting;
+        l.lock();
+    }
+};
+#define LFS_LOCK LfsLk lfsLk_
 
 // The mount (2026-12-02). A damaged flash for tests: "mount_fails.txt" next to the flash folder
 // holds how many more tries fail - "1" = one bad try, then it opens (nothing lost); a large number =
@@ -49,6 +60,7 @@ bool LittleFSFS::begin(bool formatOnFail, const char*, uint8_t, const char*) {
     std::error_code ec;
     stdfs::path marker = stdfs::path(Sim::fsRoot).parent_path() / "mount_fails.txt";
     long fails = 0;
+    SimDiskCall disk("mount", "flash");   // the whole mount is the PC's disk
     if (FILE* f = fopen(marker.string().c_str(), "rb")) { if (fscanf(f, "%ld", &fails) != 1) fails = 0; fclose(f); }
     if (fails <= 0) return true;
     if (formatOnFail) {
@@ -71,7 +83,7 @@ namespace fs {
 File::File(FILE* fp, const std::string& clockPath, const std::string& pc)
     : fp_(fp, [clockPath](FILE* f) {
           LFS_LOCK;
-          if (f) fclose(f);
+          if (f) { SimDiskCall disk(true, "fclose", clockPath.c_str()); fclose(f); }
           auto& s = openPaths();
           auto it = s.find(clockPath);
           if (it != s.end()) s.erase(it);
@@ -84,7 +96,10 @@ File::File(const std::string& clockPath, const std::string& pc) : isDir_(true), 
     entries_ = std::make_shared<std::vector<std::string>>();
     nextEntry_ = std::make_shared<size_t>(0);
     std::error_code ec;
-    for (auto& e : stdfs::directory_iterator(pc, ec)) entries_->push_back(e.path().filename().string());
+    {
+        SimDiskCall disk(true, "list folder", clockPath.c_str());
+        for (auto& e : stdfs::directory_iterator(pc, ec)) entries_->push_back(e.path().filename().string());
+    }
     std::sort(entries_->begin(), entries_->end());
 }
 File::~File() {}
@@ -98,7 +113,8 @@ static size_t lfsBlocksFor(size_t bytes) { return bytes <= LFS_INLINE_MAX ? 0 : 
 static bool roomFor(const std::string& pcPath, size_t newSize) {
     if (!Sim::fsFull) return true;
     std::error_code ec;
-    size_t now = stdfs::exists(pcPath, ec) ? (size_t)stdfs::file_size(pcPath, ec) : 0;
+    size_t now = 0;
+    { SimDiskCall disk(true, "file size", pcPath.c_str()); now =stdfs::exists(pcPath, ec) ? (size_t)stdfs::file_size(pcPath, ec) : 0; }
     size_t extra = lfsBlocksFor(newSize) > lfsBlocksFor(now) ? (lfsBlocksFor(newSize) - lfsBlocksFor(now)) * LFS_BLOCK : 0;
     return !extra || LittleFS.usedBytes() + extra <= LittleFS.totalBytes();
 }
@@ -108,9 +124,13 @@ static bool roomFor(const std::string& pcPath, size_t newSize) {
 static bool makeDirs(const stdfs::path& pcDir) {
     std::error_code ec;
     int missing = 0;
-    for (stdfs::path p = pcDir; !p.empty() && !stdfs::exists(p, ec) && p != stdfs::path(Sim::fsRoot); p = p.parent_path()) missing++;
+    {
+        SimDiskCall disk(true, "folder exists", pcDir.string().c_str());
+        for (stdfs::path p = pcDir; !p.empty() && !stdfs::exists(p, ec) && p != stdfs::path(Sim::fsRoot); p = p.parent_path()) missing++;
+    }
     if (!missing) return true;
     if (Sim::fsFull && LittleFS.usedBytes() + missing * 2 * LFS_BLOCK > LittleFS.totalBytes()) { errno = ENOSPC; return false; }
+    SimDiskCall disk(true, "make folder", pcDir.string().c_str());
     stdfs::create_directories(pcDir, ec);
     return !ec;
 }
@@ -123,22 +143,24 @@ size_t File::write(const uint8_t* buf, size_t n) {
     // when every character walked the whole file system).
     size_t pos = (size_t)ftell(fp_.get());
     if (Sim::fsFull && lfsBlocksFor(pos + n) > lfsBlocksFor(pos)) {
-        fflush(fp_.get());
+        { SimDiskCall disk(true, "fflush", clockPath_.c_str()); fflush(fp_.get()); }
         if (!roomFor(pcPath_, pos + n)) { errno = ENOSPC; return 0; }   // no room: LFS_ERR_NOSPC -> ENOSPC, as the clock's write returns
     }
+    SimDiskCall disk(true, "fwrite", clockPath_.c_str());
     size_t w = fwrite(buf, 1, n, fp_.get());
     written_ += w;
     return w;
 }
 int File::available() { LFS_LOCK; if (!fp_) return 0; long here = ftell(fp_.get()); return (int)((long)size() - here); }
-int File::read() { LFS_LOCK; if (!fp_) return -1; int c = fgetc(fp_.get()); return c == EOF ? -1 : c; }
-int File::peek() { LFS_LOCK; if (!fp_) return -1; int c = fgetc(fp_.get()); if (c != EOF) ungetc(c, fp_.get()); return c == EOF ? -1 : c; }
-size_t File::read(uint8_t* buf, size_t n) { LFS_LOCK; return fp_ ? fread(buf, 1, n, fp_.get()) : 0; }
-bool File::seek(uint32_t pos) { LFS_LOCK; return fp_ && fseek(fp_.get(), (long)pos, SEEK_SET) == 0; }
+int File::read() { LFS_LOCK; if (!fp_) return -1; SimDiskCall disk(true, "fgetc", clockPath_.c_str()); int c = fgetc(fp_.get()); return c == EOF ? -1 : c; }
+int File::peek() { LFS_LOCK; if (!fp_) return -1; SimDiskCall disk(true, "fgetc", clockPath_.c_str()); int c = fgetc(fp_.get()); if (c != EOF) ungetc(c, fp_.get()); return c == EOF ? -1 : c; }
+size_t File::read(uint8_t* buf, size_t n) { LFS_LOCK; if (!fp_) return 0; SimDiskCall disk(true, "fread", clockPath_.c_str()); return fread(buf, 1, n, fp_.get()); }
+bool File::seek(uint32_t pos) { LFS_LOCK; if (!fp_) return false; SimDiskCall disk(true, "fseek", clockPath_.c_str()); return fseek(fp_.get(), (long)pos, SEEK_SET) == 0; }
 size_t File::position() const { return fp_ ? (size_t)ftell(fp_.get()) : 0; }
 size_t File::size() const {
     LFS_LOCK;
     if (!fp_) return 0;
+    SimDiskCall disk(true, "fflush + file size", clockPath_.c_str());
     fflush(fp_.get());
     std::error_code ec; auto s = stdfs::file_size(pcPath_, ec);
     return ec ? 0 : (size_t)s;
@@ -157,7 +179,9 @@ void File::close() {
     fp_.reset(); isDir_ = false; written_ = 0;
 }
 time_t File::getLastWrite() {
+    LFS_LOCK;   // as every call of esp_littlefs (the mark of a held disk call is one at a time)
     std::error_code ec;
+    SimDiskCall disk(true, "last write time", clockPath_.c_str());
     auto t = stdfs::last_write_time(pcPath_, ec);
     if (ec) return 0;
     // file_time_type's clock to seconds since 1970 (C++17: no clock_cast yet).
@@ -165,7 +189,7 @@ time_t File::getLastWrite() {
         t - stdfs::file_time_type::clock::now() + std::chrono::system_clock::now());
     return (time_t)std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
 }
-void File::flush() { LFS_LOCK; if (fp_) fflush(fp_.get()); }
+void File::flush() { LFS_LOCK; if (fp_) { SimDiskCall disk(true, "fflush", clockPath_.c_str()); fflush(fp_.get()); } }
 const char* File::name() const {
     size_t slash = clockPath_.find_last_of('/');
     return slash == std::string::npos ? clockPath_.c_str() : clockPath_.c_str() + slash + 1;
@@ -181,13 +205,17 @@ File FS::open(const char* path, const char* mode, bool create) {
     Sim::espDelay(FLASH_OPEN_MS, FLASH_OPEN_CEILING_MS);   // LittleFS finds the file: its directory blocks read
     std::string pc = pcPath(path);
     std::error_code ec;
-    if (stdfs::is_directory(pc, ec)) return File(path, pc);
+    bool isDir;
+    { SimDiskCall disk(true, "is folder", path); isDir =stdfs::is_directory(pc, ec); }
+    if (isDir) return File(path, pc);
     bool writing = mode && (mode[0] == 'w' || mode[0] == 'a');
     if (writing && !makeDirs(stdfs::path(pc).parent_path())) return File();   // its folder: no room for it
     std::string m = std::string(mode ? mode : "r") + "b";
-    FILE* fp = fopen(pc.c_str(), m.c_str());
+    FILE* fp;
+    { SimDiskCall disk(true, "fopen", path); fp = fopen(pc.c_str(), m.c_str()); }
     if (!fp) {   // a file there that won't open: who holds it (a missing one read is normal - not said)
         int e = errno;
+        SimDiskCall disk(true, "open failed: who holds", path);
         if (writing || stdfs::exists(pc, ec))
             fprintf(stderr, "[sim] FS open %s \"%s\" FAILED (errno %d: %s); held by: %s\n", path, m.c_str(), e, strerror(e), simWhoHolds(pc).c_str());
         errno = e;
@@ -197,15 +225,16 @@ File FS::open(const char* path, const char* mode, bool create) {
     // the first write (checked 2026-12-02 with a test program): write() then never saw an appended
     // file reach into a new block, a full flash took the log's growth anyway, and the clock's count
     // of free room went below zero (resilience flash_full: every save let through its room check).
-    if (mode && mode[0] == 'a') fseek(fp, 0, SEEK_END);
+    if (mode && mode[0] == 'a') { SimDiskCall disk(true, "fseek", path); fseek(fp, 0, SEEK_END); }
     return File(fp, path, pc);
 }
-bool FS::exists(const char* path) { LFS_LOCK; std::error_code ec; return stdfs::exists(pcPath(path), ec); }
+bool FS::exists(const char* path) { LFS_LOCK; SimDiskCall disk(true, "exists", path); std::error_code ec; return stdfs::exists(pcPath(path), ec); }
 bool FS::remove(const char* path) {
     LFS_LOCK;
     Sim::espDelay(FLASH_META_MS, FLASH_META_CEILING_MS);
     if (openNow(path)) { errno = EBUSY; return false; }   // as esp_littlefs (openPaths())
     std::error_code ec;
+    SimDiskCall disk(true, "remove", path);
     bool ok = stdfs::remove(pcPath(path), ec);
     if (ec && stdfs::exists(pcPath(path)))   // there, but not removable: who holds it (see FS::rename)
         fprintf(stderr, "[sim] FS remove %s FAILED (%d: %s); held by: %s\n", path, ec.value(), ec.message().c_str(),
@@ -225,6 +254,7 @@ bool FS::rename(const char* from, const char* to) {
     // read_clock_bytes) never block it. The clock's OWN open files do, as esp_littlefs (openPaths()).
     if (openNow(from) || openNow(to)) { errno = EBUSY; return false; }
     std::string err;
+    SimDiskCall disk(true, "rename", from);
     bool ok = simRenameReplace(pcPath(from), pcPath(to), err);
     std::error_code ec;
     if (!ok && stdfs::exists(pcPath(from), ec))
@@ -233,9 +263,10 @@ bool FS::rename(const char* from, const char* to) {
     return ok;
 }
 bool FS::mkdir(const char* path) { LFS_LOCK; return makeDirs(pcPath(path)); }
-bool FS::rmdir(const char* path) { LFS_LOCK; std::error_code ec; return stdfs::remove(pcPath(path), ec); }
+bool FS::rmdir(const char* path) { LFS_LOCK; SimDiskCall disk(true, "remove folder", path); std::error_code ec; return stdfs::remove(pcPath(path), ec); }
 size_t FS::usedBytes() {
     LFS_LOCK;
+    SimDiskCall disk(true, "walk all files", "");
     size_t blocks = 2 + 2;   // superblock pair + the root folder's pair
     std::error_code ec;
     for (auto& e : stdfs::recursive_directory_iterator(Sim::fsRoot, ec)) {

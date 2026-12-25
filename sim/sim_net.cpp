@@ -29,7 +29,18 @@
 #include <cstring>
 #include "sim_clock.h"
 
-std::atomic<int> Sim::localNtpPort{0};
+// The tests' time server's port is known to the program AT ITS START (2026-12-22): JC_NTP_LOCAL_PORT, read here once, before
+// the clock runs - its first question goes out seconds after the start, a port told later by /ntp-port (the old way, the only
+// one) could arrive after it (the question then went to nothing - a drill's "restarted" part lost it, loop 3 pass 2).
+// The environment is the supervisor's, inherited by every child it starts again after a crash, reset or power cut - the
+// port survives those restarts too. /ntp-port still changes it while running (a drill's own, mid-run change - web_ui's
+// DENY server); such a change does not survive a restart.
+static int ntpLocalPortAtStart() {
+    const char* v = getenv("JC_NTP_LOCAL_PORT");
+    const int p = v ? atoi(v) : 0;
+    return p > 0 && p < 65536 ? p : 0;
+}
+std::atomic<int> Sim::localNtpPort{ntpLocalPortAtStart()};
 
 static void ensureWsa() { static bool done = false; if (!done) { WSADATA w; WSAStartup(MAKEWORD(2, 2), &w); done = true; } }
 
@@ -182,7 +193,9 @@ void udp_remove(struct udp_pcb* pcb) {
 // IPv4 header in front (as lwIP's raw pcb gets a packet), through the pcb's receive callback on another thread
 // holding the core lock.
 static const int PING_ROUND_TRIP_MS = 30;   // a home network's typical round trip to a public server
-static const DWORD REAL_PING_TIMEOUT_MS = 4000;   // longer than the clock's own wait (NetHealth PING_WAIT_MS): the clock decides
+// Longer than the clock's own wait (NetHealth PING_WAIT_MS): the clock decides, not this stand-in. Like a real ping it
+// knows no number of the clock's: sim/nudged_build.py STAND_IN_RELATIONS stops a build whose nudged wait reaches this.
+static const DWORD REAL_PING_TIMEOUT_MS = 4000;
 static const size_t IPV4_HEADER_BYTES = 20;
 static const uint8_t ICMP_TYPE_ECHO_REQUEST = 8, ICMP_TYPE_ECHO_REPLY = 0, IP_PROTOCOL_ICMP = 1, PING_TTL = 64;
 
@@ -292,9 +305,55 @@ static bool nameFromStandIn(const std::string& host, uint32_t& addr) {
     if (strcmp(buf, "none") != 0 && inet_pton(AF_INET, buf, &addr) != 1) return false;
     return true;
 }
-// The world's "dns" (2026-12-14): the network's name service doesn't answer - lwIP gives up on a name after its
-// tries (DNS_MAX_RETRIES 4: about 7 s per name server) and calls back with no address.
-static const int NAME_SERVICE_DOWN_GIVE_UP_MS = 7000;
+// lwIP's name servers (2026-12-18), as esp-lwip (ESP-IDF 5.5.5) keeps and asks them: three slots; the network's DHCP
+// clears the first two at a lease's start and fills the first (the router's), never the third. A lookup starts at
+// the first set slot; a silent server is given up after its tries (DNS_MAX_RETRIES 4: about 7 s) for the next set
+// one. The world's "dns" (2026-12-14): the network's own name service doesn't answer; "outside_dns": the network lets
+// no outside name service through (the clock's backups, Config.h BACKUP_NAME_SERVERS). Both: no name answers.
+static const int NAME_SERVER_SILENT_GIVE_UP_MS = 7000;
+static std::mutex g_dnsLock;
+static ip_addr_t  g_dnsServers[DNS_MAX_SERVERS] = {};
+static bool       g_dnsOwn[DNS_MAX_SERVERS] = {};   // given by the network's DHCP (its own name service)
+void dns_setserver(uint8_t numdns, const ip_addr_t* dnsserver) {
+    std::lock_guard<std::mutex> lk(g_dnsLock);
+    if (numdns >= DNS_MAX_SERVERS) return;   // lwIP ignores a slot it hasn't
+    g_dnsServers[numdns] = dnsserver ? *dnsserver : ip_addr_t{};
+    g_dnsOwn[numdns] = false;
+}
+const ip_addr_t* dns_getserver(uint8_t numdns) {
+    static ip_addr_t copy[DNS_MAX_SERVERS];
+    std::lock_guard<std::mutex> lk(g_dnsLock);
+    if (numdns >= DNS_MAX_SERVERS) { static ip_addr_t none{}; return &none; }
+    copy[numdns] = g_dnsServers[numdns];
+    return &copy[numdns];
+}
+void Sim::dhcpGaveNameServer() {
+    std::lock_guard<std::mutex> lk(g_dnsLock);
+    for (int i = 0; i < DNS_MAX_SERVERS; i++) {
+        if (i == DNS_FALLBACK_SERVER_INDEX) continue;   // dns_clear_servers(keep_fallback = true)
+        g_dnsServers[i] = ip_addr_t{};
+        g_dnsOwn[i] = false;
+    }
+    in_addr router{};
+    inet_pton(AF_INET, "192.168.1.1", &router);   // the router's own address: its value doesn't matter, only that it is the network's
+    g_dnsServers[0].ip4.addr = router.s_addr;
+    g_dnsOwn[0] = true;
+}
+bool Sim::nameServersAnswer(uint64_t& tookMs) {
+    tookMs = 0;
+    ip_addr_t servers[DNS_MAX_SERVERS];
+    bool own[DNS_MAX_SERVERS];
+    {
+        std::lock_guard<std::mutex> lk(g_dnsLock);
+        for (int i = 0; i < DNS_MAX_SERVERS; i++) { servers[i] = g_dnsServers[i]; own[i] = g_dnsOwn[i]; }
+    }
+    for (int i = 0; i < DNS_MAX_SERVERS; i++) {
+        if (ip_addr_isany(&servers[i])) continue;   // ESP_DNS: empty slots skipped
+        if (!Sim::worldBlocks(own[i] ? "dns" : "outside_dns")) return true;
+        tookMs += NAME_SERVER_SILENT_GIVE_UP_MS;
+    }
+    return false;
+}
 err_t dns_gethostbyname_addrtype(const char* hostname, ip_addr_t* addr, dns_found_callback found, void* arg, uint8_t) {
     if (!hostname || !found) return ERR_ARG;
     ensureWsa();
@@ -309,11 +368,10 @@ err_t dns_gethostbyname_addrtype(const char* hostname, ip_addr_t* addr, dns_foun
     }
     std::thread([host, found, arg] {
         if (!Sim::wifiInternet()) { found(host.c_str(), nullptr, arg); return; }
-        if (Sim::worldBlocks("dns")) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(NAME_SERVICE_DOWN_GIVE_UP_MS));
-            found(host.c_str(), nullptr, arg);
-            return;
-        }
+        uint64_t silentMs = 0;
+        const bool answers = Sim::nameServersAnswer(silentMs);
+        if (silentMs) std::this_thread::sleep_for(std::chrono::milliseconds(silentMs));   // each silent server's tries
+        if (!answers) { found(host.c_str(), nullptr, arg); return; }
         ip_addr_t ip{}; ip.type = 0;
         uint32_t kept = 0;
         if (nameFromStandIn(host, kept)) {

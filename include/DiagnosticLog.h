@@ -25,6 +25,10 @@ namespace DiagnosticLog {
     // How much more flash the log may still take before it stops growing
     // (both files at MAX_FILE_BYTES, plus a batch of waiting lines).
     size_t growthLeft();
+    // The two files' sizes together, as the log itself keeps count (no lock, no flash read) - for the hourly health record.
+    size_t fileBytes();
+    // Lines the log could not keep since the start (also in writeStats(), which takes the file lock - this one doesn't).
+    uint32_t lostLines();
 
     // Call once after LittleFS is mounted (see Storage::begin()).
     void begin();

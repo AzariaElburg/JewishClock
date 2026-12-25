@@ -9,7 +9,8 @@ comes back to the network it was on, even when something fails. Changes NOTHING 
 settings + events backup is taken at the start and at the end and compared (a difference = said loudly).
 
 Out: reference/visit-<date>/ (out of git, OneDrive-backed - can't be made again without the clock):
-  status_start.json, backup_start.json, diagnostic_log.txt, pictures/, export.xlsx (the page's own
+  status_start.json, backup_start.json, diagnostic_log.txt, health_record.txt + health_record.old.txt (2.2.5: the
+  hourly health record, docs/health_record.md), pictures/, export.xlsx (the page's own
   Export, Both), web/ (sim/record_clock_web.py: every read route, refusals, the page clicked through),
   status_series.jsonl (/api/status every 10 s for --minutes: memory, screen hitches, signal),
   burst.json (several requests at once, as a browser sends them), odd.json (odd but harmless
@@ -30,6 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "utils"))
 import ap_trip  # noqa: E402
+import health_file  # noqa: E402 - whether an answer is the health record, and how many hours it holds
 
 PY = r"C:/pio3/jc_clean/venv/Scripts/python"
 ODD = ["/api/status?x=1", "/api/status?%41=%42", "/api/events/list?", "/%41pi/status", "/api//status",
@@ -120,6 +122,16 @@ def visit(base, out, minutes):
         (out / "diagnostic_log.txt").write_bytes(body)
         log(out, "        log %d KB" % (len(body) // 1024))
     step(out, "the clock's log", diag)
+
+    def health():   # the hourly health record (2.2.5, docs/health_record.md): read only, both files; none yet / an older clock = said, not a failure
+        for part, name in (("", "health_record.txt"), ("?part=old", "health_record.old.txt")):
+            st, _, body, _ = get(base, "/api/debug/health" + part, timeout=120)
+            if st == 200 and health_file.is_record(body):
+                (out / name).write_bytes(body)
+                log(out, "        %s: %d hours, %d KB" % (name, health_file.rows(body), len(body) // 1024))
+            else:
+                log(out, "        %s: %s" % (name, "none yet (or an older clock: no such route)" if st == 200 else "status %s" % st))
+    step(out, "the clock's health record", health)
 
     def pictures():
         d = out / "pictures"; d.mkdir(exist_ok=True)

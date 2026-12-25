@@ -14,6 +14,7 @@
 #include <freertos/task.h>
 #include <Arduino_GFX_Library.h>
 #include "sim_platform.h"
+#include "sim_disk_call.h"
 
 // === TUNABLES ===
 static const uint64_t LOCAL_NET_CHECK_ANSWER_MS = 40;   // the internet check answered locally: about a near server's round trip
@@ -35,6 +36,11 @@ namespace stdfs = std::filesystem;
 
 std::string simWhoHolds(const std::string& path);   // sim_win.cpp
 int simRun(const std::string& cmd);                  // sim_win.cpp: a helper program, without the clock's open files
+// sim_win.cpp: curl watched for the library's "no data for that long" (see there); idleKill = ended for that
+int simRunWatched(const std::string& cmd, const std::vector<std::string>& progressFiles, int connectMs, int idleMs,
+                  bool& idleKill, bool& markerSeen, long long times[4]);
+int Sim::httpWatcherFallbacks = 0;
+Sim::HttpWatched Sim::httpWatched;
 bool simRenameReplace(const std::string& from, const std::string& to, std::string& err);   // sim_win.cpp
 
 // ── Simulated time ────────────────────────────────────────────────────────────
@@ -143,6 +149,7 @@ unsigned long Sim::drawTiming(const Range& r, const std::string& kind) { return 
 bool (*Sim::internetUp)() = nullptr;
 bool (*Sim::urlBlocked)(const std::string&) = nullptr;
 bool (*Sim::urlIsNetCheck)(const std::string&) = nullptr;
+bool (*Sim::nameLookup)(const std::string&, uint64_t&) = nullptr;
 bool (*Sim::urlFake)(const std::string&, std::string&) = nullptr;
 int  (*Sim::urlFakeStatus)(const std::string&) = nullptr;
 bool (*Sim::urlFakeHdr)(const std::string&, const std::string&, std::string&) = nullptr;
@@ -185,8 +192,9 @@ void Sim::espDelay(double typicalMs, double ceilingMs, double rareMin, double ra
     std::this_thread::sleep_for(std::chrono::microseconds((long long)(ms * 1000)));
 }
 
-size_t HardwareSerial::write(uint8_t c) { if (!Sim::quiet) fputc(c, stderr); return 1; }
-size_t HardwareSerial::write(const uint8_t* buf, size_t n) { if (!Sim::quiet) fwrite(buf, 1, n, stderr); return n; }
+// The console's write is the PC's disk (stderr = the clock's run.log): a call the PC holds is marked (sim_disk_call.h)
+size_t HardwareSerial::write(uint8_t c) { if (!Sim::quiet) { SimDiskCall disk("console write"); fputc(c, stderr); } return 1; }
+size_t HardwareSerial::write(const uint8_t* buf, size_t n) { if (!Sim::quiet) { SimDiskCall disk("console write"); fwrite(buf, 1, n, stderr); } return n; }
 
 // Deterministic in the screen simulator: event ids etc. repeat run to run.
 // The full one seeds it at every start, as the clock's hardware random does
@@ -252,6 +260,51 @@ std::string HTTPClient::caArg() {
     return "--cacert \"" + path + "\" ";
 }
 
+// The library's two timeouts as curl's (2026-12-19; the stand-in used fixed totals, -m 60 / -m 300, and a server that
+// accepted and never answered held the clock's one download task 84 s where the real clock gives up after its own
+// setTimeout - 20 s for the update emails):
+//  - the connect timeout (HTTPClient.cpp connect(host, port, _connectTimeout)) = --connect-timeout, exact;
+//  - _tcpTimeout, "no data for that long" (handleHeaderResponse / readStringUntil): N ms after the request was sent
+//    (a POST: after its body) or after the last byte of the answer. NOT curl's --speed-limit/--speed-time (used here
+//    until 2026-12-21): that averages the bytes of both directions over several seconds - a POST of 3 bytes to a silent
+//    server with setTimeout(1000) gave up after 4.1 s, of 30 bytes after 8.1 s, a GET after 1.1-2.1 s (measured). A
+//    watcher (sim_win.cpp simRunWatched) ends curl N ms after the last data instead, within Sim::HTTP_WATCH_PRECISION_MS
+//    - an interval it measures itself (Sim::httpWatched), which tests judge instead of a call's wall time.
+//    The library has no total limit, so there is none here either (a download of any length goes on while data comes).
+// The library's code: no connection in time = -1 (HTTPC_ERROR_CONNECTION_REFUSED), connected but no data in time = -11
+// (HTTPC_ERROR_READ_TIMEOUT) - told apart by curl's time_connect (0 = never connected), written to infoFile - or, when
+// the watcher ended curl, by that (curl writes nothing then; the watcher only ends a connected curl).
+// -v: curl's verbose lines go to the watcher's pipe (never a file - they hold the request's headers); -N: curl writes
+// every piece of the answer at once, so the watcher sees it.
+std::string HTTPClient::timeoutArgs(const std::string& infoFile) {
+    const int32_t connectMs = connectTimeoutMs_ > 0 ? connectTimeoutMs_ : 1;
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%.3f", connectMs / 1000.0);
+    return "-v -N --connect-timeout " + std::string(buf) + " -w \"%output{" + infoFile + "}%{time_connect}\" ";
+}
+int HTTPClient::runCurl(const std::string& cmd, const std::vector<std::string>& progressFiles, bool& idleKill) {
+    bool markerSeen = false;
+    long long times[4];
+    int rc = simRunWatched(cmd, progressFiles, connectTimeoutMs_ > 0 ? connectTimeoutMs_ : 1, tcpTimeoutMs_ > 0 ? tcpTimeoutMs_ : 1,
+                           idleKill, markerSeen, times);
+    Sim::httpWatched.runs++;
+    if (idleKill) Sim::httpWatched.killed++;
+    Sim::httpWatched.startupUs += times[0]; Sim::httpWatched.serverUs += times[1];
+    Sim::httpWatched.watchedUs += times[2]; Sim::httpWatched.tailUs += times[3];
+    if (idleKill && !markerSeen) {
+        Sim::httpWatcherFallbacks++;
+        fprintf(stderr, "[sim] the HTTP watcher never saw curl say its request was sent - its clock started at the connect timeout (curl's wording changed?)\n");
+    }
+    return rc;
+}
+int HTTPClient::failureCode(int curlExit, const std::string& infoFile, bool idleKill) {
+    double connectedAfter = 0;
+    if (FILE* f = fopen(infoFile.c_str(), "rb")) { if (fscanf(f, "%lf", &connectedAfter) != 1) connectedAfter = 0; fclose(f); }
+    std::error_code ec;
+    stdfs::remove(infoFile, ec);
+    return (idleKill || (curlExit == 28 && connectedAfter > 0)) ? HTTPC_ERROR_READ_TIMEOUT : HTTPC_ERROR_CONNECTION_REFUSED;
+}
+
 // ── POST (the update emails' service): as GET's live path below, with a body. Redirects followed as the core's
 // HTTPClient follows them (see HTTPClient.h POST()), one curl request per step. Only jcclock talks to services.
 static void simSleepUntil(uint64_t targetMs);   // below, with the task (Sim::uptimeMs())
@@ -264,7 +317,8 @@ int HTTPClient::sendOnce(const std::string& url, const char* method, const std::
     stdfs::create_directories(Sim::httpCacheDir, ec);
     std::string base = Sim::httpCacheDir + "/post_" + std::to_string(_getpid()) + "_" + std::to_string((uintptr_t)this);
     std::string in = base + ".in", out = base + ".out", hdr = base + ".hdr";
-    std::string cmd = "curl.exe -s -m 60 -X " + std::string(method) + " " + caArg();
+    const std::string info = base + ".info";
+    std::string cmd = "curl.exe -s " + timeoutArgs(info) + "-X " + std::string(method) + " " + caArg();
     if (!ua_.empty()) cmd += "-A \"" + ua_ + "\" ";
     for (const std::string& h : headers) cmd += "-H \"" + h + "\" ";
     if (body) {
@@ -272,8 +326,10 @@ int HTTPClient::sendOnce(const std::string& url, const char* method, const std::
         cmd += "--data-binary \"@" + in + "\" ";
     }
     cmd += "-D \"" + hdr + "\" -o \"" + out + "\" \"" + url + "\"";
-    int rc = simRun(cmd);
-    int status = -1;
+    bool idleKill = false;
+    int rc = runCurl(cmd, { hdr, out }, idleKill);
+    int status = rc == 0 ? -1 : failureCode(rc, info, idleKill);
+    if (rc == 0) { std::error_code ec2; stdfs::remove(info, ec2); }
     if (FILE* hf = rc == 0 ? fopen(hdr.c_str(), "rb") : nullptr) {
         char line[512];
         while (fgets(line, sizeof(line), hf)) {
@@ -305,7 +361,7 @@ int HTTPClient::POST(const String& payload) {
     if (url.empty() || !Sim::liveNetwork) return -1;
     if (Sim::internetUp && !Sim::internetUp()) return -1;
     if (Sim::urlBlocked && Sim::urlBlocked(url)) {
-        simSleepUntil(Sim::uptimeMs() + HTTPCLIENT_DEFAULT_TCP_TIMEOUT);
+        simSleepUntil(Sim::uptimeMs() + (uint64_t)connectTimeoutMs_);   // the library waits its connect timeout
         return -1;
     }
     std::string body(payload.c_str(), payload.length());
@@ -318,6 +374,10 @@ int HTTPClient::POST(const String& payload) {
     int status = -1;
     const int REDIRECT_LIMIT = 10;   // the library's _redirectLimit default (HTTPClient.h 3.3.x)
     for (int step = 0; step <= REDIRECT_LIMIT; step++) {
+        uint64_t lookupMs = 0;   // each step's host looked up first, through lwIP's name servers (Sim::nameLookup)
+        const bool named = !Sim::nameLookup || Sim::nameLookup(url, lookupMs);
+        if (lookupMs) simSleepUntil(Sim::uptimeMs() + lookupMs);
+        if (!named) { status = -1; break; }
         status = sendOnce(url, method.c_str(), withBody ? &body : nullptr, headers, data, answer);
         std::string location;
         for (auto& kv : answer) if (_stricmp(kv.first.c_str(), "Location") == 0) location = kv.second;
@@ -332,7 +392,7 @@ int HTTPClient::POST(const String& payload) {
     }
     for (auto& kv : answer)
         for (const std::string& w : want_) if (_stricmp(w.c_str(), kv.first.c_str()) == 0) got_.emplace_back(kv.first, kv.second);
-    if (status <= 0) return -1;
+    if (status <= 0) return status < 0 ? status : -1;   // the library's code of the step that failed (-1 / -11)
     raw_ = data;
     body_ = String(data.c_str());
     return status;
@@ -350,13 +410,20 @@ int HTTPClient::GET() {
     if (url.empty()) return -1;
     if (Sim::liveNetwork) {   // jcclock: the real download, now, as the clock makes it
         if (Sim::internetUp && !Sim::internetUp()) return -1;
+        // The host's name looked up first, through lwIP's name servers (2026-12-18): no address = no connection,
+        // once lwIP gave up; the connection starts after the lookup (silent servers before the one that answered).
+        uint64_t lookupMs = 0;
+        const bool named = !Sim::nameLookup || Sim::nameLookup(url, lookupMs);
+        const uint64_t t0 = startMs + lookupMs;
+        if (!named) { done.at = t0; return -1; }
+        if (lookupMs) simSleepUntil(t0);
         if (Sim::urlBlocked && Sim::urlBlocked(url)) {   // the service is down: no connection
-            done.at = startMs + HTTPCLIENT_DEFAULT_TCP_TIMEOUT;   // the clock's own connect timeout (the library's)
+            done.at = t0 + (uint64_t)connectTimeoutMs_;   // the clock's own connect timeout (setConnectTimeout, else the library's)
             return -1;
         }
         std::string fake;
         if (Sim::urlFake && Sim::urlFake(url, fake)) {   // fake answer (the world's keywords: garbage, emptyjson, ratelimit, retry429...)
-            done.at = startMs + 300;
+            done.at = t0 + 300;
             raw_ = fake;
             body_ = String(fake.c_str());
             int sc = Sim::urlFakeStatus ? Sim::urlFakeStatus(url) : 200;
@@ -373,7 +440,7 @@ int HTTPClient::GET() {
         // miss under a full pass's load made a time-server drill meet an outage it had not set up).
         static const bool localNetCheck = getenv("JC_NET_CHECK_LOCAL") != nullptr;
         if (localNetCheck && Sim::urlIsNetCheck && Sim::urlIsNetCheck(url)) {
-            done.at = startMs + LOCAL_NET_CHECK_ANSWER_MS;
+            done.at = t0 + LOCAL_NET_CHECK_ANSWER_MS;
             return 204;   // generate_204's answer: no body
         }
         // Test clocks (JC_PLACE_STAND_IN, set with the time relay): the place lookup (ip-api.com) and the city search
@@ -411,12 +478,16 @@ int HTTPClient::GET() {
         // only when no answer came (2026-11-15: with curl -f every error answer read as "no
         // connection" - the clock's messages for a feed's 500 / a download's 404 never showed).
         std::string hdr = file + ".hdr";
-        std::string cmd = "curl.exe -s -m 300 " + std::string(follow_ ? "-L " : "") + caArg();
+        // The time limits are the client's own (timeoutArgs); no total (-m 300 until 2026-12-19) - the library has none.
+        const std::string info = file + ".info";
+        std::string cmd = "curl.exe -s " + timeoutArgs(info) + std::string(follow_ ? "-L " : "") + caArg();
         if (!ua_.empty()) cmd += "-A \"" + ua_ + "\" ";
         for (const std::string& h : headers_) cmd += "-H \"" + h + "\" ";
         cmd += "-D \"" + hdr + "\" -o \"" + file + "\" \"" + url + "\"";
-        int rc = simRun(cmd);
-        int status = -1;
+        bool idleKill = false;
+        int rc = runCurl(cmd, { hdr, file }, idleKill);
+        int status = rc == 0 ? -1 : failureCode(rc, info, idleKill);
+        if (rc == 0) stdfs::remove(info, ec);
         got_.clear();
         if (FILE* hf = rc == 0 ? fopen(hdr.c_str(), "rb") : nullptr) {
             char line[512];
@@ -437,7 +508,7 @@ int HTTPClient::GET() {
         std::string data; char buf[8192]; size_t n;
         if (fp) { while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) data.append(buf, n); fclose(fp); }
         stdfs::remove(file, ec);
-        if (status <= 0) return -1;
+        if (status <= 0) return status < 0 ? status : -1;   // the library's code: -1 no connection, -11 no data in time
         raw_ = data;
         body_ = String(data);
         return status;
@@ -450,7 +521,7 @@ int HTTPClient::GET() {
     }
     // jcsim --down: the service out of reach for a while - the same connect timeout as jcclock's.
     if (Sim::urlBlocked && Sim::urlBlocked(url)) {
-        done.at = startMs + HTTPCLIENT_DEFAULT_TCP_TIMEOUT;
+        done.at = startMs + (uint64_t)connectTimeoutMs_;
         fprintf(stderr, "download %llu down %s\n", (unsigned long long)startMs, url.substr(0, 60).c_str());
         return -1;
     }
@@ -466,6 +537,9 @@ int HTTPClient::GET() {
         // Into a file of its own, then renamed: simulators side by side (2026-11-11) may
         // fetch the same address at once - never one reading another's half-written file.
         std::string tmp = file + "." + std::to_string(_getpid()) + ".part";
+        // jcsim only (the screen simulator, simulated time): a one-time fill of the answer cache, not a model of the
+        // clock's connection - the clock's timeouts do not apply (its time here is latencyFor's), the 30 s total is
+        // only a safety net so a dead network cannot hold a screen test.
         std::string cmd = "curl.exe -s -f -m 30 -o \"" + tmp + "\" \"" + url + "\"";
         if (simRun(cmd) != 0) { stdfs::remove(tmp, ec); return -1; }
         std::string err;

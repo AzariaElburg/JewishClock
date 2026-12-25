@@ -13,6 +13,10 @@
 // previous one: "changed rows<TAB>first..last row span<TAB>pixels from each
 // row's first to last change<TAB>1 if a picture is on screen".
 //
+// --health-test SECONDS [--health-feed N,N,... --health-counter --health-never --health-pass US,US,...
+//   --health-busy-ms MS --health-step-s S --health-clean-end --health-hold-open-s S --health-watch-size]: the hourly health record alone, hours of simulated time in a moment,
+//   with made-up readings (sim/test_health_record.py). Simulator only.
+//
 // --every-message: a slides.txt line for every new message, also when its
 // text is the same as before (e.g. a status line starting over).
 //
@@ -57,6 +61,11 @@
 #include "OnScreenElement.h"
 #include "sim_platform.h"
 #include "Texts.h"
+#include "HealthRecord.h"
+#include <LittleFS.h>
+#include "DebugTime.h"
+#include "Uptime.h"
+#include <cstdint>
 
 namespace stdfs = std::filesystem;
 // sim_win.cpp: replaces a file even while the viewer reads it (a refused one: that frame skipped, the next comes)
@@ -173,8 +182,49 @@ static std::string localStamp() {
     return b;
 }
 
+// ── The hourly health record's test values (--health-feed / --health-counter / --health-pass / --health-test; sim/test_health_record.py) ──
+// The clock registers real readers (src/HealthSources.cpp); the screen simulator has no chip to read, so a test says what to read.
+// None of these exists in the clock: only here, in the simulator.
+static std::vector<int64_t> g_healthFeed;      // gauge "testFeed": the next of these at each reading, round and round
+static bool     g_healthCounter = false;       // counter "testCount": 7 more at each reading
+static std::vector<uint32_t> g_healthPass;     // each simulated second of --health-test: notePass() with each of these
+static int64_t  g_healthBusyMs = 0;            // --health-busy-ms: the screen counts as still only this long after a write began waiting
+static bool     g_healthTest = false, g_healthCleanEnd = false;
+static double   g_healthTestSeconds = 0;
+static bool healthFeedRead(int64_t& v) {
+    static size_t reads = 0;
+    if (g_healthFeed.empty()) return false;
+    v = g_healthFeed[reads++ % g_healthFeed.size()];
+    return true;
+}
+static bool healthCounterRead(int64_t& v) {
+    static int64_t total = 0;
+    total += 7;
+    v = total;
+    return true;
+}
+static int64_t g_healthStepMs = 1000;          // --health-step-s: simulated time per step of --health-test
+static bool g_healthNever = false;            // gauge "testNever": a value that does not exist here - must come out as "not available"
+static bool healthNeverRead(int64_t&) { return false; }
+static bool healthBusyStill(int64_t waitingSinceMs) { return Uptime::ms() - waitingSinceMs >= g_healthBusyMs; }
+static std::vector<int64_t> parseNumbers(const std::string& list) {
+    std::vector<int64_t> out;
+    size_t pos = 0;
+    while (pos < list.size()) {
+        size_t end = list.find(',', pos);
+        if (end == std::string::npos) end = list.size();
+        out.push_back(atoll(list.substr(pos, end - pos).c_str()));
+        pos = end + 1;
+    }
+    return out;
+}
+
 static void setupLikeTheClock() {   // src/main.cpp setup(), minus hardware
     Storage::begin();
+    if (!g_healthFeed.empty()) HealthRecord::addGauge("testFeed", healthFeedRead);
+    if (g_healthNever) HealthRecord::addGauge("testNever", healthNeverRead);
+    if (g_healthCounter) HealthRecord::addCounter("testCount", healthCounterRead);
+    HealthRecord::begin("sim", "SIMULATED");   // as main.cpp: after the file system (no chip readers here - HealthSources.cpp is the clock's)
     Storage::loadConfig(g_cfg);
     Logging::setLevel(Logging::parseLevelName(g_cfg.logLevel, LogLevel::INFO));
     NTPManager::setDebugOffset(0);   // the simulator sets "now" itself (--time)
@@ -227,6 +277,7 @@ static void loopLikeTheClock() {    // src/main.cpp loop(), minus hardware
     DisplayManager::retryPassingFailures();   // as main.cpp
     Storage::loop(g_cfg);
     Problems::loop();   // as main.cpp (its file: in this simulator's memory flash)
+    HealthRecord::loop();   // as main.cpp: nothing is registered here unless a test says so (--health-*)
     NTPManager::endPass();
     Sim::advanceMillis(STEP_MS);
 }
@@ -242,6 +293,63 @@ static time_t parseLocalTime(const std::string& s, bool utc) {
     // Local -> UTC: two passes handle the DST edge correctly.
     time_t guess = wall - Sim::utcOffsetAt(wall);
     return wall - Sim::utcOffsetAt(guess);
+}
+
+// --health-test SECONDS: the hourly health record alone (no calendar, no screen), a second of simulated time per step -
+// hours in a moment. Each step: the time server's state, the --health-pass numbers, then the record's own step. Prints
+// "health-event <uptime ms> <unix s> waiting=<0|1>" whenever a closed hour starts or stops waiting for its write
+// (sim/test_health_record.py), "health-clean <unix s> <local HH:MM>" whenever the record's file was rewritten (the daily clean-up or
+// the size cap's trim), and "health-end ..." at the end. --health-clean-end: ends as a restart the clock makes does.
+// --health-hold-open-s S: the record's file is held open (as a request reading it slowly would) for the first S seconds -
+// a rewrite cannot rename over it meanwhile (the flash stand-in refuses as the chip's file system does).
+static int64_t g_healthHoldOpenS = 0;
+static bool g_healthWatchSize = false;   // --health-watch-size: every step the two files' total is looked at; "health-size most=N" at the end
+static void runHealthTest() {
+    const int64_t endMs = Uptime::ms() + (int64_t)(g_healthTestSeconds * 1000);   // 64-bit: millis() would wrap in a long run
+    const int64_t startMs = Uptime::ms();
+    bool waiting = false;
+    uint32_t rewrites = 0, runs = 0;
+    size_t mostBytes = 0;
+    File held;
+    if (g_healthHoldOpenS > 0) held = LittleFS.open(HEALTH_RECORD_PATH, "r");
+    while (Uptime::ms() < endMs) {
+        NTPManager::loop();   // the simulator's time server: synced from Sim::ntpSyncMs
+        if (held && Uptime::ms() - startMs >= g_healthHoldOpenS * 1000) held.close();
+        for (uint32_t us : g_healthPass) HealthRecord::notePass(us);
+        HealthRecord::step(Uptime::ms(), (int64_t)debugAdjustedNow(), g_healthBusyMs > 0 ? healthBusyStill : nullptr);
+        if (HealthRecord::writeIsWaiting() != waiting) {
+            waiting = !waiting;
+            fprintf(stderr, "health-event %lld %lld waiting=%d\n", (long long)Uptime::ms(), (long long)debugAdjustedNow(), waiting ? 1 : 0);
+        }
+        if (HealthRecord::cleanRuns() != runs) {
+            runs = HealthRecord::cleanRuns();
+            time_t t = (time_t)HealthRecord::lastCleanRunAt();
+            struct tm lt; localtime_r(&t, &lt);
+            fprintf(stderr, "health-run %lld %02d:%02d\n", (long long)t, lt.tm_hour, lt.tm_min);
+        }
+        if (g_healthWatchSize) {   // the two files together, the most they ever held (sim/test_health_record.py: the cap)
+            size_t total = 0;
+            for (const char* p : { HEALTH_RECORD_PATH, HEALTH_RECORD_OLD_PATH }) { File f = LittleFS.open(p, "r"); if (f) { total += f.size(); f.close(); } }
+            if (total > mostBytes) mostBytes = total;
+        }
+        if (HealthRecord::cleanRewrites() != rewrites) {
+            rewrites = HealthRecord::cleanRewrites();
+            time_t t = (time_t)HealthRecord::lastCleanedAt();
+            struct tm lt; localtime_r(&t, &lt);
+            fprintf(stderr, "health-clean %lld %02d:%02d\n", (long long)t, lt.tm_hour, lt.tm_min);
+        }
+        Sim::advanceMillis((unsigned long)g_healthStepMs);
+    }
+    if (held) held.close();
+    if (g_healthWatchSize) fprintf(stderr, "health-size most=%zu\n", mostBytes);
+    if (g_healthCleanEnd) HealthRecord::writeWaiting();
+    fprintf(stderr, "health-end %lld %lld waiting=%d growth=%zu\n", (long long)Uptime::ms(), (long long)debugAdjustedNow(), HealthRecord::writeIsWaiting() ? 1 : 0, HealthRecord::growthLeft());
+    // The end of the run is a power cut (or the restart's own writes are done): nothing is closed or destroyed - a clean-up
+    // still under way leaves its copy behind, as it would on the chip, and the next start removes it. (Destroying its open
+    // files after the flash stand-in's own lock is gone crashed the program on the way out.)
+    fflush(stderr);
+    fflush(stdout);
+    std::_Exit(0);
 }
 
 extern "C" __declspec(dllimport) int __stdcall SetConsoleOutputCP(unsigned int);   // windows.h clashes with the stubs
@@ -318,6 +426,16 @@ int main(int argc, char** argv) {
             JsonDocument d; Tunables::toJson(d);
             std::vector<char> buf(measureJson(d) + 1); serializeJson(d, buf.data(), buf.size()); puts(buf.data()); return 0;   // sized to the answer: a fixed buffer cut the growing list off
         }
+        else if (a == "--health-feed") { for (int64_t v : parseNumbers(next())) g_healthFeed.push_back(v); }   // gauge testFeed's readings
+        else if (a == "--health-step-s") g_healthStepMs = (int64_t)(atof(next().c_str()) * 1000);
+        else if (a == "--health-never") g_healthNever = true;  // gauge testNever, never readable
+        else if (a == "--health-counter") g_healthCounter = true;                                       // counter testCount
+        else if (a == "--health-pass") { for (int64_t v : parseNumbers(next())) g_healthPass.push_back((uint32_t)v); }   // notePass() values
+        else if (a == "--health-busy-ms") g_healthBusyMs = atoll(next().c_str());
+        else if (a == "--health-clean-end") g_healthCleanEnd = true;   // ends as a restart the clock makes does: writeWaiting()
+        else if (a == "--health-hold-open-s") g_healthHoldOpenS = atoll(next().c_str());   // see runHealthTest()
+        else if (a == "--health-watch-size") g_healthWatchSize = true;
+        else if (a == "--health-test") { g_healthTest = true; g_healthTestSeconds = atof(next().c_str()); }   // see runHealthTest()
         else if (a == "--instant-boot") Sim::setupTime = Sim::wifiUp = Sim::ntpAfterWifi = Sim::netMain = Sim::netZmanim = Sim::netGeo = {0, 0};
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
@@ -352,6 +470,7 @@ int main(int argc, char** argv) {
         fclose(f);
         return 0;
     }
+    if (g_healthTest) { runHealthTest(); return 0; }
     if (g_calibration) {   // as the web page's Calibrate switch does
         DisplayManager::setCalibrationPattern(g_calibration == 2);
         DisplayManager::setMode(DisplayMode::Calibration);

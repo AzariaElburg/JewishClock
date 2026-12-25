@@ -37,7 +37,13 @@ namespace Sim {
     void wifiPumpEvents();             // driver events to the clock's handler - main loop, before loop()
     bool wifiInternet();               // the joined network reaches the internet
     bool serviceBlocked(const std::string& what);   // the world's "blocked": "ntp", or a download's URL
-    bool worldBlocks(const std::string& word);      // the world's "blocked" holds exactly this word ("dns", "ping")
+    bool worldBlocks(const std::string& word);      // the world's "blocked" holds exactly this word ("dns", "outside_dns", "ping")
+    // lwIP's name servers (sim_net.cpp, 2026-12-18): a lease's start - the network's own in the first slot, the
+    // second cleared, the third kept (as esp-lwip's DHCP); a lookup by name now - true = a server answers, after
+    // tookMs (each silent server before it: lwIP's ~7 s), false = none does (tookMs: until lwIP gave up).
+    void dhcpGaveNameServer();
+    bool urlHostIsName(const std::string& url);   // a name, not a dotted address: it needs a name lookup
+    bool nameServersAnswer(uint64_t& tookMs);
     bool fakeAnswer(const std::string& url, std::string& body);   // fake keywords: sets body for the fake answer
     int  fakeStatus(const std::string& url);                      // "retry429:": 429, else 200
     bool fakeHdr(const std::string& url, const std::string& name, std::string& value);  // "ratelimit:"/"retry429:": fake headers
@@ -45,7 +51,8 @@ namespace Sim {
     std::string worldJson();
     bool setWorldJson(const std::string& json, std::string& err);
     // A time server on this PC for the tests (sim/ntp_drill.py): packets to 127.x.x.x port 123
-    // go to this port instead (0 = none; real time servers are never on 127.x). Control /ntp-port.
+    // go to this port instead (0 = none; real time servers are never on 127.x). Its value at the start: the environment's
+    // JC_NTP_LOCAL_PORT (sim_net.cpp - so no question can leave before it is known); changed while running: control /ntp-port.
     extern std::atomic<int> localNtpPort;
 
     // Where the simulated clock's non-LittleFS state lives: firmware slots,

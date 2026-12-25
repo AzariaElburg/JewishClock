@@ -36,8 +36,14 @@ class HTTPClient {
 public:
     bool begin(WiFiClient& c, const String& url) { url_ = url; ca_ = c.simCaPem(); headers_.clear(); return true; }
     bool begin(const String& url) { url_ = url; ca_ = nullptr; headers_.clear(); return true; }
-    void setTimeout(uint16_t) {}
-    void setConnectTimeout(int32_t) {}
+    // As the library's (HTTPClient.cpp 3.3.x): both kept, both default HTTPCLIENT_DEFAULT_TCP_TIMEOUT. The connect
+    // timeout is how long a connection may take (a failure = -1); the TCP timeout how long the answer may stay
+    // silent (a failure after the connection = -11; kept to Sim::HTTP_WATCH_PRECISION_MS by a watcher since 2026-12-21 - curl's
+    // own speed limit gave up 0.5-6 s late for a POST). The curl calls (sim_platform.cpp) carry both - until 2026-12-19
+    // these were empty and a server that never answered held the clock's one download task 60-300 s, where the real
+    // clock gives up after its own 5-20 s.
+    void setTimeout(uint16_t timeout) { tcpTimeoutMs_ = timeout; }
+    void setConnectTimeout(int32_t connectTimeout) { connectTimeoutMs_ = connectTimeout; }
     void addHeader(const String& k, const String& v) { headers_.push_back(std::string(k.c_str()) + ": " + v.c_str()); }
     // As the core's: the answer's headers asked for before GET(), read after it (case-insensitive name).
     void collectHeaders(const char* keys[], size_t n) { want_.clear(); for (size_t i = 0; i < n; i++) want_.push_back(keys[i]); }
@@ -96,10 +102,17 @@ private:
     std::vector<std::string> headers_;
     std::vector<std::string> want_;
     std::vector<std::pair<std::string, std::string>> got_;   // the last answer's headers (of want_)
+    int32_t connectTimeoutMs_ = HTTPCLIENT_DEFAULT_TCP_TIMEOUT;
+    uint16_t tcpTimeoutMs_ = HTTPCLIENT_DEFAULT_TCP_TIMEOUT;
     bool follow_ = false;
     followRedirects_t mode_ = HTTPC_DISABLE_FOLLOW_REDIRECTS;
     const char* ca_ = nullptr;   // the client's setCACert() roots (nullptr = setInsecure / plain)
     std::string caArg();         // curl's --cacert for them, or ""
+    // curl's limits for this client's two timeouts, and the library's code for a curl run that failed (see sim_platform.cpp)
+    std::string timeoutArgs(const std::string& infoFile);
+    // curl run and watched for the TCP timeout (no data for that long); idleKill = the watcher ended it for that
+    int runCurl(const std::string& cmd, const std::vector<std::string>& progressFiles, bool& idleKill);
+    int failureCode(int curlExit, const std::string& infoFile, bool idleKill);
     // One request of POST(): curl without -L; the status, the body, every header of the answer (name, value)
     int sendOnce(const std::string& url, const char* method, const std::string* body,
                  const std::vector<std::string>& headers, std::string& data,

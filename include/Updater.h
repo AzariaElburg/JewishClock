@@ -66,9 +66,6 @@ namespace Updater {
     const char* uploadEndedEarly(const void* owner, bool* busy = nullptr);
     bool   eraseWanted();      // after a successful uploadEnd(): erase before the restart
     void   uploadAbort(const String& why);   // the sender gives up (e.g. a download of the wrong size): nothing installed
-    // An update area (LogLevel.h Logging::Focus) entered / left: the log at DEBUG while in any,
-    // each change said in the log (what = nullptr: quietly). For the A -> B -> C phone test only - remove with it.
-    void   debugFocus(uint8_t area, bool on, const char* what);
     void   uploadChunk(const void* owner, const uint8_t* data, size_t len);   // another owner's: ignored
     bool   uploadEnd();        // true = installed; the caller restarts the clock
     bool   uploadInProgress(); // data arriving (or restart pending) - main.cpp shows a still screen

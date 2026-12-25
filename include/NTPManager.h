@@ -119,6 +119,10 @@ namespace NTPManager {
 #endif
     int64_t utcMs();      // UTC in ms by the clock's model, no debug offset; 0 = not synced (tests)
     int64_t lastRoundTripMs();   // the last used reply's round trip, ms as measured; -1 = none yet (its time is right within half)
+    // Since the start, for the hourly health record (lock-free): replies that passed every check, and the times
+    // the clock was moved by one (a jump or a gradual correction).
+    uint32_t repliesUsedCount();
+    uint32_t correctionCount();
 
     // True if at least one successful NTP sync has occurred.
     bool    isSynced();

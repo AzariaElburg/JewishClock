@@ -14,6 +14,8 @@
 // =============================================================================
 #include <windows.h>
 #include <restartmanager.h>
+#include "sim_disk_call.h"
+#include "sim_platform.h"   // Sim::HTTP_WATCH_POLL_MS
 #include <string>
 #include <vector>
 
@@ -89,6 +91,7 @@ bool simReadShared(const std::string& path, std::string& out) {
 // refused replace stops the simulator, saying so (the real flash has no such failure to pass on).
 void simWriteReplace(const std::string& path, const std::string& content) {
     std::string tmp = path + ".tmp" + std::to_string(GetCurrentProcessId()), err;
+    SimDiskCall disk("write file", path.c_str());   // the PC's disk (sim_disk_call.h)
     FILE* f = _wfopen(simWide(tmp).c_str(), L"wb");
     bool ok = f && fwrite(content.data(), 1, content.size(), f) == content.size();
     if (f) ok = fclose(f) == 0 && ok;
@@ -113,6 +116,258 @@ int simRun(const std::string& cmd) {
     GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
     return (int)code;
+}
+
+// ── simRunWatched(): curl with the library's idea of "no data for that long" (2026-12-21, rebuilt 2026-12-23) ──────────
+// Arduino's HTTPClient gives up N ms (setTimeout) after the LAST data: for a request, after it was sent (a POST: after
+// its body); for an answer, after its last byte. curl's own --speed-limit/--speed-time is not that: it averages the
+// bytes of BOTH directions over a window of several seconds - measured 2026-12-21 against a server that accepts and
+// never answers, setting 1 s: GET 1.1-2.1 s, POST of 3 bytes 4.1 s, of 30 bytes 8.1 s (0.5-6 s later than the
+// library). So curl gets no speed limit here; this watches it instead:
+//   - the request is "sent" when curl's verbose output (read from a pipe, curl -v: stderr) says so - "Request completely
+//     sent off" / "upload completely sent off: N bytes" - which also comes after the connection and any TLS handshake,
+//     as the library's clock starts after those; an "Issue another request" (a redirect) starts it over;
+//   - data came when the verbose output grew (headers, "[N bytes data]" lines) or a file curl writes - the header
+//     dump and the body, with curl -N so every write is flushed - grew;
+//   - N ms after the last of these, curl is ended (TerminateProcess, exit code 28 = curl's own "operation timed out"
+//     is returned, idleKill is set - the caller says -11, as curl's time_connect isn't written for a killed curl).
+// How it keeps that time (2026-12-23: the first watcher, a 15 ms poll at the priority it inherited, ended curl 1166 ms
+// after the data for N = 1000 in a night loop's pass, and twice on 2026-12-21 - measured with sim/http_watch_load.py, the
+// numbers are in sim_platform.h):
+//   - the verbose pipe is read by a thread of its own that blocks in ReadFile and stamps the steady clock the moment curl
+//     writes a line - the marker, redirects and data are taken where they happen, not at a poll;
+//   - the calling thread waits for the exact deadline (last data + N): a high-resolution waitable timer (not a 15.6 ms
+//     tick; timeBeginPeriod(1) where Windows has none), together with curl's exit and the reader's news;
+//   - both run at THREAD_PRIORITY_TIME_CRITICAL while they watch: the process they sit in is started by run_all_tests.py
+//     at BELOW_NORMAL, and the same thread at its inherited priority waited behind the browsers' and the drills' threads
+//     (restored on every way out - WatchPriority). A real timeout is kept by lwIP's/the chip's timer, never a PC's scheduler;
+//   - the files curl writes are looked at every Sim::HTTP_WATCH_POLL_MS by handles kept open (no CreateFile per look: it
+//     could wait on the disk or a virus scanner while the deadline passed). Their data is stamped when SEEN (up to that
+//     poll after it happened - never early); before ending curl they are looked at once more.
+// Never early: a moment is seen after it happened, so the end comes N ms after the moment SEEN, 0-POLL_MS (files) later
+// than N after the data itself, plus the file system's own delay. If curl's wording ever changed and the "sent" line
+// never came, the clock starts the connect timeout after curl's first word (curl has stopped itself by then if it had
+// not connected) - `markerSeen` is false then, and the stand-in's test fails on it. Counted from curl's FIRST WORD, not
+// from the process's start (the first watcher): on a PC that does not run curl for seconds (16 below-normal burners +
+// 4 normal, 8 cores: curl said nothing for 13 s) the connect timeout had passed before curl ran at all, and the idle
+// clock then killed a curl that had not even tried (3 of 136 runs) - an old watcher only escaped it by being as late.
+// A killed curl gets HIGH priority first: its threads must run to leave, and below normal on a busy PC that took up to
+// 6.3 s (3 ms after the change; times[3], measured).
+// The pipe is handed to curl alone (PROC_THREAD_ATTRIBUTE_HANDLE_LIST): like simRun, no file of the clock's goes with it.
+// What the run measured is handed back in `times` (microseconds, from one steady clock - QueryPerformanceCounter; the
+// 15.6 ms GetTickCount64 this used until 2026-12-21 could end a wait up to a tick EARLY), and sums to the run's whole
+// length: [0] startup = from the call to curl's first "sent" line (the whole run if none came), [1] server = from that
+// line to the last data the watcher saw, [2] watched = from that last data to the moment the watcher ended curl (0 if
+// curl ended by itself - the one number the stand-in controls; the detection of the data is inside it), [3] tail = from
+// there to curl gone. A test judges these, never the wall time of a call (a loaded PC takes seconds to start a process;
+// that is the PC's, not the stand-in's).
+// === TUNABLES ===
+// (the poll: Sim::HTTP_WATCH_POLL_MS, sim_platform.h - the test needs it)
+namespace {
+long long watchNowUs() {   // the steady clock, microseconds
+    static const long long hz = [] { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); return (long long)f.QuadPart; }();
+    LARGE_INTEGER c{}; QueryPerformanceCounter(&c);
+    return (long long)((c.QuadPart / hz) * 1000000LL + (c.QuadPart % hz) * 1000000LL / hz);
+}
+
+// What the reader thread and the waiting one share, under `cs`.
+struct WatchShared {
+    CRITICAL_SECTION cs;
+    HANDLE rd = nullptr;                 // curl's verbose output
+    HANDLE changed = nullptr;            // set by the reader after each look at the pipe (auto-reset)
+    std::string text;                    // the tail of curl's verbose output, enough to find a line cut between two reads
+    bool armed = false;                  // the request has been sent: the idle clock runs
+    bool markerSeen = false;             // ... because curl said so (not by the connect timeout)
+    bool stopped = false;                // the waiter has decided to end curl: no more news is taken
+    long long spokeAt = -1;              // curl's first word of this request (a redirect's next one), -1 = not yet: it may still wait for the PC to run it
+    long long lastData = 0;
+    long long firstSent = -1;            // the first "sent" line seen
+    WatchShared() { InitializeCriticalSection(&cs); }
+    ~WatchShared() { DeleteCriticalSection(&cs); }
+};
+
+// Everything curl says, taken the moment it is written (the stamp is the reader's own - a blocking ReadFile returns when
+// the line is there).
+DWORD WINAPI watchReadPipe(LPVOID param) {
+    WatchShared& s = *static_cast<WatchShared*>(param);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    char buf[4096];
+    DWORD got = 0;
+    while (ReadFile(s.rd, buf, sizeof(buf), &got, nullptr) && got > 0) {
+        const long long now = watchNowUs();
+        EnterCriticalSection(&s.cs);
+        if (!s.stopped) {
+            s.text.append(buf, got);
+            bool redirected = false;
+            if (s.text.find("Issue another request") != std::string::npos) {   // a redirect: the next request's clock starts when it is sent
+                s.armed = false;
+                s.spokeAt = -1;
+                redirected = true;
+                s.text.erase(0, s.text.find("Issue another request") + 21);
+            }
+            if (!redirected && s.spokeAt < 0) s.spokeAt = now;
+            if (s.text.find("completely sent off") != std::string::npos) {
+                s.armed = true; s.markerSeen = true; s.lastData = now;
+                if (s.firstSent < 0) s.firstSent = now;
+                s.text.erase(0, s.text.find("completely sent off") + 19);
+            } else if (s.armed) {
+                s.lastData = now;   // any other word of curl's is data
+            }
+            if (s.text.size() > 8192) s.text.erase(0, s.text.size() - 256);
+        }
+        LeaveCriticalSection(&s.cs);
+        SetEvent(s.changed);
+    }
+    return 0;
+}
+
+// The calling thread at the highest priority a normal process may have while it watches; whatever way the function is left.
+struct WatchPriority {
+    HANDLE thread = GetCurrentThread();
+    int before = GetThreadPriority(GetCurrentThread());
+    WatchPriority() { SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL); }
+    ~WatchPriority() { SetThreadPriority(thread, before); }
+};
+
+// A timer that fires within about a millisecond. Windows 10 (1803) has high-resolution ones; before that a plain timer
+// with the system tick raised to 1 ms for as long as the watcher lives.
+struct WatchTimer {
+    HANDLE h = nullptr;
+    UINT (WINAPI* endPeriod)(UINT) = nullptr;
+    WatchTimer() {
+        h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, SYNCHRONIZE | TIMER_MODIFY_STATE);
+        if (h) return;
+        h = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        if (HMODULE mm = LoadLibraryA("winmm.dll")) {
+            auto begin = reinterpret_cast<UINT (WINAPI*)(UINT)>(reinterpret_cast<void*>(GetProcAddress(mm, "timeBeginPeriod")));
+            auto end = reinterpret_cast<UINT (WINAPI*)(UINT)>(reinterpret_cast<void*>(GetProcAddress(mm, "timeEndPeriod")));
+            if (begin && end && begin(1) == 0) endPeriod = end;
+        }
+    }
+    ~WatchTimer() { if (endPeriod) endPeriod(1); if (h) CloseHandle(h); }
+    void setIn(long long us) {   // once, `us` from now
+        LARGE_INTEGER due; due.QuadPart = -(us < 1 ? 1 : us) * 10;   // 100 ns units, negative = relative
+        SetWaitableTimer(h, &due, 0, nullptr, nullptr, FALSE);
+    }
+};
+}  // namespace
+
+int simRunWatched(const std::string& cmd, const std::vector<std::string>& progressFiles, int connectMs, int idleMs,
+                  bool& idleKill, bool& markerSeen, long long times[4]) {
+    idleKill = false;
+    markerSeen = false;
+    for (int i = 0; i < 4; i++) times[i] = 0;
+    const long long callAt = watchNowUs();
+    SECURITY_ATTRIBUTES sa{}; sa.nLength = sizeof(sa); sa.bInheritHandle = TRUE;
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    SIZE_T attrSize = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &attrSize);
+    std::vector<char> attrBuf(attrSize);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attrBuf.data());
+    HANDLE inherit[2] = { wr, nul };
+    bool ready = nul != INVALID_HANDLE_VALUE && InitializeProcThreadAttributeList(attrs, 1, 0, &attrSize) &&
+                 UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof(inherit), nullptr, nullptr);
+    STARTUPINFOEXA si{}; si.StartupInfo.cb = sizeof(si);
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = nul; si.StartupInfo.hStdOutput = nul; si.StartupInfo.hStdError = wr;
+    si.lpAttributeList = attrs;
+    PROCESS_INFORMATION pi{};
+    std::vector<char> line(cmd.begin(), cmd.end()); line.push_back(0);
+    BOOL started = ready && CreateProcessA(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                           nullptr, nullptr, &si.StartupInfo, &pi);
+    if (ready) DeleteProcThreadAttributeList(attrs);
+    CloseHandle(wr);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!started) { CloseHandle(rd); return -1; }
+
+    WatchPriority critical;   // until the function is left, however
+    WatchTimer timer;
+    WatchShared sh;
+    sh.rd = rd;
+    sh.changed = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    sh.lastData = watchNowUs();
+    HANDLE reader = CreateThread(nullptr, 0, watchReadPipe, &sh, 0, nullptr);
+    if (!reader || !sh.changed) {   // no watcher, no curl
+        TerminateProcess(pi.hProcess, 28);
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        if (reader) { WaitForSingleObject(reader, INFINITE); CloseHandle(reader); }
+        if (sh.changed) CloseHandle(sh.changed);
+        CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+        return -1;
+    }
+
+    // The files curl writes: handles kept open once the file exists (sharing everything, asking for no access), the size
+    // by the handle (a directory entry's lags).
+    std::vector<HANDLE> files(progressFiles.size(), INVALID_HANDLE_VALUE);
+    std::vector<long long> sizes(progressFiles.size(), -1);
+    auto sizeOf = [&](size_t i) -> long long {
+        if (files[i] == INVALID_HANDLE_VALUE)
+            files[i] = CreateFileW(simWide(progressFiles[i]).c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (files[i] == INVALID_HANDLE_VALUE) return -1;
+        LARGE_INTEGER n{};
+        return GetFileSizeEx(files[i], &n) ? (long long)n.QuadPart : -1;
+    };
+    const long long idleUs = (long long)idleMs * 1000, connectUs = (long long)connectMs * 1000;
+    const long long pollUs = (long long)Sim::HTTP_WATCH_POLL_MS * 1000;
+    long long killedAt = -1;   // the moment the watcher ended curl
+    for (;;) {
+        bool data = false;
+        for (size_t i = 0; i < files.size(); i++) {
+            const long long n = sizeOf(i);
+            if (n != sizes[i]) { sizes[i] = n; if (n > 0) data = true; }
+        }
+        long long wakeIn;
+        EnterCriticalSection(&sh.cs);
+        const long long now = watchNowUs();
+        if (sh.armed && data) sh.lastData = now;
+        // the wording changed, or a redirect's request never said so: curl has been talking for the connect timeout and not said "sent"
+        if (!sh.armed && sh.spokeAt >= 0 && now - sh.spokeAt >= connectUs) { sh.armed = true; sh.lastData = now; }
+        const bool ended = WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0;
+        if (ended) { LeaveCriticalSection(&sh.cs); break; }
+        if (sh.armed && now - sh.lastData >= idleUs) {
+            killedAt = watchNowUs();
+            sh.stopped = true;
+            SetPriorityClass(pi.hProcess, HIGH_PRIORITY_CLASS);   // curl's threads must run to leave: below normal on a busy PC that took up to 6 s (measured)
+            TerminateProcess(pi.hProcess, 28);
+            idleKill = true;
+            LeaveCriticalSection(&sh.cs);
+            break;
+        }
+        // until curl speaks there is no deadline (curl's own connect timeout ends it - once the PC runs it)
+        const long long deadline = sh.armed ? sh.lastData + idleUs : sh.spokeAt >= 0 ? sh.spokeAt + connectUs : now + pollUs;
+        wakeIn = deadline - now < pollUs ? deadline - now : pollUs;
+        LeaveCriticalSection(&sh.cs);
+        HANDLE waits[3] = { pi.hProcess, sh.changed, timer.h };
+        if (timer.h) {
+            timer.setIn(wakeIn);
+            WaitForMultipleObjects(3, waits, FALSE, INFINITE);
+        } else {
+            WaitForMultipleObjects(2, waits, FALSE, (DWORD)((wakeIn + 999) / 1000));
+        }
+    }
+    WaitForSingleObject(pi.hProcess, INFINITE);   // a killed one: until it is gone
+    if (WaitForSingleObject(reader, 5000) != WAIT_OBJECT_0) {   // the pipe closes with curl; this only if something else held it
+        CancelSynchronousIo(reader);
+        WaitForSingleObject(reader, INFINITE);
+    }
+    const long long endAt = watchNowUs();
+    markerSeen = sh.markerSeen;
+    if (sh.firstSent < 0) { times[0] = endAt - callAt; }   // no "sent" line: all of it is startup
+    else {
+        times[0] = sh.firstSent - callAt;
+        times[1] = sh.lastData - sh.firstSent;
+        times[2] = killedAt >= 0 ? killedAt - sh.lastData : 0;
+        times[3] = endAt - (killedAt >= 0 ? killedAt : sh.lastData);
+    }
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    for (HANDLE f : files) if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    CloseHandle(reader); CloseHandle(sh.changed);
+    CloseHandle(pi.hProcess); CloseHandle(pi.hThread); CloseHandle(rd);
+    return idleKill ? 28 : (int)code;
 }
 
 typedef DWORD (WINAPI *RmStartSession_t)(DWORD*, DWORD, WCHAR*);

@@ -15,6 +15,7 @@
 #include "JewishDateEngine.h"
 #include "FileTools.h"
 #include "DiagnosticLog.h"
+#include "HealthRecord.h"
 #include "Display.h"
 #include "LogLevel.h"
 #include "ImageLibrary.h"
@@ -177,6 +178,7 @@ void Storage::factoryReset(const AppConfig* keepWifiFrom, bool keepWaitingUpdate
     EventsLock::SaveTurn turn;
     EventsLock::closeForReset();
     DiagnosticLog::discardPending();   // lines waiting for the log file go with it
+    HealthRecord::discardAll();        // ... and the health record's: its files go with the folder, nothing more is written until the restart
     std::vector<String> files, dirs;
     listAll("/", files, dirs);
     int removed = 0, notRemoved = 0;
@@ -777,6 +779,10 @@ std::vector<Storage::TextNote> Storage::configTextProblems(JsonObjectConst doc, 
     if (doc.isNull()) return out;
     Checker c{mode, out};
     if (doc["projectName"].is<const char*>()) {   // kept as letters and digits only
+        // Typed or imported with none at all (Hebrew only, signs only, empty): refused - the name would become the
+        // default one, and "Saved" would be said for a name that was not saved as typed (2026-12-20)
+        if (mode != TextMode::OnClock && StringTools::normalize(doc["projectName"].as<const char*>(), "").isEmpty())
+            out.push_back({"projectName", Texts::fill(Texts::answerClockNameNeedsEnglishLetterOrDigit, Texts::answerLabelClockName)});
         String n = StringTools::normalize(doc["projectName"].as<const char*>(), PROJECT_NAME_DEFAULT);
         c.text("projectName", Texts::answerLabelClockName, n.c_str(), PROJECT_NAME_MAX_CHARS, sizeof(AppConfig::projectName), Kind::Letters,
                HINT_WIFI, cur ? cur->projectName : nullptr);
@@ -1277,16 +1283,9 @@ static bool writeClosingSettings(const std::function<bool()>& write) {
     return true;
 }
 
-static bool saveConfigInTurn(const AppConfig& live, String* why, bool keepTrying) {
-    WritesUnderWay::Writing writing;   // the waiting marks are cleared here, before the file is written
-    int64_t soon = s_saveSoonSinceMs.exchange(0);   // this save covers a waiting one
-    int64_t retry = s_cfgRetryAtMs.exchange(0);     // and a retry (set again if this one fails too)
-    // From one copy, taken under the lock (SettingsLock.h): the file is measured and written from the same,
-    // unchanging settings - one whole state, never half of a change the web task makes meanwhile.
-    std::unique_ptr<AppConfig> copy = SettingsLock::copy(live);
-    const AppConfig& cfg = *copy;
-    JsonDocument doc;
-
+// The settings file's content, key by key. One place: the save writes it, and a restore asks what kind of value each
+// key holds (configKindProblems()) - a second list of the keys would drift (2026-12-20).
+static void configToDoc(const AppConfig& cfg, JsonDocument& doc) {
     // Saved under "wifiPassword" (2, 3), but always in its encrypted form - the
     // plaintext only ever exists in RAM (see Storage.h, WI-FI PASSWORD SECURITY).
     for (int i = 0; i < WIFI_NETWORKS; i++) {
@@ -1381,6 +1380,17 @@ static bool saveConfigInTurn(const AppConfig& live, String* why, bool keepTrying
     doc["logLevel"] = cfg.logLevel;
     doc["logLevelUntil"] = cfg.logLevelUntil;
     if (cfg.apPassword[0]) doc["apPassword"] = cfg.apPassword;
+}
+
+static bool saveConfigInTurn(const AppConfig& live, String* why, bool keepTrying) {
+    WritesUnderWay::Writing writing;   // the waiting marks are cleared here, before the file is written
+    int64_t soon = s_saveSoonSinceMs.exchange(0);   // this save covers a waiting one
+    int64_t retry = s_cfgRetryAtMs.exchange(0);     // and a retry (set again if this one fails too)
+    // From one copy, taken under the lock (SettingsLock.h): the file is measured and written from the same,
+    // unchanging settings - one whole state, never half of a change the web task makes meanwhile.
+    std::unique_ptr<AppConfig> copy = SettingsLock::copy(live);
+    JsonDocument doc;
+    configToDoc(*copy, doc);
 
     String failed;
     bool ok = FileTools::writeJsonAtomic(FS_CONFIG_PATH, doc, &failed);
@@ -1629,6 +1639,49 @@ bool Storage::exportBackup(String& out, String& why) {
     return true;
 }
 
+// What kind of value a settings key holds: the clock's own file says it (configToDoc() of the defaults). A restored
+// file with another kind in a key (a word where a number goes) was taken with that setting's default and not a
+// word said (2026-12-20): refused instead, the key named. Only plain values are compared - a list or a group
+// has older forms a restore still takes (the time servers' single name).
+namespace {
+enum class ValueKind : uint8_t { Number, TrueOrFalse, Text, List, Group, Nothing };
+ValueKind kindOf(JsonVariantConst v) {
+    if (v.is<bool>()) return ValueKind::TrueOrFalse;
+    if (v.is<const char*>()) return ValueKind::Text;
+    if (v.is<JsonArrayConst>()) return ValueKind::List;
+    if (v.is<JsonObjectConst>()) return ValueKind::Group;
+    if (v.isNull()) return ValueKind::Nothing;
+    return ValueKind::Number;
+}
+const char* kindWords(ValueKind k) {
+    switch (k) {
+        case ValueKind::Number:      return Texts::answerValueKindNumber;
+        case ValueKind::TrueOrFalse: return Texts::answerValueKindTrueOrFalse;
+        case ValueKind::Text:        return Texts::answerValueKindText;
+        case ValueKind::List:        return Texts::answerValueKindList;
+        case ValueKind::Group:       return Texts::answerValueKindGroup;
+        default:                     return Texts::answerValueKindNothing;
+    }
+}
+}  // namespace
+
+String Storage::configKindProblems(JsonObjectConst config) {
+    if (config.isNull()) return "";
+    std::unique_ptr<AppConfig> defaults(new AppConfig());
+    applyDefaults(*defaults);
+    JsonDocument reference;
+    configToDoc(*defaults, reference);
+    String out;
+    for (JsonPairConst kv : config) {
+        JsonVariantConst want = reference[kv.key().c_str()];
+        if (want.isNull()) continue;   // not a setting this clock knows (or one it leaves out while empty)
+        ValueKind w = kindOf(want), got = kindOf(kv.value());
+        if (w == got || w == ValueKind::List || w == ValueKind::Group) continue;
+        out += (out.length() ? "\n" : "") + Texts::fill(Texts::answerSettingWrongKindOfValue, kv.key().c_str(), kindWords(w), kindWords(got));
+    }
+    return out;
+}
+
 bool Storage::importBackup(const String& json, String& why) {
     // We parse just enough to extract the two sub-sections
     JsonDocument doc;
@@ -1654,6 +1707,13 @@ bool Storage::importBackup(const String& json, String& why) {
     std::vector<TextNote> bad = configTextProblems(doc["config"].as<JsonObjectConst>(), nullptr, TextMode::Restore);
     if (!bad.empty()) {
         why = Texts::fill(Texts::answerRestoreRefusedTooLong, joinTexts(bad));
+        return false;
+    }
+    // ... and every value of the kind its setting is (a word where a number goes was taken as the default, unsaid)
+    String wrongKind = configKindProblems(doc["config"].as<JsonObjectConst>());
+    if (wrongKind.length()) {
+        why = Texts::fill(Texts::answerRestoreRefusedWrongKindOfValue, wrongKind);
+        LOG_AT(LogLevel::WARN, "Storage", Texts::logRestoreRefusedWithReason, why.c_str());
         return false;
     }
     why = "";

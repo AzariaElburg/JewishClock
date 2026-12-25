@@ -17,8 +17,9 @@
 // service, so "the internet is down" and "only names are down" are told apart. A network that answers no ping
 // while the web check (CONNECTIVITY_CHECK_URL, by name) works: ping is blocked there - the web check from then on,
 // ping tried again daily and on the next network. With the internet there, the names are checked too: the
-// network's own name service asked for NAME_CHECK_NAMES (an answer from lwIP's memory is not an answer - the
-// next name; all from memory: not decided). Names failing with the internet there = the name service is down,
+// clock's name servers asked for NAME_CHECK_NAMES - the network's own, then the backups (Config.h
+// BACKUP_NAME_SERVERS, 2026-12-18; lwIP moves on by itself) - an answer from lwIP's memory is not an answer (the
+// next name; all from memory: not decided). Names failing with the internet there = no name service answers,
 // nobody else to blame (NTPManager, the calendar's cause line).
 // ─────────────────────────────────────────────────────────────────────────────
 #include <stdint.h>
@@ -26,15 +27,30 @@
 
 namespace NetHealth {
 
+// Who asks for an internet check (2026-12-19, the user: "mark the requests so we know which one"): carried to the
+// log line the check writes when it runs (logInternetCheckStartedAfter) - log only, it changes nothing about when or
+// how the clock checks. Several asking before the check runs: the first is named, "and N more" says the rest.
+enum class Asker : uint8_t {
+    TIME_SERVER,         // a time server was silent
+    TIME_SERVER_NAME,    // a time server's name had no address
+    CALENDAR_DOWNLOAD,   // the calendar's download (Hebcal) got no answer
+    PLACE_LOOKUP,        // a place lookup or city search got no answer
+    UPDATE_FEED,         // the update feed got no answer
+    UPDATE_DOWNLOAD,     // the update package's download got no answer
+    MAIL_SERVICE,        // the update emails' service got no answer
+    EARLIER_CHECK,       // the earlier check found no internet (or no names): watched until it answers
+    COUNT
+};
+
 void    heard();                       // a server answered us (any task)
 // Every request's end, with its HTTPClient code (2026-12-06, the router outage: downloads failed for 8
 // minutes and nothing asked whether the internet was there - only a silent time server did, every 6 h):
-// an answer (> 0) = heard(); none at all = the internet checked (at most every PROBE_MIN_GAP_MS).
-void    requestEnded(int httpCode);
+// an answer (> 0) = heard(); none at all = the internet checked (at most every PROBE_MIN_GAP_MS), `asker` = that request.
+void    requestEnded(int httpCode, Asker asker);
 bool    heardSince(int64_t uptimeMs);  // something answered at or after that moment
 bool    checkedDownSince(int64_t uptimeMs);   // a check finished after that moment and found no internet
-void    checkNow();                    // a check as soon as the download task can (a time server silent)
-void    probeWanted();                 // the internet gone: check again - at most every PROBE_MIN_GAP_MS
+void    checkNow(Asker asker);         // a check as soon as the download task can (a time server silent)
+void    probeWanted(Asker asker);      // the internet gone: check again - at most every PROBE_MIN_GAP_MS
 void    probeInTask();                 // the download task (Calendar.cpp): the check, if wanted
 bool    down();                        // the last check found no internet (until something answers)
 int64_t downForMs();                   // since when the checks find no internet (0: it is there)

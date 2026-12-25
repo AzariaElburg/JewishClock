@@ -464,6 +464,13 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
 .cf-what canvas{background:var(--media-bg);image-rendering:pixelated;max-height:96px;max-width:200px}
 .cf-what .cf-icon{font-size:40px;line-height:1}
 .cf-what b{font-size:13.5px}
+/* a list of whole sentences (askBox's `list`, the problem's reasons): one under the other, scrolling inside the box
+   so the title and the buttons stay in view; a long word breaks rather than widening the box */
+.cf-list{display:flex;flex-direction:column;gap:8px;max-height:min(50vh,24em);overflow-y:auto;overscroll-behavior:contain}
+.cf-list > div{flex:none;padding:8px;border:1px solid var(--rule);border-radius:6px;overflow-wrap:anywhere}
+/* a button that reads as a link inside a line of text (the problem line's "N different reasons") */
+.linkbtn{display:inline-block;background:none;border:0;padding:4px 0;margin:0;font:inherit;color:var(--accent);text-decoration:underline;cursor:pointer}
+.linkbtn:focus-visible{outline:2px solid var(--accent);outline-offset:2px;border-radius:2px}
 .modal-content .trim input.trim-time{width:70px;font-family:var(--mono);font-size:11.5px;padding:2px 4px}
 .trim-msg{margin-top:8px;padding:6px 8px;border-radius:4px;font-size:11.5px;color:var(--danger);background:color-mix(in srgb,var(--danger) 8%,transparent)}
 
@@ -536,6 +543,9 @@ body.restore-mode #topbar, body.restore-mode #shell{display:none}
   .cal-search-wrap{max-width:none;justify-self:stretch}
   .cal-monthnav{justify-self:center}
   .cal-toolbar-right{justify-self:center}
+  /* A day's chips share the row: a long name shrinks (with its ellipsis) instead of pushing the next one out of
+     sight (2026-12-20: a 127-byte name hid a second event on the same day) */
+  .pill{flex-shrink:1;min-width:0}
 }
 </style>
 </head>
@@ -2201,7 +2211,7 @@ function utf8Fit(s, max) {
   return out;
 }
 // How a text limit is said, everywhere (typing, Excel import, kept texts).
-const TEXT_LIMIT_LABEL = { name: 'Event name', projectName: 'Clock name', wifiSSID: 'Network name', wifiPassword: 'Wi-Fi password', separator: 'Separator' };
+const TEXT_LIMIT_LABEL = { name: 'Event name', projectName: 'Clock name', wifiSSID: 'Network name', wifiPassword: 'Wi-Fi password', separator: 'Separator', placeSearch: 'City' };
 function textLimitText(key) {
   if (!LIMITS) return '';
   const max = LIMITS.textBytes[key];
@@ -2243,29 +2253,39 @@ function setHtmlIfChanged(id, html) { const e = el(id); if (e.dataset.html !== h
 let shownProblems = {};   // which -> the record this page shows (its "OK, seen" names that one)
 const whenText = t => t || pt('problemTimeNotKnown');
 function problemWhen(p) {
-  let s = p.count > 1 ? pt('problemTimesMany', p.count, whenText(p.first), whenText(p.last)) : pt('problemTimeOnce', whenText(p.last));
-  if (p.reasons && p.reasons.length > 1) s += ' - ' + pt('problemReasonsCount', p.reasons.length);
-  return s;
+  return p.count > 1 ? pt('problemTimesMany', p.count, whenText(p.first), whenText(p.last)) : pt('problemTimeOnce', whenText(p.last));
 }
+// "N different reasons" is a link to the same list "OK, seen" shows first (2026-12-22, the user: the reasons were
+// reachable only by pressing "OK, seen")
 function problemLine(p) {
   if (!p) return '';
-  let h = '<div data-when style="margin-top:4px;color:var(--muted)">' + htmlEsc(problemWhen(p)) + '</div>';
+  const several = p.reasons && p.reasons.length > 1;
+  let h = '<div data-when style="margin-top:4px;color:var(--muted)">' + htmlEsc(problemWhen(p)) +
+    (several ? ' - <button type="button" class="linkbtn" data-reasons-link onclick="problemReasons(\'' + p.which + '\')">' + htmlEsc(pt('problemReasonsCount', p.reasons.length)) + '</button>' : '') + '</div>';
   if (p.putRight && !p.seen) h += '<div data-put-right style="margin-top:4px;color:var(--muted)">' + htmlEsc(pt('problemPutRight', whenText(p.fixed))) + '</div>';
   return h + '<div style="margin-top:6px">' + (p.seen
     ? '<span style="color:var(--muted)">' + htmlEsc(pt('problemSeenNote')) + '</span>'
     : '<button class="mbtn mbtn-ghost" id="seen-' + p.which + '" data-tag="' + (Number(p.tag) || 0) + '" onclick="problemSeen(\'' + p.which + '\')">OK, seen</button>') + '</div>';
 }
+// The reasons, one row each (their text, how many times, when last): the one list for the link and for "OK, seen".
+function reasonRows(p) {
+  return p.reasons.map(r => {
+    const d = document.createElement('div');
+    d.dataset.reason = '';
+    d.textContent = r.count > 1 ? pt('problemReasonMany', r.text, r.count, whenText(r.last)) : pt('problemReasonOnce', r.text, whenText(r.last));
+    return d;
+  });
+}
+async function problemReasons(which) {   // only looking: Close leaves the problem as it was
+  const p = shownProblems[which];
+  if (!p || !p.reasons || p.reasons.length < 2) return;
+  await askBox(pt('problemReasonsTitle', p.count), reasonRows(p), [], { list: true, cancel: 'Close' });
+}
 async function problemSeen(which) {
   const p = shownProblems[which];   // as shown now: a later refresh doesn't change what this click covers
   if (!p) return;
   if (p.reasons && p.reasons.length > 1) {
-    const lines = p.reasons.map(r => {
-      const d = document.createElement('div');
-      d.dataset.reason = '';
-      d.textContent = r.count > 1 ? pt('problemReasonMany', r.text, r.count, whenText(r.last)) : pt('problemReasonOnce', r.text, whenText(r.last));
-      return d;
-    });
-    if (!await askBox(pt('problemReasonsTitle', p.count), lines, [{ label: pt('problemSeenAll'), value: true, cls: 'mbtn-primary' }])) return;
+    if (!await askBox(pt('problemReasonsTitle', p.count), reasonRows(p), [{ label: pt('problemSeenAll'), value: true, cls: 'mbtn-primary' }], { list: true })) return;
   }
   const reply = await apiSend('/api/problems/seen', { which, tag: p.tag });
   if (!reply.ok) toast(reply.text);   // refused: the clock's reason - and the problems shown as they are now
@@ -2814,7 +2834,7 @@ async function followRestartNow(path, onAway, before) {
           '</span></span>' +
       '</span></div>' +
       '<div class="place-edit hidden" id="place-edit-' + n + '">' +
-        '<span class="sl-row"><input type="text" class="txtfield" id="place-q-' + n + '" placeholder="City" onkeydown="if (event.key === \'Enter\') searchPlace(' + n + ')">' +
+        '<span class="sl-row"><input type="text" class="txtfield" id="place-q-' + n + '" placeholder="City" data-limit-bytes="placeSearch" onkeydown="if (event.key === \'Enter\') searchPlace(' + n + ')">' +
         '<button class="mbtn mbtn-ghost mbtn-sm" onclick="searchPlace(' + n + ')">Search</button>' +
         '<button class="mbtn mbtn-ghost mbtn-sm hidden" id="place-detect-' + n + '" onclick="detectPlace(' + n + ')" title="Look it up from the internet connection">Detect</button></span>' +
         '<div class="place-results" id="place-results-' + n + '"></div>' +
@@ -3370,16 +3390,18 @@ function reportEventWarnings(warnings, prefix) {
 
 // A short question with its own buttons ([{ label, value, cls }]; Cancel is
 // added) and, if given, what it's about (nodes, e.g. a picture). Resolves to
-// the chosen button's value; Cancel = null.
-function askBox(title, what, buttons) {
+// the chosen button's value; Cancel = null. opts.list: `what` are rows of text, one under the other, scrolling
+// when there are many (the picture-and-text row is for a picture); opts.cancel: the last button's label.
+function askBox(title, what, buttons, opts) {
+  opts = opts || {};
   return new Promise(done => {
     el('cf-title').textContent = title;
     const body = el('cf-body');
     body.replaceChildren();
-    if (what && what.length) { const box = document.createElement('div'); box.className = 'cf-what'; box.append(...what); body.append(box); }
+    if (what && what.length) { const box = document.createElement('div'); box.className = opts.list ? 'cf-list' : 'cf-what'; box.append(...what); body.append(box); }
     body.classList.toggle('hidden', !(what && what.length));
     const answer = v => { el('modal-confirm').classList.remove('open'); done(v); };
-    el('cf-buttons').replaceChildren(...[...buttons, { label: 'Cancel', value: null }].map(b => {
+    el('cf-buttons').replaceChildren(...[...buttons, { label: opts.cancel || 'Cancel', value: null }].map(b => {
       const e = document.createElement('button');
       e.className = 'mbtn ' + (b.cls || 'mbtn-ghost'); e.textContent = b.label; e.onclick = () => answer(b.value);
       if (b.mark) e.dataset.choice = b.mark;   // what the button is, for tests (never its place or words)
@@ -4666,7 +4688,7 @@ const RECORD_REQUESTS = {
   "gets": ["/", "/update.html", "/sortable.min.js", "/licenses.txt", "/start.html", "/manual.html", "/whats_new.html", "/restore",
            "/update-safe", "/api/status", "/api/config", "/api/calendar", "/api/preview", "/api/events/list",
            "/api/events/excel-template", "/api/images/list", "/api/builtin/list", "/api/wifi/networks",
-           "/api/backup", "/api/debug/diagnostic-log", "/api/debug/flash", "/api/debug/screenshot",
+           "/api/backup", "/api/debug/diagnostic-log", "/api/debug/health", "/api/debug/flash", "/api/debug/screenshot",
            "/api/location/search-result",
            "/api/events", "/api/events/blahblah", "/no/such/page", "/api/images/get?id=nosuchid",
            "/api/builtin/get?which=custom&name=nosuch"],
@@ -5031,7 +5053,13 @@ function zipBlob(files) {
   e.setUint32(12, cdSize, true); e.setUint32(16, offset, true);
   return new Blob([...parts, ...central, new Uint8Array(e.buffer)], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
 }
-const xmlDoc = bytes => new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'application/xml');
+// A part cut off in the middle gives the browser's partial tree plus a "parsererror" element: never read as if whole
+// (a settings sheet half read would reset the other half's settings to their defaults - 2026-12-20).
+const xmlDoc = bytes => {
+  const doc = new DOMParser().parseFromString(new TextDecoder().decode(bytes), 'application/xml');
+  if (doc.getElementsByTagName('parsererror').length) throw new Error('it is not a whole Excel (.xlsx) file - cut off or damaged');
+  return doc;
+};
 const xmlEsc = v => String(v ?? '').replace(/[<>&"']/g, ch => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;', "'": '&apos;' }[ch]));
 const htmlEsc = xmlEsc;
 // The clock's plain-text answers may have several lines (every problem at once).
@@ -5610,9 +5638,10 @@ async function handleDataUpload(e) {
   const madeBy = readMadeBy(files), tooNew = await madeByProblem(madeBy);
   if (tooNew) { notChanged('"' + htmlEsc(f.name) + '": ' + htmlEsc(tooNew) + '.'); return; }
 
-  const ev = checkExcelRows(readSheetRows(files, 'Events'));
+  let ev, st;
+  try { ev = checkExcelRows(readSheetRows(files, 'Events')); st = hasSheet(files, 'Settings') ? readSettingsSheet(files) : null; }
+  catch (err) { notChanged(pt('notExported', htmlEsc(f.name), htmlEsc(err.message))); return; }   // a sheet cut off inside the file
   if (!ev.problems.length) ev.problems.push(...await clockEventProblems(ev));
-  const st = hasSheet(files, 'Settings') ? readSettingsSheet(files) : null;
   const hasEvents = ev.events.length > 0 || ev.problems.length > 0;
   const eventsOk = ev.events.length > 0 && !ev.problems.length;
   // Any of the up to three Wi-Fi networks will do.
@@ -5740,9 +5769,10 @@ async function restoreFromBackup(file) {
   catch (e) { say('"' + file.name + '" is not a backup from this clock.'); return; }
   const madeBy = readMadeBy(files), tooNew = await madeByProblem(madeBy);
   if (tooNew) { say('"' + file.name + '": ' + tooNew + '. ' + pt('nothingChanged')); return; }
-  const ev = checkExcelRows(readSheetRows(files, 'Events'));
+  let ev, st;
+  try { ev = checkExcelRows(readSheetRows(files, 'Events')); st = hasSheet(files, 'Settings') ? readSettingsSheet(files) : null; }
+  catch (e) { say('"' + file.name + '" is not a backup from this clock.'); return; }   // a sheet cut off inside the file
   if (!ev.problems.length) ev.problems.push(...await clockEventProblems(ev));
-  const st = hasSheet(files, 'Settings') ? readSettingsSheet(files) : null;
   if (!st || st.problems.length) { say('This file has no usable settings - export with "Both".'); return; }
   if (ev.problems.length) { say('Damaged event rows:\n' + ev.problems.join('\n')); return; }
   if (st.config.projectName) {

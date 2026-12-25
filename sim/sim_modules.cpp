@@ -18,6 +18,7 @@
 #include "NTPLock.h"
 #include "DebugTime.h"
 #include "sim_platform.h"
+#include "sim_disk_call.h"
 
 // The ESP32's memory and restart (stubs/Arduino.h): fixed numbers here; the
 // full simulator (sim_clock_main.cpp) has the clock's own.
@@ -39,8 +40,10 @@ std::atomic<bool> g_timeSyncedThisBoot{false};
 // ── NTP: like the clock, no time until the first sync (Sim::ntpSyncMs after
 //    "power on"); from then on Sim::setUtc() + elapsed ────────────────────────
 static time_t g_utcAtZero = 0;          // UTC when simulated millis() was 0
-void Sim::setUtc(time_t utc) { g_utcAtZero = utc - (time_t)(millis() / 1000); }
-time_t Sim::utcNow() { return g_utcAtZero + (time_t)(millis() / 1000); }
+// 64-bit seconds (2026-12-21): millis() wraps at 49.7 days and took the simulated date back to the start in a
+// 2600-hour run (sim/test_health_record.py's cap case) - the real clock's time does not wrap.
+void Sim::setUtc(time_t utc) { g_utcAtZero = utc - (time_t)(Sim::uptimeMs() / 1000); }
+time_t Sim::utcNow() { return g_utcAtZero + (time_t)(Sim::uptimeMs() / 1000); }
 
 time_t sim_time(time_t* out) {
     time_t t = millis() >= Sim::ntpSyncMs ? Sim::utcNow() : (time_t)(millis() / 1000);
@@ -146,6 +149,7 @@ void DiagnosticLog::vrecord(const char* category, const char* fmt, va_list ap) {
     if (Sim::quiet) return;
     char buf[512];
     vsnprintf(buf, sizeof(buf), fmt, ap);
+    SimDiskCall disk("console write");   // stderr = the clock's run.log (sim_disk_call.h)
     fprintf(stderr, "[DiagnosticLog] [%s] %s\n", category, buf);
 }
 void DiagnosticLog::record(const char* category, const char* fmt, ...) {
@@ -220,3 +224,4 @@ NetProbe::Asked NetProbe::askName(const char*, int64_t, int& err, int64_t& tookM
     tookMs = 0;
     return simInternet() ? Asked::ADDRESS : Asked::NONE;
 }
+void NetProbe::addBackupNameServers() {}   // no name servers here: every name answers while the internet is there

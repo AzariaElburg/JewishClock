@@ -4,6 +4,7 @@
 // only); lost only when that folder goes (a full erase). Strings only - all the firmware stores there.
 #pragma once
 #include <Arduino.h>
+#include "sim_disk_call.h"
 #include <fstream>
 #include <map>
 #include <string>
@@ -59,6 +60,7 @@ private:
         return o;
     }
     bool save() {
+        SimDiskCall disk("write preferences", path_.c_str());   // the PC's disk (sim_disk_call.h)
         std::ofstream f(path_, std::ios::binary | std::ios::trunc);
         for (auto& p : kv_) f << p.first << '=' << escape(p.second) << '\n';
         return (bool)f;

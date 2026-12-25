@@ -155,7 +155,7 @@ def main():
                         "--paths", str(ROOT / "sim"), "--hidden-import", "time_relay", "--hidden-import", "pc_time",
                         # the test stand-ins time_relay can start: never in the tool (usb_rescue asks for the time only)
                         "--exclude-module", "place_stand_in", "--exclude-module", "hebcal_stand_in",
-                        "--exclude-module", "name_stand_in",
+                        "--exclude-module", "name_stand_in", "--exclude-module", "feed_stand_in",
                         "--collect-data", "esptool", "--collect-submodules", "esptool", "--collect-all", "littlefs",
                         "--add-data", "%s;clocks" % stage,
                         str(ROOT / "utils" / "rescue" / "usb_rescue.py")], cwd=str(RESCUE.parent))

@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / "sim"))
 sys.path.insert(0, str(ROOT / "utils"))
 from nudged_build import tunable_names  # noqa: E402 - where each shared tunable is defined
 from local_dirs import SIM_VERSIONS  # noqa: E402
+from build import VERSION_FILE  # noqa: E402 - the name of the version file, the one place
 
 QUICK_DIR = Path("C:/pio3/jc_clean/quick")
 TREE = QUICK_DIR / "tree"          # a whole copy of the project (the firmware build's scripts read utils/, Data/, sim/)
@@ -119,8 +120,10 @@ def firmware_inputs(ver):
     build reads (code, libraries, build scripts, the project file) with its size and content hash."""
     import hashlib
     h = hashlib.sha256(ver.encode("utf-8"))
+    # (not src/Version.cpp: the build writes it from `ver`, which is in the hash - and every copy of the project over this
+    # tree puts the project's own file back, which made the firmware "changed" after each real-timer build, 2026-12-20)
     files = [TREE / "pioarduino.ini", TREE / "partitions_forClock.csv"] + sorted(p for sub in ("src", "include", "lib", "scripts")
-                                               for p in (TREE / sub).rglob("*") if p.is_file())
+                                               for p in (TREE / sub).rglob("*") if p.is_file() and p.name != VERSION_FILE)
     for p in files:
         if p.exists():
             h.update(str(p.relative_to(TREE)).encode("utf-8") + b"\0" + p.read_bytes() + b"\0")
@@ -162,9 +165,14 @@ def main():
         # (the screen simulator, which keeps the real timers - see below - and a full simulator, replaced next) and
         # from the quick copy (the full simulator), the same seed both times. Each script's tree is its own fixed one.
         out = VOUT
-        for where, build_dir in ((ROOT, VOUT), (TREE, VBUILD)):
-            for script, args in VARIANTS[VARIANT]:
-                r = subprocess.run([PY, str(where / "sim" / script)] + args, cwd=str(where), env=dict(env, JC_SIM_BUILD=str(build_dir)))
+        # Each chain builds only what is taken from it (2026-12-20: both used to build both programs, and the project's
+        # full simulator and the copy's screen simulator were thrown away - ~4 of ~9 minutes of the pass's start).
+        steps = VARIANTS[VARIANT]
+        for where, build_dir, only in ((ROOT, VOUT, "--no-clock"), (TREE, VBUILD, "--no-sim")):
+            for i, (script, args) in enumerate(steps):
+                last = i == len(steps) - 1   # the script that builds (the one before it only makes the tree)
+                r = subprocess.run([PY, str(where / "sim" / script)] + args + ([only] if last else []), cwd=str(where),
+                                   env=dict(env, JC_SIM_BUILD=str(build_dir)))
                 if r.returncode:
                     return r.returncode
         copy_program(VBUILD / "jcclock.exe", VOUT / "jcclock.exe")

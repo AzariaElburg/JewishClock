@@ -18,6 +18,8 @@
 //  - the CHILD is the simulated clock: setup(), then loop() for ever.
 // The control port (127.0.0.1, child) is for tests, not part of the clock:
 //   GET /state  POST /power-cut  POST /reset  POST /stop
+//   POST /hold-next-disk-call?ms=N  /hold-next-fs-call-elsewhere?ms=N  /hold-probe?ms=N  /panel-stuck?ms=N
+//     (faults for sim/test_watchdog_freeze.py: the PC holding a call / a hung step)
 //   GET|POST /world (sim_wifi.cpp)  POST /light?lux=N[&sensor=0|1]
 // =============================================================================
 
@@ -28,6 +30,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <Arduino.h>
+#include <LittleFS.h>
 #include <esp_task_wdt.h>
 #include <esp_system.h>
 #include <freertos/semphr.h>
@@ -56,6 +59,7 @@
 #include <Arduino_GFX_Library.h>   // the panel stand-in's last window (g_simPanelWindow)
 #include "OnScreenElement.h"
 #include "sim_clock.h"
+#include "sim_disk_call.h"
 
 namespace stdfs = std::filesystem;
 void setup();
@@ -162,16 +166,29 @@ esp_err_t esp_task_wdt_reset() { g_lastFeedMs = realMs(); return ESP_OK; }
 // So the time the PC held this program is not counted against loop() - found by the freeze itself, never by the hour
 // (the user, 2026-12-14: decide by the real marker). Until then two windows of the hour were excused, read from the
 // CLOCK's own time (sim_force.h's time()): a clock without the time (1 Jan 1970, 02:00 in Israel) was excused, and the
-// 23:11 restore point restarted two drill clocks. Two signs, each said in the log with how long it lasted:
-//  - writes held: a probe thread writes one byte to its own file as the flash stand-in writes (sim_fs.cpp: fopen,
-//    write, flush, close) every SIM_PROBE_EVERY_MS; one under way SIM_WRITE_HELD_MS or more = the PC holds writes;
+// 23:11 restore point restarted two drill clocks.
+// 2026-12-19, the user: "make sure it doesn't allow too much, so it keeps catching any real issue - only real known
+// freezes may be excused". Two flaws were found by the 02:00 snapshot of that night (ap_own_password): loop() stopped
+// printing at 02:00:11.7 while the probe's own tiny file was held only from 02:00:23 - the loop sat in a disk/console
+// call the probe's file did not show (too little excused: the clock was restarted); and "the probe sees a hold" excused
+// ANY stall meanwhile, so a real hang of loop() during a snapshot would have passed (too much). Now only these are
+// excused, each said in the log with how long it lasted:
+//  - the main loop is INSIDE a call to the PC's disk or console (sim_disk_call.h: every file call of the flash
+//    stand-in, the console's write - what loop() is in is marked by the call itself), that one call under way
+//    SIM_WRITE_HELD_MS or more (a chip's flash call never takes that long; the simulator's does only when the PC holds it);
+//  - the same through the flash stand-in's lock: loop() waits for it while ANOTHER task's disk call, holding it, has been
+//    under way SIM_WRITE_HELD_MS or more;
 //  - the program stopped: the watchdog's own sleep SIM_FROZEN_MS or more late.
-// Any other hang still restarts the clock after its full timeout (the time of a freeze is added to it, nothing more).
+// The probe (one byte written to its own file every SIM_PROBE_EVERY_MS, one under way SIM_WRITE_HELD_MS or more = the PC
+// holds writes) only SAYS so now, for the people reading the log - it excuses nothing. Any other hang, in or out of a
+// freeze, still restarts the clock after its full timeout (the time of a freeze is added to it, nothing more).
+// Evidence: every "not counted" line and every restart says what loop() was inside (kind and target, how long).
 static const long long SIM_WATCHDOG_STEP_MS = 500;
 static const long long SIM_FROZEN_MS = 3000;       // the watchdog's own sleep this much late: the program was stopped
 static const long long SIM_PROBE_EVERY_MS = 250;   // the probe's write, this often
-static const long long SIM_WRITE_HELD_MS = 1000;   // a one-byte write under way this long: held (it takes a few ms)
-static std::atomic<long long> g_probeWriteSince{0};   // the probe's write under way since (realMs()), 0 = none
+static const long long SIM_WRITE_HELD_MS = SIM_HELD_CALL_MS;   // a disk call under way this long: held (a one-byte write takes a few ms) - one value, sim_disk_call.h
+static std::atomic<long long> g_probeWriteSince{0};   // the probe's write under way since (realMs()), 0 = none (said only)
+static std::atomic<long long> g_touchFlashUntilMs{0};   // a test's fault (/touch-flash): loop() uses the flash every pass until then
 static std::string pcClockNow() {   // the PC's own time of day, for a reader matching a freeze to a failure
     SYSTEMTIME st;
     GetLocalTime(&st);   // Windows' clock - time() here is the simulated clock's (sim_force.h)
@@ -179,12 +196,19 @@ static std::string pcClockNow() {   // the PC's own time of day, for a reader ma
     snprintf(b, sizeof b, "%02u:%02u:%02u", st.wHour, st.wMinute, st.wSecond);
     return b;
 }
+// The clock's own big file as the freeze indicator (the user, 2026-12-19): any disk/console call of any thread that took
+// SIM_WRITE_HELD_MS or more, said right after it returns in the probe's line (readers: night_loop.py FREEZE_LINE reads
+// the front of it) with the call that was held. Evidence and recognition only - the watchdog's excuses are its own rule.
+static void reportHeldCall(long long ms, const char* what) {
+    fprintf(stderr, "[sim] the PC held disk writes for %lld ms (until %s, PC time) - the clock's %s\n", ms, pcClockNow().c_str(), what);
+}
 static void freezeProbeThread() {
     const std::string path = Sim::stateDir + "/freeze_probe.tmp";
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(SIM_PROBE_EVERY_MS));
         const long long t0 = realMs();
         g_probeWriteSince = t0;
+        if (long long hold = g_holdProbeMs.exchange(0)) std::this_thread::sleep_for(std::chrono::milliseconds(hold));   // a test's fault (/hold-probe)
         if (FILE* f = fopen(path.c_str(), "wb")) { fputc('.', f); fflush(f); fclose(f); }
         const long long took = realMs() - t0;
         g_probeWriteSince = 0;
@@ -192,9 +216,32 @@ static void freezeProbeThread() {
             fprintf(stderr, "[sim] the PC held disk writes for %lld ms (until %s, PC time)\n", took, pcClockNow().c_str());
     }
 }
+// What the main loop is inside right now (the marks of sim_disk_call.h): said in the log as evidence, and its two
+// "held" flags are the only markers (besides a stopped program) that excuse time.
+struct WhatLoopIsIn { bool callHeld = false, lockHeld = false; std::string text; };
+static std::string callText(const char* what, long long since, long long now) {
+    char w[112]; memcpy(w, what, sizeof w); w[sizeof w - 1] = 0;   // read from another thread: evidence, may be cut
+    return std::string(w) + ", under way " + std::to_string(now - since) + " ms";
+}
+static WhatLoopIsIn loopState(long long now) {
+    WhatLoopIsIn r;
+    const long long call = g_loopDiskCallSince, wait = g_loopWaitsForFsSince, fs = g_fsDiskCallSince;
+    if (call) {
+        r.text = "inside a disk/console call: " + callText(g_loopDiskCallWhat, call, now);
+        r.callHeld = now - call >= SIM_WRITE_HELD_MS;
+    } else if (wait) {
+        r.text = "waiting " + std::to_string(now - wait) + " ms for the flash lock, " +
+                 (fs ? "its holder inside a disk call: " + callText(g_fsDiskCallWhat, fs, now) : std::string("its holder in no disk call"));
+        r.lockHeld = fs && now - fs >= SIM_WRITE_HELD_MS;
+    } else {
+        r.text = "not inside any disk or console call";
+    }
+    return r;
+}
 static void watchdogThread() {
     long long lastWake = realMs(), feedSeen = 0, excused = 0;   // excused: ms of the PC's freezes since the last feed
     bool said = false;   // this stall's "not counted" said once
+    std::string why = "-";   // the last marker that excused a step of this stall
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(SIM_WATCHDOG_STEP_MS));
         const long long now = realMs(), step = now - lastWake, late = step - SIM_WATCHDOG_STEP_MS;
@@ -202,20 +249,27 @@ static void watchdogThread() {
         if (late >= SIM_FROZEN_MS)
             fprintf(stderr, "[sim] the PC froze this program for %lld ms (until %s, PC time)\n", late, pcClockNow().c_str());
         const long long feed = g_lastFeedMs;
-        if (feed != feedSeen) { feedSeen = feed; excused = 0; said = false; }
-        const long long writing = g_probeWriteSince;
-        if (late >= SIM_FROZEN_MS || (writing && now - writing >= SIM_WRITE_HELD_MS))
-            excused += step;   // the whole step: loop() could not run meanwhile
+        if (feed != feedSeen) { feedSeen = feed; excused = 0; said = false; why = "-"; }
+        // The real markers only (see above): loop() inside a held disk/console call, or waiting for the flash lock whose
+        // holder is inside one, or the whole program stopped. The probe's write decides nothing.
+        const WhatLoopIsIn in = loopState(now);
+        if (late >= SIM_FROZEN_MS) { excused += step; why = "the PC stopped this program"; }   // the whole step: loop() could not run meanwhile
+        else if (in.callHeld) { excused += step; why = "the PC held the clock's own disk/console call"; }
+        else if (in.lockHeld) { excused += step; why = "the PC held a disk call the clock waits behind"; }
         const uint32_t t = g_wdtTimeoutMs;
         if (!t || !feed) continue;
         const long long stalled = now - feed;
+        // evidence only: the probe's own state (it excuses nothing), beside what loop() is inside
+        const long long probe = g_probeWriteSince;
+        const std::string probeText = probe ? "the freeze probe's write has been under way " + std::to_string(now - probe) + " ms" : std::string("the freeze probe's write is not held");
         if (stalled - excused > (long long)t) {
-            fprintf(stderr, "[sim] task watchdog: loop() did not come back within %u s - restarting\n", t / 1000);
+            fprintf(stderr, "[sim] task watchdog: loop() did not come back within %u s - restarting (loop() was %s; %s)\n", t / 1000, in.text.c_str(), probeText.c_str());
             saveRtc(); fflush(stderr); simCovFlush(); _exit(EXIT_WDT);
         }
         if (stalled > (long long)t && !said) {
             said = true;
-            fprintf(stderr, "[sim] task watchdog: loop() not back within %u s, %lld ms of it while the PC held this program - not counted\n", t / 1000, excused);
+            fprintf(stderr, "[sim] task watchdog: loop() not back within %u s, %lld ms of it not counted (%s); loop() is %s; %s\n",
+                    t / 1000, excused, why.c_str(), in.text.c_str(), probeText.c_str());
         }
     }
 }
@@ -300,6 +354,7 @@ static std::string controlAnswer(const std::string& method, const std::string& p
         d["sinceStartMs"] = (long long)Sim::uptimeMs();   // since this start (JC_UPTIME_START_MS doesn't move it)
         d["slidesSkipped"] = MessageAggregator::slidesSkipped();   // decided, not shown (emptied by its turn / the slide just shown)
         d["utcMs"] = NTPManager::utcMs();   // the clock's time by its model, ms (0 = not synced)
+        d["ntpLocalPort"] = Sim::localNtpPort.load();   // where 127.x port 123 goes now (0 = nowhere): a drill checks its start gave it
         // the PC's time at the same instant (sim_win.cpp) - tests: clock minus true time. Whole us: ArduinoJson
         // writes a double with ~9 digits - 13-digit ms came out rounded to seconds
         d["pcUtcUs"] = (long long)(simPcUtcMs() * 1000.0);
@@ -342,7 +397,8 @@ static std::string controlAnswer(const std::string& method, const std::string& p
 #if __has_include("sim_secrets.inc") && !defined(JC_NO_SIM_SECRETS)
 #include "sim_secrets.inc"
 #endif
-    if (path == "/ntp-port") { Sim::localNtpPort = (int)sim_parse_float(query, "port", 0); return "ok"; }   // the tests' time server
+    // the tests' time server: its port is given at the start (JC_NTP_LOCAL_PORT, sim_net.cpp); this changes it while running (0 = none)
+    if (path == "/ntp-port") { Sim::localNtpPort = (int)sim_parse_float(query, "port", 0); return "ok"; }
     // ask the time server now (not in 6 h): "taken", or "busy" while a question is open (its answer is the sync)
     if (path == "/ntp-sync") return NTPManager::forceSync() ? "taken" : "busy";
     if (path == "/psram-hog") { sim_psram_hog(sim_parse_float(query, "free_pct", -1)); return "ok"; }   // low memory, for a test
@@ -357,6 +413,12 @@ static std::string controlAnswer(const std::string& method, const std::string& p
         return "ok";
     }
     if (path == "/panel-stuck") { g_simPanelStuckMs = (long long)sim_parse_float(query, "ms", 0); return "ok"; }   // a hung step, for a test
+    // Faults for sim/test_watchdog_freeze.py (never in the firmware: this file is the simulator's) - stand-ins for the PC
+    // holding a call, to prove the watchdog excuses a held disk/console call and nothing else (sim_disk_call.h):
+    if (path == "/hold-next-disk-call") { g_holdNextDiskCallMs = (long long)sim_parse_float(query, "ms", 0); return "ok"; }   // the main loop's next one sleeps INSIDE its mark
+    if (path == "/hold-next-fs-call-elsewhere") { g_holdNextFsCallElsewhereMs = (long long)sim_parse_float(query, "ms", 0); return "ok"; }   // another task's next flash call: the same
+    if (path == "/touch-flash") { g_touchFlashUntilMs = realMs() + (long long)sim_parse_float(query, "ms", 0); return "ok"; }   // loop() looks at the flash each pass for that long (stands in for its own flash use)
+    if (path == "/hold-probe") { g_holdProbeMs = (long long)sim_parse_float(query, "ms", 0); return "ok"; }   // the freeze probe's next write is held that long
     if (path == "/power-cut") { fflush(stderr); simCovFlush(); _exit(EXIT_POWER_CUT); }
     if (path == "/reset") { saveRtc(); fflush(stderr); simCovFlush(); _exit(EXIT_EXT_RESET); }   // the reset button: RTC memory kept
     if (path == "/stop") { fflush(stderr); simCovFlush(); _exit(EXIT_STOP); }
@@ -407,6 +469,8 @@ uint32_t& sim_random_seed();
 
 static int runClock() {
     g_mainThread = std::this_thread::get_id();
+    g_simHeldCallReport = reportHeldCall;
+    t_simMainLoop = true;   // the disk/console marks of this thread count for the watchdog (sim_disk_call.h)
     simSetThreadName("main loop");
     g_resetReason = (esp_reset_reason_t)atoi(getenv("JC_RESET") ? getenv("JC_RESET") : "1");
     simSetRunningSlot(atoi(getenv("JC_SLOT") ? getenv("JC_SLOT") : "0"));
@@ -421,6 +485,10 @@ static int runClock() {
     Sim::urlFake       = [](const std::string& url, std::string& body) { return Sim::fakeAnswer(url, body); };
     Sim::urlFakeStatus = [](const std::string& url) { return Sim::fakeStatus(url); };
     Sim::urlIsNetCheck = [](const std::string& url) { return url == CONNECTIVITY_CHECK_URL; };
+    Sim::nameLookup    = [](const std::string& url, uint64_t& tookMs) {
+        tookMs = 0;
+        return !Sim::urlHostIsName(url) || Sim::nameServersAnswer(tookMs);
+    };
     Sim::urlFakeHdr    = [](const std::string& url, const std::string& name, std::string& val) { return Sim::fakeHdr(url, name, val); };
     Sim::liveNetwork = true;   // downloads go out for real, at their real speed
     Sim::fsFull = true;        // LittleFS's 4 MB can run full
@@ -465,6 +533,7 @@ static int runClock() {
             loop();
             planAfterPass();
             recordShown();
+            if (realMs() < g_touchFlashUntilMs) LittleFS.exists("/config.json");   // a test's fault (/touch-flash): a pass that uses the flash
         }
         // Real time: millis() follows the PC's clock (a delay() in the clock's
         // code may have run it ahead - then it waits for the PC to catch up).

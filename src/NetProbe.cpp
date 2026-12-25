@@ -1,6 +1,9 @@
 #include "NetProbe.h"
 #include "Config.h"
 #include "Uptime.h"
+#include "DiagnosticLog.h"
+#include "NetHealth.h"
+#include "Texts.h"
 #include <Arduino.h>
 #include <esp_system.h>   // esp_random(): the ping's own marks
 #include <lwip/raw.h>
@@ -113,6 +116,32 @@ void nameStartOnTcpip(void* arg) {   // lwIP's task
     if (e == ERR_OK) s_nameState = 3;                                  // lwIP's memory: no question was asked
     else if (e != ERR_INPROGRESS) { s_nameErr = e; s_nameState = 4; }   // not asked (no name server, no room...)
 }
+
+// ── The backup name servers (2026-12-18) ──────────────────────────────────────
+// As esp-lwip (ESP-IDF 5.5.5) keeps them: three slots. The network's DHCP fills the first one or two and a lease's
+// start clears them; the third (DNS_FALLBACK_SERVER_INDEX) DHCP never writes. A lookup starts at the first set slot;
+// a silent server is left after DNS_MAX_RETRIES (~7 s) for the next SET slot (ESP_DNS skips empty ones), but an
+// error answer moves on only when the very next slot is set - so the second is filled too when the network gave
+// only one. Read from the source (dns.c dns_check_entry / dns_recv, dhcp.c dhcp_handle_ack, esp_netif_lwip.c).
+static_assert(DNS_MAX_SERVERS >= 3 && DNS_FALLBACK_SERVER_INDEX == 2, "lwIP keeps fewer name servers than the backups need");
+const char* const BACKUP_SERVERS[] = BACKUP_NAME_SERVERS;
+static_assert(sizeof BACKUP_SERVERS / sizeof BACKUP_SERVERS[0] == 2, "BACKUP_NAME_SERVERS: lwIP's second slot and its third");
+
+ip_addr_t dottedAddress(const char* s) {   // Config.h's dotted addresses (fixed, four numbers each)
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    sscanf(s, "%u.%u.%u.%u", &a, &b, &c, &d);
+    ip_addr_t ip;
+    IP_ADDR4(&ip, a, b, c, d);
+    return ip;
+}
+void backupServersOnTcpip(void*) {   // lwIP's task: the slots are lwIP's, changed only there
+    ip_addr_t third = dottedAddress(BACKUP_SERVERS[1]);
+    dns_setserver(DNS_FALLBACK_SERVER_INDEX, &third);
+    if (ip_addr_isany(dns_getserver(1))) {
+        ip_addr_t second = dottedAddress(BACKUP_SERVERS[0]);
+        dns_setserver(1, &second);
+    }
+}
 }  // namespace
 
 namespace NetProbe {
@@ -164,6 +193,11 @@ Asked askName(const char* name, int64_t waitMs, int& err, int64_t& tookMs) {
         case 4: err = s_nameErr.load(); return Asked::NOT_ASKED;
         default: return Asked::NONE;   // 2: the name service said none; 0: nothing within waitMs
     }
+}
+
+void addBackupNameServers() {
+    err_t e = tcpip_callback(backupServersOnTcpip, nullptr);
+    if (e != ERR_OK) DiagnosticLog::record("Net", Texts::logBackupNameServersNotSet, NetHealth::lwipErrName(e));
 }
 
 }  // namespace NetProbe

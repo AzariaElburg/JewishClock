@@ -125,6 +125,7 @@
     X(answerOnlineUpdateFeedAnswerCode,      "answer {}") \
     X(answerOnlineUpdateNoConnection,    "no connection") \
     X(answerOnlineUpdateFeedAnswerNotReadable,     "The update feed's answer is not readable") \
+    X(answerOnlineUpdateFeedAnswerNoMemory,        "The clock's memory was too full to read the update feed's answer") \
     X(answerOnlineUpdateReleaseIsDraft,           "a draft") \
     X(answerOnlineUpdatePackageStillBeingUploaded,      "its package still being put up") \
     X(answerOnlineUpdatePackageUnknownSize,     "its package of unknown size") \
@@ -142,6 +143,7 @@
     X(answerCalendarCauseNoInternet,    "the internet is unreachable (the Wi-Fi network works)") \
     X(answerCalendarCauseHebcal, "the online Hebrew calendar service is not answering - the internet works") \
     X(answerCalendarCauseNameService, "the internet's name service (DNS) is not answering - the internet itself works") \
+    X(answerCalendarCauseNoMemory,    "the clock's memory was too full to read the calendar's answer") \
     X(answerOnlineUpdateVersionNotReadyYet,        "Version {} is not ready yet ({})") \
     X(answerOnlineUpdateUpToDate,        "Up to date (newest: {})") \
     X(answerOnlineUpdateBeingInstalledFromPage,  "An update is being installed from the page") \
@@ -189,6 +191,7 @@
     X(answerNotAnUpdateKey,      "Not an update key") \
     X(answerClockNameCouldNotCheck,          "Not saved: the clock could not listen for other Wi-Fi networks just now, to make sure no other has this name - try again in a minute") \
     X(answerClockNameCheckingAvailable,      "Making sure this name is available...") \
+    X(answerClockNameNeedsEnglishLetterOrDigit, "{} needs at least one English letter or digit - the clock's own Wi-Fi is named after it.") \
     X(answerClockNameTakenNotSaved,         "Not saved: another Wi-Fi network nearby is already called \"{}\" - perhaps another clock. Choose another name.") \
     X(answerClockNameSharedWithNearbyNetwork,          "Another Wi-Fi network nearby is also called \"{}\" - perhaps another clock with the same name. Give this clock another name (Settings > Wi-Fi > Clock name).") \
     X(answerEmailNotAnAddress,    "\"{}\" is not an email address.") \
@@ -224,6 +227,14 @@
     X(answerRestoreRefused,    "Not restored - nothing was changed. {}.") \
     X(answerRestoreRefusedSettingsOnly, "Not restored - nothing was changed. A restore takes settings only - events come in through the Excel import.") \
     X(answerRestoreRefusedTooLong,    "Not restored - nothing was changed. Too long:\n{}") \
+    X(answerRestoreRefusedWrongKindOfValue, "Not restored - nothing was changed. Wrong kind of value:\n{}") \
+    X(answerSettingWrongKindOfValue,  "{}: {} expected, {} found.") \
+    X(answerValueKindNumber,          "a number") \
+    X(answerValueKindTrueOrFalse,     "true or false") \
+    X(answerValueKindText,            "text") \
+    X(answerValueKindList,            "a list") \
+    X(answerValueKindGroup,           "a group of settings") \
+    X(answerValueKindNothing,         "nothing") \
     X(answerGregorianMonthOutOfRange,       "month {} - a month is 1 to 12") \
     X(answerMonthHasNoSuchDay,             "{} has no day {} - it has {}") \
     X(answerFebruaryDaysDescription,           "28 days, 29 in a leap year") \
@@ -302,6 +313,8 @@
     X(answerProblemChangedSinceShown, "Not marked as seen: this problem changed since the page showed it - here it is again") \
     X(answerPlaceLookupFailedTriesAgain, "Not looked up: {}. The clock tries again in {} min.") \
     X(answerPlaceSearchFailedTryAgain, "Search failed: {} - try again") \
+    X(answerPlaceSearchTooLong, "The city is too long to search for: {}.") \
+    X(answerPlaceSearchTooShort, "Type at least {} letters") \
     X(answerInvalidBackupFormat, "Invalid backup format") \
     X(answerItCouldNotBeOpened, "it could not be opened") \
     X(answerItIsNotTheRightKindOfFile, "it is readable, but not what this file holds") \
@@ -330,6 +343,7 @@
     X(answerNoPlaceOnEarthInIt, "no latitude and longitude on Earth in it") \
     X(answerPlaceNotOnEarthLookedUpAgain, "network {}'s place ({}, {}) is not on Earth - it is looked up again") \
     X(answerNoDiagnosticLogEntriesYet, "(no diagnostic log entries yet)") \
+    X(answerNoHealthRecordYet, "(no health record yet - a row is written at the end of each hour)") \
     X(answerNoFrameAvailable, "No frame available") \
     X(answerNoItemsListInIt, "no \"items\" in it") \
     X(answerNoNewerVersionKnownCheckFirst, "No newer version known - check first") \
@@ -345,7 +359,6 @@
     X(answerNotImportedNothingChanged, "Not imported - nothing was changed.") \
     X(answerNotImportedNothingChangedThenReasons, "Not imported - nothing was changed. ") \
     X(answerNotImportedRanOutOfExtraMemoryExistingEventsUnchanged, "Not imported: ran out of PSRAM partway through - existing events unchanged.") \
-    X(answerNotJson, "not JSON") \
     X(answerNotLoggedIn, "not logged in") \
     X(answerNotReadable, "not readable: ") \
     X(answerOnlyStillPictureAnimationsTakeTooMuchRoom, "Only a still picture - animations take too much room on the clock") \
@@ -366,12 +379,9 @@
     X(answerTimeServersDefaultsUsedEnterAgainInAdvanced, "). The clock uses the default ones. Enter them again (Advanced).") \
     X(answerTimeServersInSettingsFileNotUsedBefore, "Time servers in the settings file not used (") \
     X(answerTimeServersPlural, "time servers") \
-    X(answerTypeAtLeastTwoLetters, "Type at least 2 letters") \
     X(answerUnnamedEvent, "Unnamed event") \
     X(answerUpdateEmailWaitingToGo, "update email waiting to go") \
     X(answerUpdateEmailsStopped, "update emails stopped") \
-    X(answerUpdatePackageBeingReceived, "update package being received") \
-    X(answerUpdatePackageRefused, "package refused") \
     X(answerWifiCredentialsClearedRebootingIntoSetupMode, "Wi-Fi credentials cleared. Rebooting into setup mode...")
 
 #define LOG_TEXTS(X) \
@@ -407,7 +417,6 @@
     X(logSignatureKeyUnreadable,  "the key (%u bytes) unreadable, code %d") \
     X(logSignatureUnreadable,     "unreadable (%u bytes), code %d") \
     X(logSignatureDoesNotMatchKey,       "does not match the key (another key, or changed bytes)") \
-    X(logUpdatePackageAcceptedRestartingIntoTrial,       "package accepted - restarting into its trial") \
     X(logOnlineUpdateFeedAnswered404,         "the feed answered 404; its repository %d") \
     X(logOnlineUpdateFeedAnswered,    "the feed answered %d, %u bytes") \
     X(logOnlineUpdateFeedAnswerNotReadable,  "update feed answer not readable: %s") \
@@ -419,12 +428,6 @@
     X(logOnlineUpdateNightTryNotSaved,    "automatic update at night not tried: when it was tried could not be saved (%s) - after its restart it would be tried again and again") \
     X(logOnlineUpdateNotTakenYet,        "update %s on the feed not taken yet: %s") \
     X(logOnlineUpdateDownloadAnswered, "download answered %d, length %d") \
-    X(logDebugLevelOnByItself,           "level debug by itself: %s (the setting, %s, back after)") \
-    X(logDebugLevelBackToSetting,         "level back to the setting (%s): %s") \
-    X(logDebugReasonDownloadingUpdate,  "downloading an update") \
-    X(logDebugReasonDownloadOver, "download over") \
-    X(logDebugReasonNewVersionOnTrial,      "new version on trial") \
-    X(logDebugReasonTrialOverWebFilesInPlace,    "trial over, web files in place") \
     X(logPictureNotSixteenBit,       "ERROR: '%s' is not a 16-bit BMP. Must be 16.") \
     X(logPictureUnsupportedCompression,    "ERROR: '%s' has unsupported compression %d. Must be 0 or 3.") \
     X(logPictureInvalidHeight,         "ERROR: BMP '%s' height %d is invalid. Must be 1-%dpx.") \
@@ -479,6 +482,17 @@
     X(logInternetCheckPingNotSent,        "ping not sent (%s)") \
     X(logInternetCheckPingBlockedHere,    "this network answers no ping while the web check works: the web check from now on (ping tried again in %lld h, and on another network)") \
     X(logInternetCheckPingAnswersAgain,   "ping answers again on this network (%s)") \
+    X(logInternetCheckStartedAfter,       "internet check started, after %s") \
+    X(logInternetCheckAskedByMore,        " (and %d more asked for it)") \
+    X(logInternetCheckAskerTimeServer,          "a time server did not answer") \
+    X(logInternetCheckAskerTimeServerName,      "a time server's name had no address") \
+    X(logInternetCheckAskerCalendarDownload,    "the calendar download got no answer") \
+    X(logInternetCheckAskerPlaceLookup,         "a place lookup got no answer") \
+    X(logInternetCheckAskerUpdateFeed,          "the update feed did not answer") \
+    X(logInternetCheckAskerUpdateDownload,      "the update download got no answer") \
+    X(logInternetCheckAskerMailService,         "the update email service did not answer") \
+    X(logInternetCheckAskerEarlierCheck,        "the earlier check found no internet or no names, watching until it answers") \
+    X(logBackupNameServersNotSet,         "the backup name servers (DNS) were not set: %s") \
     X(logNameServiceStreakName,           "Name service (DNS)") \
     X(logNameCheckNotAsked,               "not asked (the network task took no question)") \
     X(logNameCheckNotAskedBecause,        "not asked (%s)") \
@@ -489,6 +503,27 @@
     X(logServiceAsksClockToWait,           "%s asks the clock to wait %ld s (HTTP %d)") \
     X(logServerWaitKeptAcrossRestart,      "%s: asked to wait before the restart - %lld s left") \
     X(logServerWaitsFileUnreadable,        "%s unreadable - no server's wait kept") \
+    X(logHealthRecordStarted,              "health record: %u bytes in its file, %u in the previous one, a sample every %u s") \
+    X(logHealthRecordWriteStreakName,      "Health record write") \
+    X(logHealthRecordFileNotItsOwnText,    "not the plain text the health record writes (byte %u of the last %u read)") \
+    X(logHealthRecordFileCouldNotBeRead,   "the end of it could not be read (%u of %u bytes)") \
+    X(logHealthRecordNotWrittenThisStart,  "health record: %s could not be moved aside - nothing is written to it until the next start") \
+    X(logHealthRecordHoursLost,            "health record: %u hour(s) before this one could not be written and are lost") \
+    X(logHealthRecordNewFileNotStarted,    "health record: the columns changed but the earlier file could not be put aside (%s) - it stays as it is") \
+    X(logHealthRecordColumnsChanged,       "health record: %s has other columns than this version writes - kept whole as %s, a new file starts") \
+    X(logHealthRecordCleanStreakName,      "Health record clean-up") \
+    X(logHealthRecordCleanStepMemory,      "memory for the copy") \
+    X(logHealthRecordCleanStepWritingCopy, "writing the copy") \
+    X(logHealthRecordCleanStepRenamingCopy, "renaming the copy") \
+    X(logHealthRecordCleanStepRemovingEmptied, "removing the emptied file") \
+    X(logHealthRecordCleanStepRemovingPrevious, "removing the previous file") \
+    X(logHealthRecordCleanCopyPurpose,     "the health record's clean-up copy") \
+    X(logHealthRecordCleaned,              "health record: %s rewritten without the rows older than %d days (%u -> %u bytes)") \
+    X(logHealthRecordTrimmedToCap,         "health record: %s trimmed to stay within its size limit, the oldest rows dropped (%u -> %u bytes)") \
+    X(logHealthRecordRowLonger,            "health record: a row of %u bytes is longer than the %u the size limit was planned for - fewer than %d days fit") \
+    X(logHealthRecordTooManyValues,       "BUG: more than %d health values registered - %s is not recorded") \
+    X(logHealthRecordNameTooLong,          "BUG: health value name %s is longer than %d letters - it is not recorded") \
+    X(logHealthRecordLineCut,              "BUG: a health record line did not fit in %u bytes - its end is cut") \
     X(logUpdateEmailSent,          "update email sent: %s %s") \
     X(logNearbyWifiHasClocksName,     "another Wi-Fi network nearby has this clock's name: \"%s\"") \
     X(logEmailServiceAnswer,        "mail service: %s -> %s") \
@@ -568,8 +603,6 @@
     X(logConnectionLostAttemptingToReconnect, "Connection lost from STA_CONNECTED state. Attempting to reconnect...") \
     X(logConnectionTimedOutRetrying, "Connection timed out (Attempt %d). Retrying...") \
     X(logDataTraceCalendarHebrewDateParashaDafMishna, "[DataTrace] /api/calendar: HDate=%s, Parasha=%s, Daf=%s, Mishna=%s") \
-    X(logDebugAlsoFor, "debug also for: %s") \
-    X(logDebugEndedForOtherUpdateWorkStillDebug, "debug ended for: %s (other update work still at debug)") \
     X(logDebugRequestForRootPageFromAddress, "Debug: Request GET / from IP: %s") \
     X(logDebugStatusNetworkSyncedOffsetHebrewDate, "Status: SSID=%s, Synced=%s, Offset=%s, HDate=%s") \
     X(logDemoFinished, "Demo finished") \

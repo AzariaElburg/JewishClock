@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 FIXED_HEADERS = ("Content-Type", "Content-Encoding", "Content-Disposition", "Cache-Control", "Connection", "Accept-Ranges")
 # Bodies that are the moment's, not the program's: compared by length class only.
-MOMENT_BODIES = ("/api/debug/screenshot", "/api/debug/diagnostic-log", "/api/backup", "/api/events/list",
+MOMENT_BODIES = ("/api/debug/screenshot", "/api/debug/diagnostic-log", "/api/debug/health", "/api/backup", "/api/events/list",
                  "/api/wifi/networks")   # "scanning" on the first ask, the list once a scan has run
 # Bodies the firmware changed on purpose since the recording (path -> why): status and headers still
 # compared, the body not - until the next recording at the parents' (CLAUDE.md) clears this list.

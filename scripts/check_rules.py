@@ -18,6 +18,8 @@
 # 1g. Never decide by a text's wording (2026-12-13, CLAUDE.md "Decide by the real marker" 4): no strcmp /
 #    startsWith / == against a Texts:: text in the clock's code - a code or flag next to the text; and no
 #    page script acting on an answer being 'OK' - its status (apiSend().ok).
+# 1h. No Texts:: name inside a raw string literal (2026-12-20): the compiler leaves it as plain text, and the setup
+#    page showed "Texts::answerSetup..." in its boxes. A <<TOKEN>> there, filled when the page is served.
 # 2. Tests never keep their own copy of the clock's words (the user, 2026-11-20):
 #    a literal in a test script that matches a text of include/Texts.h - the whole
 #    text with anything where the clock fills in ({}, or a LOG text's %s/%d...), or a fixed piece of 12+
@@ -341,9 +343,37 @@ def check_page_ok(root):
     return hits
 
 
+# Rule 1h (2026-12-20): no C++ name inside a raw string literal. A page held in R"html(...)html" is plain text to the
+# compiler: `placeholder=Texts::answerSetup...` in it reached the family's setup page word for word (2.2.2 to 2.2.4).
+# A text of the list goes into such a page as a quoted <<TOKEN>> filled when it is served (WiFiManager.cpp
+# portal route; StringTools::htmlAttr() for an attribute's value).
+RAW_STRING = re.compile(r'R"([A-Za-z0-9_]{0,16})\((.*?)\)\1"', re.S)
+C_PLUS_PLUS_NAME = re.compile(r"\bTexts::\w+")
+
+
+def check_raw_strings(root):
+    hits = []
+    for folder in ("src", "include"):
+        for dirpath, _, files in os.walk(os.path.join(root, folder)):
+            for name in files:
+                if not name.endswith((".cpp", ".h", ".c", ".hpp")):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, root).replace("\\", "/")
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+                for m in RAW_STRING.finditer(text):
+                    for hit in C_PLUS_PLUS_NAME.finditer(m.group(2)):
+                        n = text.count("\n", 0, m.start(2) + hit.start()) + 1
+                        hits.append("%s:%d: %s inside a raw string literal reaches the page as plain text - put a "
+                                    "<<TOKEN>> there and fill it where the page is served (rule 1h)\n    %s"
+                                    % (rel, n, hit.group(0), text.splitlines()[n - 1].strip()))
+    return hits
+
+
 def main(root):
-    hits = (check(root) + check_test_copies(root) + check_number_copies(root) + check_test_waits(root) + check_page_ok(root)
-            + secret_guard.source_hits(root))
+    hits = (check(root) + check_raw_strings(root) + check_test_copies(root) + check_number_copies(root)
+            + check_test_waits(root) + check_page_ok(root) + secret_guard.source_hits(root))
     for h in hits:
         print("check_rules: " + h)
     return 1 if hits else 0

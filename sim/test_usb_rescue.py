@@ -129,7 +129,7 @@ def export_both(url, dest):
         b = p.chromium.launch(channel="msedge")   # as web_ui.py: the installed Edge
         pg = b.new_page()
         pg.goto(url, wait_until="load")
-        pg.wait_for_function("typeof events !== 'undefined' && events.length > 0 && el('cfg-name').value !== ''", timeout=60000)
+        pg.wait_for_function("document.documentElement.dataset.ready === '1'", timeout=60000)
         pg.click("button.rail-item[data-view=settings]")
         pg.click("#scope-both")
         with pg.expect_download(timeout=60000) as dl:

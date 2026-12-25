@@ -32,6 +32,7 @@ namespace {
 
 // === TUNABLES ===
 static const int64_t INSTALL_RETRY_GAP_HOURS = 20;   // an automatic install is tried again no sooner than this (one a night)
+TUNABLE_SHARED(INSTALL_RETRY_GAP_HOURS)   // tests move the clock to a night past it
 // (The one version emailed for the phone test changes these in its own commit - checks every
 // 5 minutes, installs at once - and the next version sets them back; no switch kept for it:
 // the user, 2026-11-15. Its log: Settings > Advanced > Log level Debug for a day - the debug
@@ -202,7 +203,7 @@ int feedGet(const String& url, String& body, String* why = nullptr) {
     static const char* WAIT_HEADERS[] = { "Retry-After", "X-RateLimit-Remaining", "X-RateLimit-Reset" };
     http.collectHeaders(WAIT_HEADERS, 3);
     int code = http.GET();
-    NetHealth::requestEnded(code);   // an answer: the internet is there; none: is it?
+    NetHealth::requestEnded(code, NetHealth::Asker::UPDATE_FEED);   // an answer: the internet is there; none: is it?
     // Asked too often (GitHub: 60 an hour without an account - 429, or 403 with no requests left):
     // its own "come back" obeyed - Retry-After seconds, or the reset moment (2026-11-21, the user:
     // act on what a server answers, always).
@@ -238,7 +239,7 @@ void noUpdate(const String& msg, bool failed) {
 void doCheck() {
     String feed;
     { std::lock_guard<std::mutex> g(s_lock); feed = s_feed; }
-    LOG_AT(LogLevel::DEBUG, "OTA", Texts::logAskingUpdateFeedWithRunningVersionAndKey, feed.c_str(), FIRMWARE_VERSION,
+    DiagnosticLog::record("OTA", Texts::logAskingUpdateFeedWithRunningVersionAndKey, feed.c_str(), FIRMWARE_VERSION,
            UpdateKeyState::has() ? UpdateKeyState::id().c_str() : "none");
     setState("checking");
     String body, why;
@@ -251,7 +252,7 @@ void doCheck() {
         int cut = feed.indexOf("/releases/");
         String repoBody;
         int repo = cut > 0 ? feedGet(feed.substring(0, cut), repoBody) : 404;
-        LOG_AT(LogLevel::DEBUG, "OTA", Texts::logOnlineUpdateFeedAnswered404, repo);
+        DiagnosticLog::record("OTA", Texts::logOnlineUpdateFeedAnswered404, repo);
         if (repo == 200)      { noUpdate(Texts::answerOnlineUpdateFeedHasNoVersionsYet, false); feedMissing(false); }
         else if (repo == 404) { noUpdate(feedMissingMessage(feed), true); feedMissing(true, feed); }
         else                  noUpdate(Texts::fill(Texts::answerOnlineUpdateCouldNotAskForUpdates, repo > 0 ? Texts::fill(Texts::answerOnlineUpdateFeedAnswerCode, String(repo)) : String(Texts::answerOnlineUpdateNoConnection)), true);
@@ -273,10 +274,12 @@ void doCheck() {
     filter["assets"][0]["size"] = true;
     filter["assets"][0]["state"] = true;
     JsonDocument doc;
-    if (deserializeJson(doc, body, DeserializationOption::Filter(filter))) {
+    if (DeserializationError err = deserializeJson(doc, body, DeserializationOption::Filter(filter))) {
         s_checkFailed = true;
-        setState("idle", Texts::answerOnlineUpdateFeedAnswerNotReadable);
-        String what = NetHealth::describeAnswer("JSON", body);
+        // by the library's code: a full memory is the clock's, not the feed's (2026-12-18, the calendar's same mistake)
+        setState("idle", err == DeserializationError::NoMemory ? Texts::answerOnlineUpdateFeedAnswerNoMemory
+                                                               : Texts::answerOnlineUpdateFeedAnswerNotReadable);
+        String what = NetHealth::describeAnswer((String(Texts::answerNotReadable) + err.c_str()).c_str(), body);
         DiagnosticLog::record("OTA", Texts::logOnlineUpdateFeedAnswerNotReadable, what.c_str());
         s_checkStreak.fail("OTA", Texts::logOnlineUpdateFeedCheckStreakName, Texts::logUpdateFeedAnswerNotReadable);
         return;
@@ -301,7 +304,7 @@ void doCheck() {
         if (!name.endsWith(".jcupdate")) continue;
         String st = a["state"] | "uploaded";   // feeds other than GitHub's may leave it out
         size_t sz = a["size"] | 0;
-        LOG_AT(LogLevel::DEBUG, "OTA", Texts::logUpdateFeedReleasePackageDetails, tag.c_str(), name.c_str(), (unsigned)sz, st.c_str());
+        DiagnosticLog::record("OTA", Texts::logUpdateFeedReleasePackageDetails, tag.c_str(), name.c_str(), (unsigned)sz, st.c_str());
         if (st != "uploaded") { if (!notReady) notReady = Texts::answerOnlineUpdatePackageStillBeingUploaded; continue; }
         if (sz == 0) { if (!notReady) notReady = Texts::answerOnlineUpdatePackageUnknownSize; continue; }
         url = a["browser_download_url"] | "";
@@ -340,7 +343,7 @@ void doInstall() {
     size_t size;
     { std::lock_guard<std::mutex> g(s_lock); url = s_url; version = s_status.available; size = s_size; }
     if (!url.length()) return;
-    LOG_AT(LogLevel::DEBUG, "OTA", Texts::logUpdateDownloadStartedExpectedBytes, version.c_str(), url.c_str(), (unsigned)size);
+    DiagnosticLog::record("OTA", Texts::logUpdateDownloadStartedExpectedBytes, version.c_str(), url.c_str(), (unsigned)size);
     if (Updater::uploadInProgress()) { installFailed(version, Texts::answerOnlineUpdateBeingInstalledFromPage); return; }
     setState("downloading", Texts::fill(Texts::answerOnlineUpdateDownloadingVersion, version));
     DiagnosticLog::record("OTA", Texts::logOnlineUpdateDownloading, version.c_str());
@@ -353,7 +356,7 @@ void doInstall() {
     http.addHeader("Accept", "application/octet-stream");
     const int64_t startedMs = Uptime::ms();
     int code = http.GET();
-    NetHealth::requestEnded(code);   // an answer: the internet is there; none: is it?
+    NetHealth::requestEnded(code, NetHealth::Asker::UPDATE_DOWNLOAD);   // an answer: the internet is there; none: is it?
     if (code != 200) {
         char tlsWhy[80] = "";
         if (code <= 0 && url.startsWith("https://") && tls.lastError(tlsWhy, sizeof tlsWhy) == 0) tlsWhy[0] = '\0';
@@ -362,14 +365,14 @@ void doInstall() {
         DiagnosticLog::record("OTA", Texts::logUpdateDownloadFailed, NetHealth::describeFailure(code, NetHealth::hostOf(url), Uptime::ms() - startedMs, tlsWhy).c_str());
         return;
     }
-    LOG_AT(LogLevel::DEBUG, "OTA", Texts::logOnlineUpdateDownloadAnswered, code, http.getSize());
+    DiagnosticLog::record("OTA", Texts::logOnlineUpdateDownloadAnswered, code, http.getSize());
     // its turn, taken as it begins (the check above only saves the download): one from the page meanwhile - not installed
     if (!Updater::uploadBegin(&ONLINE_OWNER, Texts::logOnlineWordPrefix + version, size)) { http.end(); installFailed(version, Texts::answerOnlineUpdateBeingInstalledFromPage); return; }
     UpdaterSink sink;
     int got = http.writeToStream(&sink);
     http.end();
     setState("installing");
-    LOG_AT(LogLevel::DEBUG, "OTA", Texts::logUpdateDownloadEndedWithBytes, got, (unsigned)sink.got, (unsigned)size);
+    DiagnosticLog::record("OTA", Texts::logUpdateDownloadEndedWithBytes, got, (unsigned)sink.got, (unsigned)size);
     // Still the one being received? A download that stalled past UPLOAD_STALLED_MS lost its turn - maybe to one from
     // the page: what it handed over was ignored, and ending or aborting now would act on that other one (2026-12-13,
     // the proxy audit: judged by its own byte count, as the page's request asks too).
@@ -439,14 +442,10 @@ void installNow() { s_installWanted = true; Calendar::wakeTask(); }
 
 void runInTask() {
     if (s_busy.exchange(true)) return;
-    // Each at DEBUG while it runs (Updater::debugFocus - the A -> B -> C phone test only)
     // A check while the feed asked us to wait: not asked (the route refuses it first - this is the safety net)
     const bool night = s_nightWanted.exchange(false);
     if ((s_checkWanted.exchange(false) || night) && !feedHoldS()) {
-        // quietly: its own debug lines say where it starts and ends (a line pair per check filled the log)
-        Updater::debugFocus(Logging::FOCUS_UPDATE_CHECK, true, nullptr);
         doCheck();
-        Updater::debugFocus(Logging::FOCUS_UPDATE_CHECK, false, nullptr);
     }
     if (night) {
         // What the clock knows now: the feed's answer just given (a newer version, or none - then nothing), or, the
@@ -461,9 +460,7 @@ void runInTask() {
         }
     }
     if (s_installWanted.exchange(false)) {
-        Updater::debugFocus(Logging::FOCUS_UPDATE_DOWNLOAD, true, Texts::logDebugReasonDownloadingUpdate);
         doInstall();
-        Updater::debugFocus(Logging::FOCUS_UPDATE_DOWNLOAD, false, Texts::logDebugReasonDownloadOver);
     }
     s_busy = false;
 }
@@ -538,7 +535,7 @@ void loop(const AppConfig& cfg) {
         s_nightDay = day;
         s_nightMinute = AUTO_INSTALL_AT_MINUTES - AUTO_INSTALL_SPREAD_MINUTES
                       + (int)(esp_random() % (uint32_t)(2 * AUTO_INSTALL_SPREAD_MINUTES + 1));
-        LOG_AT(LogLevel::DEBUG, "OTA", Texts::logOnlineUpdateNightMoment, s_nightMinute / 60, s_nightMinute % 60);
+        DiagnosticLog::record("OTA", Texts::logOnlineUpdateNightMoment, s_nightMinute / 60, s_nightMinute % 60);
     }
     const int minute = (int)((t % 86400) / 60);
     if (minute < s_nightMinute || minute >= AUTO_INSTALL_AT_MINUTES + AUTO_INSTALL_SPREAD_MINUTES + AUTO_INSTALL_LATE_MINUTES) return;

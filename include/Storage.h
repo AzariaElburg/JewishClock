@@ -87,6 +87,9 @@ public:
     struct TextNote { String key; String text; String field = ""; String detail = ""; };
     enum class TextMode : uint8_t { Change, Restore, OnClock };
     static std::vector<TextNote> configTextProblems(JsonObjectConst doc, const AppConfig* cur, TextMode mode);
+    // A restored settings file: each key holds the kind of value that setting is (a number, true/false, text).
+    // "" = fine, else one line per key out of kind, its name first (2026-12-20).
+    static String configKindProblems(JsonObjectConst config);
     // The clock's own Wi-Fi password: "" = usable, else why not (8-63 plain ASCII characters,
     // Config.h AP_PASSWORD_MIN/MAX_CHARS). The one check - Settings' Change and the clock's own.
     static String apPasswordProblem(const char* pw);

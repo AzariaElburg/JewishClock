@@ -230,7 +230,6 @@ void fail(const String& why) {
     DiagnosticLog::record("OTA", Texts::logUpdateRejectedDetails, s_sigWhy[0] ? s_sigWhy : Texts::logSignatureCheckNotReachedOrFine,
                           s_pkgVersion.length() ? s_pkgVersion.c_str() : "-", (unsigned)s_got, (unsigned)s_total, stoppedIn,
                           entry.length() ? entry.c_str() : "-", entrySize, entryLeft, (unsigned)Storage::freeBytes());
-    Updater::debugFocus(Logging::FOCUS_UPDATE_INSTALL, false, Texts::answerUpdatePackageRefused);
 }
 
 void need(PState next, size_t n) { s_ps = next; s_fneed = n; s_fhave = 0; }
@@ -542,7 +541,6 @@ void begin() {
                                                running ? "" : Texts::logNoRunningPartitionPrefix, esp_err_to_name(stErr));
     if (s_trial) DiagnosticLog::record("OTA", Texts::logNewFirmwareOnTrialNeedsWifiThenUptime, FIRMWARE_VERSION,
                                        (unsigned long)(TRIAL_CONNECT_DEADLINE_MS / 1000), (unsigned long)(TRIAL_STABLE_MS / 1000));
-    if (s_trial) debugFocus(Logging::FOCUS_UPDATE_TRIAL, true, Texts::logDebugReasonNewVersionOnTrial);
 }
 
 void loop() {
@@ -591,7 +589,6 @@ void loop() {
     if (!s_pendingChecked && Uptime::ms() >= s_pendingRetryAtMs) {
         s_pendingChecked = true;
         if (LittleFS.exists(PENDING_DIR)) installPendingWebFiles();   // (may ask to be called again: files still being sent)
-        if (s_pendingChecked) debugFocus(Logging::FOCUS_UPDATE_TRIAL, false, Texts::logDebugReasonTrialOverWebFilesInPlace);
     }
 }
 
@@ -646,21 +643,6 @@ const char* stateName() {
 bool eraseWanted() { return s_eraseWanted && !s_failed; }
 
 
-void debugFocus(uint8_t area, bool on, const char* what) {
-    bool was = Logging::focus() & area;
-    if (was == on) return;
-    if (!what) { Logging::setFocus(area, on); return; }   // quietly (the feed check, every 5 min in version A)
-    if (on) {
-        if (Logging::setFocus(area, true))
-            DiagnosticLog::record("Log", Texts::logDebugLevelOnByItself, what, Logging::levelName(Logging::getLevel()));
-        else DiagnosticLog::record("Log", Texts::logDebugAlsoFor, what);
-    } else {
-        if (Logging::setFocus(area, false))
-            DiagnosticLog::record("Log", Texts::logDebugLevelBackToSetting, Logging::levelName(Logging::getLevel()), what);
-        else DiagnosticLog::record("Log", Texts::logDebugEndedForOtherUpdateWorkStillDebug, what);
-    }
-}
-
 // Whose upload it is (uploadBegin()), and the ones that are not the one received (refused, or their turn
 // lost after they stopped arriving) with why, until their end asks (uploadEndedEarly()).
 static std::mutex s_ownerLock;
@@ -713,7 +695,6 @@ bool uploadBegin(const void* owner, const String& filename, size_t totalBytes, b
         s_uploading = true;   // (taken here, under the lock: a second begin now sees it)
     }
     std::lock_guard<std::recursive_mutex> w(s_workLock);
-    debugFocus(Logging::FOCUS_UPDATE_INSTALL, true, Texts::answerUpdatePackageBeingReceived);
     s_eraseAllowed = erase;
     s_eraseWanted = false;
     s_keyLen = UpdateKeyState::copyDer(s_key, sizeof(s_key));
@@ -792,7 +773,6 @@ bool uploadEnd() {   // (by its owner: the page's request after uploadEndedEarly
         s_message = Texts::fill(Texts::answerUpdateOkInstallingRebooting, s_pkgVersion);
         DiagnosticLog::record("OTA", Texts::logUpdatePackageReceivedRebootingIntoTrial,
                               s_pkgVersion.c_str(), (unsigned)s_staged, (unsigned)s_webPaths.size());
-        debugFocus(Logging::FOCUS_UPDATE_INSTALL, false, Texts::logUpdatePackageAcceptedRestartingIntoTrial);
         return true;
     }
     fail(Texts::answerUpdateNothingUploaded);

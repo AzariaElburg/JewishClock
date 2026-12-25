@@ -50,6 +50,16 @@ namespace UpdateMail {
     struct Status { String state, message; bool ok = true; };
     Status status();
 
+    // For /api/status "mail" "questionPending" (2026-12-22, tests): true while the service is being asked something
+    // (a request out, its answer not yet in the settings) or the clock itself is about to ask on its own - its daily
+    // question (first MAIL_STATUS_FIRST_MS after a start), a queued update email's retry, a stop or setup-page code
+    // waiting to go - and not for the service's wait (it goes the moment that ends) or an offline network (when it
+    // is back). A test that arms the service for ITS request - or clicks and expects its click to be the next
+    // request - waits for false first; a click met by a request already out is answered "busy", and a request armed
+    // for the click meets the clock's own question instead (loop 5 pass 3, update_emails). Not due yet is false:
+    // the clock's own question comes later, a day after the last one once answered.
+    bool questionPending();
+
     String addressProblem(const String& address);   // "" = looks like an email address
 
     // Stopped elsewhere (the user, 2026-11-28): the "Stop these emails" link in one of them, or the

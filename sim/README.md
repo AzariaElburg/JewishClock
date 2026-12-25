@@ -41,8 +41,12 @@ only the ticks of `millis()`). Downloads (Hebcal, place) go out for real.
   "hebcal.com"]`: one service down while the internet works - "ntp" = time
   requests get no answer, anything else = downloads whose address contains it
   fail after 5 s (2026-11-10). Two whole kinds of traffic (2026-12-14): "dns" =
-  the network's name service doesn't answer (every name lookup fails after 7 s,
-  every download by name fails; addresses still work), "ping" = no echo replies.
+  the network's own name service doesn't answer, "outside_dns" = the network lets no
+  outside one through (the clock's backups, Config.h BACKUP_NAME_SERVERS; 2026-12-18).
+  Name lookups - the clock's own and every download's - ask lwIP's three name-server
+  slots as esp-lwip does (sim_net.cpp): about 7 s per silent server, then the next;
+  "dns" alone = names answer after 7 s, both = every lookup fails (after 21 s) and
+  every download by name fails; addresses still work. "ping" = no echo replies.
   The clock's ping (its internet check, NetProbe.cpp) is answered by the simulated
   world on test clocks (JC_NET_CHECK_LOCAL, as their web check); the work and family
   clocks and drills on the real time servers ping the real address from this PC.
@@ -139,6 +143,7 @@ second copy, e.g. while a long test is using `jcsim.exe`).
 | Brightness learning on simulated days (widen, narrow after 3 days, gap, restart, millis wrap, saves) | `python sim/test_brightness.py` (seconds) |
 | Every slide of a whole year, to read through | `python sim/sweep.py --days 365` -> `C:/pio3/jc_clean/sim/work/sweep/slides.tsv` (~15 min) |
 | Does a wording stand still in alternating mode? Width in pixels of each line of a UTF-8 file, next to the window's (calibW) | `C:/pio3/jc_clean/sim/build/jcsim.exe --fs C:/pio3/jc_clean/sim/work/fs --instant-boot --measure FILE` |
+| The hourly health record alone, hours in a moment (`--health-test SECONDS`, one simulated second a step or `--health-step-s`; made-up readings `--health-feed N,N,..`, `--health-counter`, `--health-never`, `--health-pass US,..`, `--health-busy-ms`, `--health-clean-end`; file in `--fs`'s `log/health_record.txt`) - `sim/test_health_record.py` does it all | `C:/pio3/jc_clean/sim/build/jcsim.exe --fs C:/pio3/jc_clean/sim/work/hr --time "2026-11-10 11:30" --instant-boot --health-feed 5,1,9 --health-test 14400 --health-clean-end` |
 | The Demo (Advanced settings' button) | `C:/pio3/jc_clean/sim/build/jcsim.exe --fs C:/pio3/jc_clean/sim/work/fs --out C:/pio3/jc_clean/sim/work/out --instant-boot --seconds 240 --demo-at 20` |
 
 `--time` is Israel time (the clock's time zone from its settings); `--utc` or

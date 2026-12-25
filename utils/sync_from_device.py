@@ -5,7 +5,7 @@
     python utils/sync_from_device.py post    # after it
 
 pre:  notes "Data flashing initiated" in the clock's log, then copies the
-      clock's live settings, events, log, event pictures and replaced
+      clock's live settings, events, log, health record (2.2.5), event pictures and replaced
       pictures into Data/, so the upload carries them instead of wiping them.
       Aborts before touching Data/ if the backup looks wrong. The previous
       Data/config.json / events.json are kept in local_dirs.LOCAL/uploadfs_backups.
@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import health_file  # the one place that says whether an answer is the health record
 from local_dirs import LOCAL
 
 PROJ = Path(__file__).resolve().parent.parent
@@ -106,6 +107,22 @@ def pre():
         (data / "log" / "diagnostic_log.old.txt").write_bytes(old)
     else:
         (data / "log" / "diagnostic_log.old.txt").unlink(missing_ok=True)
+
+    # The hourly health record (2.2.5, 2026-12-21, docs/health_record.md): both files ride along like the log. A clock
+    # before it answers with the page (an unknown path is redirected to it): never written as a record. Each is a plain
+    # tab-separated table (line 1 its column names - utils/health_file.py says whether an answer is one); the answer of a
+    # clock with no record yet is a short text - the old file is removed then.
+    for part, name in (("", "health_record.txt"), ("?part=old", "health_record.old.txt")):
+        try:
+            rec = get("/api/debug/health" + part, 60)
+        except urllib.error.URLError as e:
+            print("health record %s: not read (%s)" % (part or "current", e))
+            continue
+        if health_file.is_record(rec):
+            (data / "log" / name).write_bytes(rec)
+        else:
+            (data / "log" / name).unlink(missing_ok=True)
+            print("health record %s: %s" % (part or "current", "none yet" if not rec.strip() else "not the record (an older clock?) - left out"))
 
     # Event pictures: Data/images (the picture library, since 2026-10-21; the move of the
     # older per-event photos was taken out of the firmware 2026-11-17).

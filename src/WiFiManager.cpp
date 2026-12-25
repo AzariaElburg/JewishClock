@@ -7,6 +7,7 @@
 #include "StringTools.h"
 #include "Storage.h"
 #include "UpdateMail.h"
+#include "NetProbe.h"
 
 #include <ESPmDNS.h>
 #include <LittleFS.h>
@@ -46,6 +47,8 @@ static const int64_t      ROAM_MIN_INTERVAL_MS = 10UL * 60UL * 1000UL;   // at m
 static const int           ROAM_MIN_GAIN_DB     = 8;                      // switch only for at least this much better
 static const int64_t      ROAM_SAMPLE_MS       = 5000;
 TUNABLE_SHARED(ROAM_WEAK_RSSI_DBM) TUNABLE_SHARED(ROAM_WEAK_FOR_MS) TUNABLE_SHARED(ROAM_MIN_GAIN_DB) TUNABLE_SHARED(ROAM_SAMPLE_MS)
+// "Weak this long" is read from samples: at least one sample must fall inside it
+static_assert(ROAM_WEAK_FOR_MS > ROAM_SAMPLE_MS, "weak-for must span at least one signal sample");
 // Not lower: the core gives an async scan 20 x this in total before calling
 // it failed (WiFiScan.cpp), and while connected - with the clock's own AP up
 // too - the radio keeps returning to its home channel between channels. At
@@ -320,7 +323,8 @@ static const char* portal_html = R"rawliteral(
   select, input { width: 90%; padding: 10px; margin: 8px 0; border-radius: 5px; border: 1px solid #ccc; }
   button { padding: 10px 18px; margin: 8px 4px; border-radius: 5px; border: none; background: #007bff; color: white; cursor: pointer; }
   .row { display: flex; justify-content: center; align-items: center; }
-  .small { width: 10%; }
+  .row input { flex: 1 1 0; min-width: 0; width: auto; }
+  .small { flex: 0 0 auto; width: auto; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -332,10 +336,10 @@ static const char* portal_html = R"rawliteral(
   <form id="wifiForm" action="/save" method="POST">
     <input id="ssidInput" name="ssid" type="text" placeholder="SSID" maxlength="<<SSID_MAX>>" required><br>
     <div class="row">
-      <input id="passwordInput" name="password" type="password" placeholder=Texts::answerSetupPagePasswordLabelNoneForOpenNetwork maxlength="<<PASS_MAX>>">
+      <input id="passwordInput" name="password" type="password" placeholder="<<PASS_HINT>>" maxlength="<<PASS_MAX>>">
       <button id="togglePassword" type="button" class="small">Show</button>
     </div>
-    <input id="mailInput" name="mail" type="email" placeholder=Texts::answerSetupPageEmailForUpdateNoticesLabel maxlength="<<MAIL_MAX>>"><br>
+    <input id="mailInput" name="mail" type="email" placeholder="<<MAIL_HINT>>" maxlength="<<MAIL_MAX>>"><br>
     <button type="submit">Connect</button>
   </form>
   <p style="margin-top:24px"><a href="/restore">Restore from backup</a></p>
@@ -658,6 +662,7 @@ void WiFiManager::loop() {
     const char* joining = g_joinSlot >= 0 ? wifiSsidAt(*g_cfgPtr, g_joinSlot) : "";
     if (g_gotIpEventTriggered) {
         g_gotIpEventTriggered = false;
+        NetProbe::addBackupNameServers();   // the lease's start cleared the network's name-server slots: backups again
         // An address for the network the last link-up named: one left from before a join of another network
         // began (Connect pressed as the old one renewed its address) is not this join's success.
         const String on = linkSsid();
@@ -1217,6 +1222,9 @@ void WiFiManager::startAPPortal(AppConfig& cfg) {
             html.replace("<<SSID_MAX>>", String(WIFI_SSID_MAX_BYTES));   // Config.h LIMITS (the form counts letters; /save checks bytes)
             html.replace("<<PASS_MAX>>", String(WIFI_PASSWORD_MAX_CHARS));
             html.replace("<<MAIL_MAX>>", String(MAIL_ADDRESS_MAX_CHARS));
+            // The texts of Texts.h: a name in the raw string would reach the page as written (check_rules.py rule 1h)
+            html.replace("<<PASS_HINT>>", StringTools::htmlAttr(Texts::answerSetupPagePasswordLabelNoneForOpenNetwork));
+            html.replace("<<MAIL_HINT>>", StringTools::htmlAttr(Texts::answerSetupPageEmailForUpdateNoticesLabel));
             request->send(200, "text/html", html);
         }).setFilter(ON_AP_FILTER);
 

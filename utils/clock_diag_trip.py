@@ -5,7 +5,8 @@ the PC was on (utils/ap_trip.py). Changes nothing on the clock.
     C:/pio3/jc_clean/venv/Scripts/python utils/clock_diag_trip.py [--clock-wifi JewishClock-Setup]
 
 Out: reference/visit-<date>/diag-<time>/ : status.json, config_wifi.json (names and places only -
-never passwords), networks.json (what the clock hears), diagnostic_log.txt, SUMMARY.txt.
+never passwords), networks.json (what the clock hears), diagnostic_log.txt, health_record.txt + .old.txt
+(2.2.5), SUMMARY.txt.
 """
 import datetime
 import json
@@ -35,7 +36,8 @@ def main():
     OUT.mkdir(parents=True, exist_ok=True)
     notes = []
     with ap_trip.on_clock_ap(wifi) as base:
-        for name, path in (("status.json", "/api/status"), ("diagnostic_log.txt", "/api/debug/diagnostic-log")):
+        for name, path in (("status.json", "/api/status"), ("diagnostic_log.txt", "/api/debug/diagnostic-log"),
+                           ("health_record.txt", "/api/debug/health"), ("health_record.old.txt", "/api/debug/health?part=old")):   # 2.2.5, docs/health_record.md
             st, body = get(base, path, 60)
             (OUT / name).write_bytes(body)
             notes.append("%s %s: %s, %d bytes" % (path, name, st, len(body)))

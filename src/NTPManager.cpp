@@ -689,7 +689,7 @@ static void startNetCheck(const char* why, bool forName = false) {
     g_netCheckFromMs = Uptime::ms();
     StringTools::utf8Copy(g_netCheckWhy, why);
     g_netDownSaid = false;
-    NetHealth::checkNow();
+    NetHealth::checkNow(forName ? NetHealth::Asker::TIME_SERVER_NAME : NetHealth::Asker::TIME_SERVER);
     CLOCK_LOGF("NTP", Texts::logTimeServerCheckingInternetBeforeBlaming, g_server.c_str(), why);
 }
 
@@ -862,8 +862,13 @@ static void rebase(int64_t now, int64_t utcMs, int64_t slewMs) {
 
 // The clock jumps to `utcMs` (at uptime `now`): the model, and the system clock (log
 // timestamps, time() for the C library) with it.
+// Counted since the start for the hourly health record (HealthRecord.h) - atomics, read from the main loop without NTPLock:
+// the replies that passed every check (applySync() is called for each), and the times the clock was moved by one
+// (a jump or a gradual correction; a reply that found it right within IGNORE_THRESHOLD_MS isn't one).
+static std::atomic<uint32_t> s_repliesUsed{0}, s_corrections{0};
 static void stepTo(int64_t now, int64_t utcMs) {
     rebase(now, utcMs, 0);
+    s_corrections++;
     struct timeval tv = {(time_t)(utcMs / 1000), (suseconds_t)((utcMs % 1000) * 1000)};
     settimeofday(&tv, NULL);
     g_haveSync = true;
@@ -903,6 +908,7 @@ static DiagnosticLog::Streak s_agreeStreak{1};
 //   off by < IGNORE_THRESHOLD_MS: left; < STEP_THRESHOLD_MS: corrected gradually;
 //   more: a jump - only when a second reply (the next server's, if there is one) agrees.
 static void applySync(int64_t now, int64_t serverUtcMs) {
+    s_repliesUsed++;
     if (g_confirming && now - g_confirmAtMs > CONFIRM_MAX_AGE_MS) {
         CLOCK_LOGF("NTP", Texts::logOlderFirstOpinionOnTimeJumpNoLongerCounts, (long long)((now - g_confirmAtMs) / 1000));
         g_confirming = false;
@@ -925,6 +931,7 @@ static void applySync(int64_t now, int64_t serverUtcMs) {
                                                     (double)g_confirmDiffMs / 1000.0, g_server.c_str(), (long long)diff);
             g_confirming = false;
             rebase(now, model, diff);
+            s_corrections++;
             CLOCK_LOGF("NTP", Texts::logTimeSyncCorrectedGradually, (long long)diff, (long long)g_lastRoundTripMs);
             g_sinceGood.startAt(now);
             return;
@@ -1318,7 +1325,7 @@ void loop() {
                 g_netDownSaid = true;
                 DiagnosticLog::record("NTP", Texts::logTimeServerNotBlamedInternetDown, g_server.c_str(), g_netCheckWhy);
             }
-            NetHealth::probeWanted();   // watched - at most once a minute - until the internet (and the names) answer
+            NetHealth::probeWanted(NetHealth::Asker::EARLIER_CHECK);   // watched - at most once a minute - until the internet (and the names) answer
         }
     } else if (g_netCheck) {
         if (NetHealth::heardSince(g_netCheckFromMs)) {
@@ -1339,7 +1346,7 @@ void loop() {
                 g_netDownSaid = true;
                 DiagnosticLog::record("NTP", Texts::logTimeServerNotBlamedInternetDown, g_server.c_str(), g_netCheckWhy);
             }
-            NetHealth::probeWanted();   // watched - at most once a minute - until something answers
+            NetHealth::probeWanted(NetHealth::Asker::EARLIER_CHECK);   // watched - at most once a minute - until something answers
         }
     }
 
@@ -1494,6 +1501,9 @@ int64_t lastRoundTripMs() {
     NTPLock::Guard guard;
     return g_lastRoundTripMs;
 }
+
+uint32_t repliesUsedCount() { return s_repliesUsed.load(); }
+uint32_t correctionCount() { return s_corrections.load(); }
 
 time_t getTime() {
     NTPLock::Guard guard;

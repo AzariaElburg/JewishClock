@@ -139,6 +139,17 @@ restarts too (`/text_notes.json`, 2026-11-15: the next save wrote the shortened 
 note was gone after a restart; a restore replaces them, factory reset removes them). A new text field
 goes into that list; copies use `StringTools::utf8Copy` (whole letters), never
 strlcpy/strncpy. Never assume a file holds only what our code wrote.
+**Odd input found by `web_ui` sections `odd_input` and `phone` (2026-12-21, the user: one family, reasonable - a
+1000-letter name, not thousands of events):** (1) a clock name with no English letter or digit is refused
+(`answerClockNameNeedsEnglishLetterOrDigit`, typed, imported or restored); (2) a restored settings file whose value is of
+the wrong kind (number / true-false / text) is refused naming each setting (`Storage::configKindProblems()`, kinds from
+`configToDoc()` - the one writer of the settings file); (3) the city search has its own limits (`PLACE_SEARCH_MIN_LETTERS`,
+`PLACE_SEARCH_MAX_BYTES`, `/api/limits` `textBytes.placeSearch`, letters counted - not bytes); (4) an Excel file cut off inside
+a sheet is refused with its reason (`xmlDoc` throws on a parse error); (5) **a C++ name written inside a raw string
+(`R"(...)"`) is text, not a value** - the setup page showed `Texts::answerSetup...` as its hint for three releases;
+`scripts/check_rules.py` rule 1h stops a build on `Texts::` inside a raw string; such a page is filled with
+`html.replace("<<NAME>>", StringTools::htmlAttr(Texts::...))`. Phone size (390 px): no sideways scroll, buttons whole, long
+event names shrink with an ellipsis; small tap targets are listed, not failed.
 
 ## Project Overview
 
@@ -178,6 +189,11 @@ re-telling the story.
   1. `POST /api/debug/diagnostic-log/note` body `msg=Data flashing initiated`
   2. `GET /api/debug/diagnostic-log` → save as `Data/log/diagnostic_log.txt` (rides
      along in the new image instead of being lost)
+  2a. The hourly health record (2026-12-21, `include/HealthRecord.h`, `docs/health_record.md`): `GET /api/debug/health`
+     and `?part=old` → `Data/log/health_record.txt` / `.old.txt` (an older clock answers with the page: left out;
+     `utils/health_file.py` says whether an answer is the record). A tab-separated table, the column names its first line
+     (only the clock's code names them); the last 30 days, one clean-up a day at 04:23, never above 400 KB; `.old` = the
+     file as it was when the columns changed. Read on a visit by `utils/parents_visit.py` (`health_record*.txt` beside the log).
   2b. `GET /api/backup` → write its `config` and `events` into
      `Data/config.json` / `Data/events.json`, so settings and events changed
      through the UI survive the upload. Abort if it doesn't parse or looks
@@ -242,9 +258,9 @@ re-telling the story.
   Until 2.2.1 clocks asked the separate `JewishClock-Updates`. The bridge: `github_release.py 2.2.2
   --bridge` puts 2.2.2 (already asking the clean copy) on the old feed only (+ the private page, the
   clean tag); the same evening 2.2.3 (2026-12-17, the user: the family's clock takes 2.2.2 at 03:00 from
-  the old feed and 2.2.3 around 03:30 from the clean copy), normally - never on the old feed. The old feed
-  is deleted once the clean copy's 2.2.3 package shows a download (only a running 2.2.2 asks there = it stayed); then remove
-  OLD_FEED_REPO (github_release.py) and the old feed from Code.gs FEED_REPOS.
+  the old feed and 2.2.3 around 03:30 from the clean copy), normally - never on the old feed. Done 2026-12-18
+  (the family's clock took both that night, then 2.2.4 by file): the old feed is private now and Code.gs no longer asks
+  it; it is deleted much later (the user) - then remove OLD_FEED_REPO (github_release.py).
   (a feed stand-in on the PC; config `updateFeed`, not on the page).
   **Only a package completely there** (2026-11-15): the clock takes a release only if published (not
   draft/pre-release), its package GitHub-state "uploaded" with a size, and the download exactly that
@@ -298,6 +314,12 @@ re-telling the story.
   in "_" (google.script.run reaches every other top-level one). Every server's "wait" gets a margin:
   `NetHealth::waitUntilMs()`. Two clocks may not share a name (their own Wi-Fi's):
   `WiFiManager::nameProblem()` / `nameTwin()`.
+  **The clock's own question is a marker too** (2026-12-22, loop 5 pass 3 `update_emails`): `/api/status` `mail.questionPending`
+  (`UpdateMail::questionPending()`) = a request to the service is out, or the clock is about to ask on its own (daily question,
+  queued email's retry, stop / setup-page code waiting) - also while the service's wait or the network defers it. A test that
+  arms the stand-in for ITS request, or expects its click to be the next one, first waits for false (web_ui `quiet_service()`),
+  and after each start waits for the clock's own first question to have been asked and answered (`own_question_answered()`);
+  `MailStandIn.delay_s` holds a kind of question as a loaded PC does, so the section checks the marker true while it is out.
 - Library versions in `pioarduino.ini` are exact on purpose; upgrade one
   deliberately and test it on the clock, never via a `^` range. After adding,
   removing or upgrading a library (or the framework, font, an online service):
@@ -320,12 +342,9 @@ re-telling the story.
   Files without one (Excel before 2.2.0) are refused since 2.2.2 (the user, 2026-11-15: at the second
   release after the first that stamps; the switch and its code removed 2026-12-03, none kept). Tests
   that post an import name the clock's version, as the page does (`api_post()` in web_ui/resilience).
-- **Debug by itself around updates** (2026-11-15, the A -> B -> C phone test): LogLevel.h
-  `Logging::Focus` + `Updater::debugFocus()` - the log at DEBUG while checking the feed,
-  downloading, receiving a package and on trial; the setting untouched. **Remove after C
-  installed itself from B** (the user: only for that test). 2026-11-27: the family's clock went
-  2.2.0 -> 2.2.1 from the feed, but by Install now - the user: keep it until a proper
-  spontaneous night install has happened (check their log/status at a later visit or recording).
+- **Update steps are Info lines** (2026-12-18): the feed asked, what it offered, the night's moment, a download's
+  start/answer/end - the family's night install (2.2.1 -> 2.2.2 -> 2.2.3, 2026-12-18) was read from them. The
+  phone test's debug-by-itself (`Logging::Focus`, `Updater::debugFocus()`) is gone since that night install.
 - **Every release gets its clean equivalent** (the user, 2026-11-09: part of a
   tagged release, always): `python utils/clean/snapshot.py --ref v<a.b.c>
   --commit MSGFILE --tag v<a.b.c>` - exactly the tag's files, scrubbed, committed
@@ -537,6 +556,50 @@ can't. `sim/test_psram_stand_in.py` checks those promises; `sim/test_fs_stand_in
 (sim/sim_fs.cpp, 2026-12-02: an append's position read 0 until its first write, so a full flash still grew). Every simulator crash prints its stack (function,
 file:line, thread - `sim_win.cpp` simCrashReport(); the .pdb next to the build).
 
+**The HTTPClient stand-in keeps the clock's timeouts** (2026-12-19): `setConnectTimeout()` / `setTimeout()` are kept
+(default 5000 each, as the library); curl gets `--connect-timeout` (exact), and the no-data time N is kept by a watcher,
+not by curl (2026-12-21): `simRunWatched()` (sim_win.cpp) reads curl's `-v` lines from a pipe handed to curl alone and ends
+curl N ms after the request was sent (curl's "Request/upload completely sent off" - a POST: after its body; a redirect starts
+over) or after the last data (the verbose lines, the `-D` header file and the `-o` body file growing, `-N` flushing them) -
+never early, at most `Sim::HTTP_WATCH_PRECISION_MS` (6 ms, sim_platform.h) late. **The watcher is protected from the PC's load by
+mechanism, not by a bound** (2026-12-23: the first one - a 15 ms poll on the thread at the priority it inherited, BELOW_NORMAL from
+run_all_tests.py - ended curl 1166 ms after the data in loop 4 pass 4 and twice on 2026-12-21; the old 100 ms "starved thread"
+allowance rested on 10 runs and no script): a thread of its own blocks in ReadFile on curl's pipe and stamps the steady clock the
+moment curl writes (marker, redirect, data); the calling thread waits for the exact deadline (last data + N) on a high-resolution
+waitable timer (timeBeginPeriod(1) where Windows has none) together with curl's exit and the reader's news; both run at
+THREAD_PRIORITY_TIME_CRITICAL (15 in any process class - beats everything normal and above-normal; restored on every way out,
+`WatchPriority`); the files curl writes are looked at every `HTTP_WATCH_POLL_MS` (5) by handles kept open - no CreateFile per look;
+a killed curl is given HIGH priority first (its threads must run to leave: 6.3 s of tail on a busy PC, 3 ms now). The clock for a
+request that never said "sent" starts the connect timeout after curl's FIRST WORD, not after the process start (a curl the PC does
+not run for 13 s was killed before it had tried). Measured with `sim/http_watch_load.py` (the test program's measuring mode - one
+silent POST again and again - below normal as the loop starts it, beside `sim/cpu_burner.py` busy loops; `--old` measures git
+HEAD's watcher beside it): the interval minus N, old / new, 200 runs each: idle max 17.9 / 1.7 ms; 4 normal burners 70.5 / 1.0; 3
+normal + 8 below-normal 92.7 / 0.8; 4 normal + 16 below-normal (curl needing up to 8 s to start) 10 of 131 runs over 115 ms, max
+2368 / 0.7 - the numbers per condition are in sim_platform.h. 8 / 16 normal or 24 above-normal burners starve the test program
+itself (curl took 15-60 s to start, 3-17 runs): the new watcher's lateness there 0.2-0.6 ms; they cannot be a pass's load.
+**What the test judges is that interval, measured by the stand-in itself, never a call's wall time** (2026-12-21, the user
+- "a wall-time bound can never be right under a loaded PC"): `Sim::httpWatched` (reset with `httpWatchReset()`) splits the
+curl runs of a call into startup (call -> curl's "sent" line: the PC starting curl.exe and connecting, 0.06-0.4 s here and
+1-4 s on a PC at 60-87% of its cores), server pace (sent -> last data), **watched** (last data -> the watcher ending curl,
+one steady QueryPerformanceCounter clock) and tail; the test requires N <= watched <= N + `HTTP_WATCH_PRECISION_MS`, the
+watcher (not curl) ending it, and wall - startup - server - watched <= `HTTP_CALL_OUTSIDE_MS` (so a late end is caught
+wherever it hides). Bounds of 400, then 1000 ms on the wall time had both failed under load with nothing wrong in the
+timeout; the first poll clock (GetTickCount64, 15.6 ms ticks) could also end a wait up to a tick early - fixed. Why not curl's `--speed-limit/--speed-time` (the 2026-12-19 version):
+it averages both directions over several seconds, measured against a silent server with 1 s: GET 1.1-2.1 s, POST of 3 bytes
+4.1 s, 30 bytes 8.1 s, and an answer stopping half way ~5 s + N late - so the update emails' real 20 s POST would have
+lasted ~26 s+. If curl's wording ever changed and the "sent" line never came, the watcher's clock starts the connect timeout after
+curl's first word and `Sim::httpWatcherFallbacks` counts it (the test fails on any). No total limit, as the library has none; codes -1 (no
+connection) / -11 (connected, no data in time - also whenever the watcher ended curl). Until 2026-12-19 fixed `-m 60` /
+`-m 300` let a silent server hold the clock's one download task far longer than the real clock would (a stopped test server
+whose socket stayed open: 84 s). A test's HTTP server is stopped with `sim_ports.stop_server()` (shutdown + server_close - a
+late request is refused at once). Test: `sim/test_http_client_stand_in.py` (display group; GET and POST bodies of 3-6000 bytes
+to a silent server, an answer that stops half way, a redirect to a silent server, each within the precision; proven to
+trip with curl's speed limit back (20 WRONG), a watcher ending curl 500 ms late (7), and the same lateness hidden after
+its measure (7 - both proven again 2026-12-23 on the new watcher by a temporary Sleep(500) before / after the measure's
+moment; and the old watcher trips the 6 ms bound under `sim/http_watch_load.py`'s loads). The measuring mode of the test
+program (10th argument) is no part of the test. A change of the watcher: rerun `http_watch_load.py --old` and set the bound
+from its numbers, never wider by hand.
+
 **A program the simulator starts (curl) goes through `simRun()`** (sim/sim_win.cpp, 2026-11-15),
 never `system()`: that hands the child every file the clock has open, and while a download
 ran the clock could neither rename nor remove its half-written picture - the "flaky"
@@ -584,7 +647,8 @@ without the mark: taken as is), then has ACTION_MS - one limit for all, the defa
 a page to make faster/clearer, not a limit to raise. 2026-12-04 (the user): the limit 2 s, the goal GOAL_MS 1 s -
 a wait between them passes but is reported with the page's slowest requests (SLOW, slow.json, "over the goal"
 in the waits report) until its cause is found and fixed; then back to 1 s. One named exception, from the data: a lane's browser in its
-first COLD_S = 60 s (5-6 browsers and clocks starting at once) gets COLD_MS = 5 s, its waits reported as "cold".
+first COLD_S = 60 s (5-6 browsers and clocks starting at once) gets COLD_MS = 5 s, its waits reported as "cold"
+(since 2026-12-18 each lane starts once the one before has its browser up - LANE_BROWSER_UP; a 4962 ms stalled click).
 A click that opens a page: its load, then ready(). An item of a list (a picture, an event, a network) is picked
 by what it is (a `data-` mark with its id), never by its place counted from a list the test fetched itself - the
 clock's lists need not keep an order (2026-12-05: the picture library's, an unordered map). Every wait is recorded where the test made it and
@@ -612,6 +676,13 @@ is the clock's own.
 **Test clocks never ask the real update feed** (2026-11-16): each clock asks 3 min after its
 start, a full run starts dozens - eight runs used up GitHub's 60 an hour. `sim_ports.no_real_feed()`
 on every test clock's flash; only web_ui's "real update feed" check asks GitHub.
+**The feed they ask is a stand-in** (2026-12-19, `sim/feed_stand_in.py`, started with the time relay, port in
+JC_FEED_STAND_IN): GitHub's own answer for a repository whose latest release is older than the clock (tag v0.0.1,
+published, package uploaded) = "up to date", nothing offered. Until then the feed was a closed port: the clock's own
+first ask was a request with no answer and started an internet check no drill had caused (drills waited up to 4 min
+for it). With no stand-in running `no_real_feed()` falls back to that closed port - never the real GitHub. Every
+internet check says who asked for it in the log (`logInternetCheckStartedAfter`, NetHealth.h `Asker`): a drill that
+counts checks counts those of its own cause (resilience.py `internet_checks()`), and fails on one of another cause.
 **Test clocks ask a Hebcal stand-in** (2026-12-10, `sim/hebcal_stand_in.py`, started with the time relay):
 each question asked of Hebcal once, the answer kept 30 days (C:/pio3/jc_clean/hebcal_cache, every real ask in its
 asks.log), refusals handed over as they came. Drills that block Hebcal still do (world "blocked" comes first).
@@ -621,7 +692,18 @@ a guard should sound only in a really bad case) -> Settings + "Error - see Setti
 Wi-Fi, no internet (NetHealth), or Hebcal itself. Drill: resilience `calendar_late`.
 **Run logs are archived, not lost** (2026-12-10, run_all_tests.py prune_old_runs): a run folder removed
 leaves its log-like files in C:/pio3/jc_clean/archive/<kind>/<day>.zip, kept 90 days - investigate every
-failure's runs, not only the last.
+failure's runs, not only the last. **A run folder is removed through `web_files.remove_tree`** (2026-12-20): folders
+copied out of OneDrive are read-only, and `rmtree(ignore_errors=True)` left ~300,000 empty folders (3,400 run folders)
+that every pass listed and walked again (~5 min of each). Folders holding no file at all are only noted in
+`C:/pio3/jc_clean/sim/prune_leftovers.json` and passed over - removing what exists is the user's call
+(`prune_old_runs(remove_leftovers=True)`).
+**A pass's own overhead is cut by reuse, never by testing less** (2026-12-20, the user: 20 h for 10 loops): the version
+file (`src/Version.cpp`) is no part of the screen simulator's, the pass firmware's or the quick firmware's fingerprint
+(a copy of the project over a tree put another file there and rebuilt them), the five test programs are built only
+when their command or sources changed (`build.link()` `.linked`, `--build-only`), the words+numbers pass builds
+only the programs it takes (`--no-clock` / `--no-sim` of scrambled_build.py / nudged_build.py), and the screen tests'
+four streams each take the next step of one list, longest first by the steps' last seconds of the same kind of build
+(`run_all_tests.py display_seconds()`; fixed lists left one stream 150-300 s after the others).
 **The PC's freezes** (2026-12-10/11, 2026-12-14): Windows' shadow-copy snapshots - its own at 02:00, the backup's,
 System Restore's and Windows Update's, at many hours (22:09, 23:11, 00:15, 02:10, 03:05, 03:15, 03:52, 04:32 seen) -
 hold every disk write 10-40 s, now and then the whole program. Found by the freeze itself, never by the hour (until
@@ -973,9 +1055,14 @@ problem is): ping (lwIP raw ICMP, `NetProbe.cpp`) to Config.h INTERNET_PING_ADDR
 network). With the internet there, the names: NAME_CHECK_NAMES asked of lwIP's name service (an answer from its cache
 decides nothing) -> `NetHealth::namesDown()`. Names down: no time server blamed, each asked at the address that last
 gave good time (`ntp_trouble.json` "addresses"; usable unsynced, else 30 days), such an address silent = forgotten;
-downloads' cause "the name service". Simulator world: blocked "dns" (lookups fail after 7 s, downloads by name fail),
-"ping" (no echo); drills' servers by name: `127-0-0-5.ntp.test` (sim/name_stand_in.py). Drills: names_down,
-ping_blocked, calendar_late.
+downloads' cause "the name service". **Backup DNS** (2026-12-18, the user: the family can't restart the home's
+router; "we might be over-engineering" - this instead of more checks or a screen message): at every address the clock
+gets, Config.h BACKUP_NAME_SERVERS go into lwIP's empty slots (`NetProbe::addBackupNameServers()`; the third slot DHCP
+never writes, the second only if the network gave one) - lwIP moves on by itself after ~7 s of silence (esp-lwip
+dns.c, read from the source). Simulator world: blocked "dns" = the network's own silent (names after 7 s, via the
+backup), + "outside_dns" = no name answers (after 21 s; downloads by name fail) - sim_net.cpp asks the three slots as
+lwIP does; "ping" (no echo); drills' servers by name: `127-0-0-5.ntp.test` (sim/name_stand_in.py). Drills: names_down,
+ping_blocked, calendar_late (its "only the network's DNS down" step proves the backup).
 **A silent server: the internet checked first, at once** (the user's design, 2026-11-21): nothing else
 asked meanwhile; `include/NetHealth.h` checkNow() - the check above (ping, else the web check), or any
 server's answer since the silence. Internet there -> that server's fault; none -> nobody's, watched
@@ -1004,7 +1091,10 @@ removed the same day; its replies: reference/ntp_samples_2026-11-21.txt.)
 **Any server's "wait"** (HTTP 429/503 Retry-After; GitHub's 429 / 403 rate limit and its reset) is
 obeyed: Calendar's one download helper, OnlineUpdate's feedGet(). Drills: resilience `ntp`
 (sim/resilience.py FakeTimeServers: 127.0.0.1-3 and `fresh()` ones - each part on servers never asked,
-so the 60 s rule doesn't stretch the drill; port 123 redirected by the simulator's /ntp-port; /ntp-sync
+so the 60 s rule doesn't stretch the drill; port 123 redirected to the servers' port, which the clock gets AT ITS START
+(2026-12-22: `Clock(ntp_port=srv.port)` -> JC_NTP_LOCAL_PORT, read by sim_net.cpp before any question; the servers are
+started before the clock; a supervised restart keeps it; `/ntp-port` only changes it mid-run - its first use, after the
+start, lost the first question now and then; drill `ntp_first_question`); /ntp-sync
 = a question as soon as one may be asked; /state "utcMs") and `ntp_outages` (a silent server with the
 internet up, the internet cut mid-question and back between two checks).
 

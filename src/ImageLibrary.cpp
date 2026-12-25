@@ -2,6 +2,7 @@
 #include "Texts.h"
 #include "StringTools.h"
 #include "DiagnosticLog.h"
+#include "HealthRecord.h"
 #include "Display.h"
 #include "Storage.h"
 #include "FileTools.h"
@@ -86,7 +87,8 @@ size_t roomLeft() {
     // margin that once covered it stopped doing so when the files grew
     // from 32 to 128 KB (2026-11-07) - pictures could have taken room an
     // update needs.
-    size_t reserve = typicalUpdateBytes() + IMAGE_SPACE_MARGIN_BYTES + DiagnosticLog::growthLeft();
+    // ... and the hourly health record the same (HealthRecord::growthLeft(), 2026-12-21).
+    size_t reserve = typicalUpdateBytes() + IMAGE_SPACE_MARGIN_BYTES + DiagnosticLog::growthLeft() + HealthRecord::growthLeft();
     return free > reserve ? free - reserve : 0;
 }
 

@@ -24,7 +24,10 @@ public:
     // Count of JSON API responses sent since boot - a safe proxy for request
     // volume (see sendJson()'s comment for why this isn't a raw socket count).
     static uint32_t getJsonResponsesSent();
-    
+    // Every request a route handler was started for since boot - refused ones too (the hourly health record's
+    // "webRequests"; counted in route()'s one wrapper). 64-bit: it only grows.
+    static uint64_t requestsHandled();
+
     // Provides access to the shared server instance
     static AsyncWebServer* getAsyncServer();
 

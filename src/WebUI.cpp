@@ -41,6 +41,7 @@
 #include "BrightnessManager.h"
 #include "DiagnosticLog.h"
 #include "FlashStats.h"
+#include "HealthRecord.h"
 #include "LogLevel.h"
 #include "EventsLock.h"
 #include "Updater.h"
@@ -904,6 +905,8 @@ static std::atomic<bool> g_factoryResetRequested{false};
 
 // Request handlers running now (any task): a restart the clock makes waits for them - letAnswersLeave(), below
 static std::atomic<int> g_handlersRunning{0};
+static std::atomic<uint64_t> g_requestsHandled{0};   // WebUI::requestsHandled(): route()'s wrapper counts every one
+uint64_t WebUI::requestsHandled() { return g_requestsHandled.load(); }
 struct HandlerRunning {
     HandlerRunning() { g_handlersRunning++; }
     ~HandlerRunning() { g_handlersRunning--; }
@@ -924,6 +927,7 @@ AsyncCallbackWebHandler& WebUI::route(Access::Need need, const char* uri, WebReq
     AsyncWebServer* srv = getAsyncServer();
     ArRequestHandlerFunction gated = [need, onRequest](AsyncWebServerRequest* req) {
         HandlerRunning running;
+        g_requestsHandled++;
         if (!Access::allowed(req, need)) { Access::refuse(req, need); return; }
         onRequest(req);
     };
@@ -1165,6 +1169,7 @@ void WebUI::begin(AppConfig &cfg, EventList &events)
             UpdateMail::Status m = UpdateMail::status();
             JsonObject o = doc["mail"].to<JsonObject>();
             o["state"] = m.state; o["message"] = m.message; o["ok"] = m.ok;
+            o["questionPending"] = UpdateMail::questionPending();   // a request out or the clock's own about to go (UpdateMail.h)
             String stopped = UpdateMail::stopped();   // stopped elsewhere (an email's link): the mail line says it too
             if (stopped.length()) o["stopped"] = stopped;
         }
@@ -1708,6 +1713,20 @@ void WebUI::begin(AppConfig &cfg, EventList &events)
         DiagnosticLog::sendTo(req, req->hasParam("part") && req->getParam("part")->value() == "old");
     }).setFilter(ON_STA_OR_SYNCED_AP_FILTER);
 
+    // The hourly health record (HealthRecord.h): its file straight from flash, as the log is (never built in RAM).
+    // ?part=old: the previous file; the page / the sync script join them. No file yet: the first hour's line is
+    // written when the hour ends.
+    route(Access::Need::Page, "/api/debug/health", HTTP_GET, [](AsyncWebServerRequest *req) {
+        const bool old = req->hasParam("part") && req->getParam("part")->value() == "old";
+        const char* path = HealthRecord::pathIfThere(old);
+        if (!path) {
+            if (old) req->send(200, "text/plain", "");
+            else req->send(200, "text/plain", Texts::answerNoHealthRecordYet);
+            return;
+        }
+        req->send(LittleFS, path, "text/plain");
+    }).setFilter(ON_STA_OR_SYNCED_AP_FILTER);
+
     // Every flash operation since boot, counted and timed (FlashStats.h).
     route(Access::Need::Page, "/api/debug/flash", HTTP_GET, [](AsyncWebServerRequest *req) {
         static const char* NAMES[FlashStats::OPS] = { "read", "write", "erase" };
@@ -1806,7 +1825,15 @@ void WebUI::begin(AppConfig &cfg, EventList &events)
         if (deserializeJson(doc, body)) { WebUI::refuse(req, 400, Texts::answerInvalidJson); return; }
         String q = doc["q"] | "";
         q.trim();
-        if (q.length() < 2 || q.length() > 60) { WebUI::refuse(req, 400, Texts::answerTypeAtLeastTwoLetters); return; }
+        // Each case its own reason (2026-12-20: a 1000-letter search was told "at least 2 letters"); limits: Config.h LIMITS
+        if (StringTools::utf8Letters(q.c_str()) < PLACE_SEARCH_MIN_LETTERS) {
+            WebUI::refuse(req, 400, Texts::fill(Texts::answerPlaceSearchTooShort, String(PLACE_SEARCH_MIN_LETTERS)));
+            return;
+        }
+        if (q.length() > (unsigned)PLACE_SEARCH_MAX_BYTES) {
+            WebUI::refuse(req, 400, Texts::fill(Texts::answerPlaceSearchTooLong, Storage::textLimitText(PLACE_SEARCH_MAX_BYTES, true)));
+            return;
+        }
         JsonDocument resp;
         resp["ask"] = Location::requestSearch(q);   // its result: search-result once its "ask" is this one
         WebUI::sendJson(req, resp); }).setFilter(ON_STA_OR_SYNCED_AP_FILTER);
@@ -1982,6 +2009,7 @@ void WebUI::begin(AppConfig &cfg, EventList &events)
         tb["wifiSSID"] = WIFI_SSID_MAX_BYTES;
         tb["wifiPassword"] = WIFI_PASSWORD_MAX_CHARS;
         tb["separator"] = SEPARATOR_MAX_BYTES;
+        tb["placeSearch"] = PLACE_SEARCH_MAX_BYTES;   // the city search's box
         // What a text already in the clock's files keeps when longer than its limit: as much as its
         // field holds (Storage.cpp Checker, OnClock) - a size of its own, not the limit (2026-11-20, the
         // numbers run: a test took one for the other).

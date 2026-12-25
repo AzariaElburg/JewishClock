@@ -13,6 +13,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from sim_ports import stop_server
+
 ROOT = Path(__file__).resolve().parent.parent
 REPO = "uit/JewishClock-Updates"
 fails = []
@@ -93,7 +95,7 @@ def main():
     run("the package damaged (signature fails)", False, "signature checks", file=bytes(bad))
     run("the package not signed", False, "signed (JCSIG1", file=good[:good.rfind(b"JCSIG1")])
     run("not a clock update at all", False, "a clock update", file=b"PK\x03\x04" + b"\0" * 5000)
-    srv.shutdown()
+    stop_server(srv)
     print("check_feed test: " + ("ALL CORRECT" if not fails else "%d FAILED" % len(fails)))
     return 1 if fails else 0
 

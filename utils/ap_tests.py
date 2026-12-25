@@ -253,7 +253,7 @@ def trip_page(url, browser):
         wait_until(lambda: json.loads(get(url, "/api/status")).get("synced"), 120, 2)
         t0 = time.time()
         pg.goto(url + "/", wait_until="load")
-        pg.wait_for_function("events.length > 0 && el('cfg-name').value !== ''", timeout=60000)
+        pg.wait_for_function("document.documentElement.dataset.ready === '1'", timeout=60000)
         took = time.time() - t0
         pg.screenshot(path=str(OUT / "calendar.png"))
         result("page loads", True, "%.1f s, %d events, name %r" % (took, pg.evaluate("events.length"), pg.evaluate("el('cfg-name').value")))
@@ -367,7 +367,7 @@ def trip_page(url, browser):
 
     def phone_view():
         pp.goto(url + "/", wait_until="load")
-        pp.wait_for_function("events.length > 0 && el('cfg-name').value !== ''", timeout=60000)
+        pp.wait_for_function("document.documentElement.dataset.ready === '1'", timeout=60000)
         pp.screenshot(path=str(OUT / "phone_calendar.png"), full_page=True)
         pp.click("button.rail-item[data-view=settings]")
         time.sleep(1)
@@ -390,7 +390,7 @@ def trip_settings(url, browser, xlsx):
     pg.set_default_timeout(60000)
     watch_page(pg, errors)
     pg.goto(url + "/", wait_until="load")
-    pg.wait_for_function("events.length > 0 && el('cfg-name').value !== ''", timeout=60000)
+    pg.wait_for_function("document.documentElement.dataset.ready === '1'", timeout=60000)
     pg.click("button.rail-item[data-view=settings]")
     pg.set_input_files("#data-upload-input", str(xlsx))
     pg.wait_for_selector("#data-result button:has-text('Import settings')", timeout=30000)

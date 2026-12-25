@@ -27,6 +27,8 @@ static const int64_t PING_BLOCKED_RETRY_MS = 24LL * 3600 * 1000;
 static const int64_t NAME_CHECK_WAIT_MS = 25LL * 1000;
 static const int64_t NAMES_UNTOLD_LOG_GAP_MS = 60LL * 60 * 1000;   // "names could not be told" in the log at most this often
 TUNABLE_SHARED(PING_WAIT_MS) TUNABLE_SHARED(NAME_CHECK_WAIT_MS)
+// One check (ping, then the web check) must be over before the next may start
+static_assert(PROBE_MIN_GAP_MS > PING_WAIT_MS + PROBE_TIMEOUT_MS, "a check takes longer than the gap between checks");
 
 namespace {
 std::atomic<int64_t> s_lastHeardMs{0};     // uptime of the last answer from any server (0: none yet)
@@ -44,6 +46,46 @@ std::atomic<uint8_t> s_names{(uint8_t)NetHealth::Names::NOT_DECIDED};
 std::atomic<int64_t> s_namesCheckedMs{0};
 std::atomic<bool>    s_namesDown{false};
 DiagnosticLog::Streak s_namesStreak{1};
+// Who asked for the check that has not run yet (NetHealth.h Asker): a bit each, and the first to ask.
+std::atomic<uint32_t> s_askerMask{0};
+std::atomic<int>      s_firstAsker{-1};
+
+void noteAsker(NetHealth::Asker a) {
+    int none = -1;
+    s_firstAsker.compare_exchange_strong(none, (int)a);
+    s_askerMask |= 1u << (unsigned)a;
+}
+
+const char* askerText(int a) {
+    switch ((NetHealth::Asker)a) {
+        case NetHealth::Asker::TIME_SERVER:       return Texts::logInternetCheckAskerTimeServer;
+        case NetHealth::Asker::TIME_SERVER_NAME:  return Texts::logInternetCheckAskerTimeServerName;
+        case NetHealth::Asker::CALENDAR_DOWNLOAD: return Texts::logInternetCheckAskerCalendarDownload;
+        case NetHealth::Asker::PLACE_LOOKUP:      return Texts::logInternetCheckAskerPlaceLookup;
+        case NetHealth::Asker::UPDATE_FEED:       return Texts::logInternetCheckAskerUpdateFeed;
+        case NetHealth::Asker::UPDATE_DOWNLOAD:   return Texts::logInternetCheckAskerUpdateDownload;
+        case NetHealth::Asker::MAIL_SERVICE:      return Texts::logInternetCheckAskerMailService;
+        case NetHealth::Asker::EARLIER_CHECK:     return Texts::logInternetCheckAskerEarlierCheck;
+        case NetHealth::Asker::COUNT:             break;
+    }
+    return Texts::logInternetCheckAskerEarlierCheck;
+}
+
+// The check that is about to run, in the log, with who asked for it. A check the earlier one's watching repeats (while
+// the internet or the names stay down, every PROBE_MIN_GAP_MS): at most hourly, with how many like it came between.
+void logCheckStarted() {
+    uint32_t mask = s_askerMask.exchange(0);
+    int first = s_firstAsker.exchange(-1);
+    if (first < 0 || !mask) return;
+    int more = __builtin_popcount(mask) - 1;
+    char who[160];   // the first to ask, and how many more (the longest cause text + the count's words)
+    int n = snprintf(who, sizeof who, "%s", askerText(first));
+    if (more > 0 && n > 0 && n < (int)sizeof who) snprintf(who + n, sizeof who - n, Texts::logInternetCheckAskedByMore, more);
+    if (mask == (1u << (unsigned)NetHealth::Asker::EARLIER_CHECK))
+        DiagnosticLog::recordLimited("internet-check-watching", NAMES_UNTOLD_LOG_GAP_MS, "Net", Texts::logInternetCheckStartedAfter, who);
+    else
+        DiagnosticLog::record("Net", Texts::logInternetCheckStartedAfter, who);
+}
 
 String pingAddressList() {
     String s;
@@ -114,9 +156,9 @@ void heard() {
     if (s_down.exchange(false)) { s_outageEndedByAnswer = true; Calendar::wakeTask(); }
 }
 
-void requestEnded(int httpCode) {
+void requestEnded(int httpCode, Asker asker) {
     if (httpCode > 0) heard();   // it answered: the internet is there
-    else probeWanted();          // nothing answered: the internet, or only that server? (NetHealth.h)
+    else probeWanted(asker);     // nothing answered: the internet, or only that server? (NetHealth.h)
 }
 
 int64_t downForMs() {
@@ -132,7 +174,7 @@ void loop(bool onNetwork) {
     // At most every PROBE_MIN_GAP_MS; the first answer ends it (heard()). Nothing is checked while nothing needs
     // the internet (the user, 2026-12-06: a check on its own is a test's thing - the clock checks when one of
     // its requests fails, to tell that service's fault from the internet's).
-    if (s_down.load() || s_namesDown.load()) probeWanted();
+    if (s_down.load() || s_namesDown.load()) probeWanted(Asker::EARLIER_CHECK);
 }
 
 bool heardSince(int64_t uptimeMs) {
@@ -157,16 +199,18 @@ void namesWorked() {
 
 bool pingBlocked() { return s_pingBlockedSinceMs.load() > 0; }
 
-void checkNow() {
+void checkNow(Asker asker) {
+    noteAsker(asker);
     if (s_probeWanted.exchange(true)) return;
     Calendar::wakeTask();
 }
 
 bool down() { return s_down.load(); }
 
-void probeWanted() {
+void probeWanted(Asker asker) {
     int64_t last = s_lastProbeMs.load();
     if (last && Uptime::ms() - last < PROBE_MIN_GAP_MS) return;
+    noteAsker(asker);
     if (s_probeWanted.exchange(true)) return;
     Calendar::wakeTask();
 }
@@ -175,6 +219,7 @@ void probeInTask() {
     if (s_outageEndedByAnswer.exchange(false)) s_probeStreak.ok("Net", Texts::logInternetCheckStreakName);
     if (!s_probeWanted.exchange(false)) return;
     s_lastProbeMs = Uptime::ms();
+    logCheckStarted();
     bool up = false, pinged = false;
     String why;
     // 1. the ping, by address - unless this network is known to answer none (then again after a day)

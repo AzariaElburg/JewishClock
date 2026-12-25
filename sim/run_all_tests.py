@@ -27,7 +27,9 @@ Needs: the --from version's build in C:/pio3/jc_clean/sim/versions/ (build_clock
 Summary: C:/pio3/jc_clean/sim/all_tests/<time>.txt
 """
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -41,6 +43,7 @@ sys.path.insert(0, str(ROOT / "sim"))
 from sim_ports import ports  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "utils"))
 from local_dirs import SIM_EXE, CLOCK_EXE, SIM_BUILD, SIM_VERSIONS  # noqa: E402 - never a copy of these paths
+import web_files  # noqa: E402 - remove_tree: read-only folders (copied out of OneDrive) removed, never left behind
 PY = "C:/pio3/jc_clean/venv/Scripts/python"
 OUT = Path("C:/pio3/jc_clean/sim/all_tests")
 PIO = [str(Path.home() / ".pioarduino/venv/Scripts/pio.exe"), "run", "-c", "pioarduino.ini"]
@@ -62,7 +65,7 @@ PART_ARGS = {
     "web-ui": lambda parts: ["--only", ",".join(parts)],
 }
 GROUPS = {"build": ["build-firmware", "package", "build-jcsim", "build-clock", "build-tests"],
-          "display": ["prayer", "brightness", "own-calculations-vs-hebcal", "show-windows", "show-combos", "retry", "status-slide", "screen-edges", "moved-dates", "local-customs", "dates", "random-moments", "midnight", "secret-guards", "psram-stand-in", "fs-stand-in", "usb-rescue"],
+          "display": ["prayer", "brightness", "own-calculations-vs-hebcal", "show-windows", "show-combos", "retry", "status-slide", "screen-edges", "moved-dates", "local-customs", "dates", "random-moments", "midnight", "secret-guards", "psram-stand-in", "fs-stand-in", "http-client-stand-in", "watchdog-freeze", "health-record", "usb-rescue"],
           "web-ui": ["web-ui"], "resilience": ["resilience"], "simulator-validity": ["simulator-validity"]}
 STEPS = [s for g in GROUPS.values() for s in g]
 GROUP_OF = {s: g for g, ss in GROUPS.items() for s in ss}
@@ -148,7 +151,14 @@ def remove_after_archive(entry):
     except OSError:
         return
     if entry.is_dir():
-        shutil.rmtree(entry, ignore_errors=True)
+        # web_files.remove_tree: folders copied out of OneDrive (Data/images, Data/custom) keep its read-only mark, which
+        # shutil.rmtree(ignore_errors=True) silently left standing - ~300,000 empty folders (1,700 run folders in each of
+        # resilience and web_ui, 2026-12-20) that every run listed and tried again, ~5 minutes of each pass. A few
+        # tries (a program that just ended may hold a file for a moment); one that still won't go is said, never silent.
+        try:
+            web_files.remove_tree(entry, tries=3)
+        except OSError as e:
+            print("prune: %s not removed (%s) - left for the next run" % (entry, e), flush=True)
     else:
         entry.unlink(missing_ok=True)
 
@@ -160,18 +170,70 @@ def prune_archive():
             z.unlink(missing_ok=True)
 
 
-def prune_old_runs():
+# Run folders with nothing in them but empty folders: what the prune before 2026-12-20 left behind when it could not
+# remove a read-only folder (see remove_after_archive) - 3,400 of them, ~300,000 folders, found again by every run's
+# listing and walking (~5 minutes a pass). They hold nothing to archive, and removing what exists is the user's decision
+# (never the prune's own): they are noted here - folder -> its own date when noted - and passed over without a walk.
+# Once the user says so: `python -c "import sys; sys.path.insert(0, 'sim'); import run_all_tests as r; r.prune_old_runs(True)"`
+# removes them (prune_old_runs(remove_leftovers=True)).
+LEFTOVERS = Path("C:/pio3/jc_clean/sim/prune_leftovers.json")
+LEFTOVER_GROUPS = ("resilience", "web_ui")   # the run-folder groups (their folders are named by the start time)
+
+
+def load_leftovers():
+    try:
+        return json.loads(LEFTOVERS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}   # none noted yet (or unreadable): found again by one walk
+
+
+def save_leftovers(found):
+    """Only the folders still there. Written whole through a file of its own (a second run may be writing too)."""
+    alive = {k: v for k, v in found.items() if (LEFTOVERS.parent / k).is_dir()}
+    try:
+        tmp = LEFTOVERS.with_name("%s.%d.tmp" % (LEFTOVERS.name, os.getpid()))
+        tmp.write_text(json.dumps(alive, sort_keys=True, indent=0), encoding="utf-8")
+        os.replace(tmp, LEFTOVERS)
+    except OSError as e:
+        print("prune: the list of leftover folders not saved (%s) - the next run walks them again" % e, flush=True)
+
+
+def is_leftover(group, entry, found):
+    """True when `entry` (a run folder of `group`) holds no file anywhere - noted in `found` (a second run: its date
+    unchanged since noted = no walk). Stops at the first file of any other folder, so a real run folder costs nothing."""
+    key = "%s/%s" % (group, entry.name)
+    try:
+        mtime = entry.stat().st_mtime
+    except OSError:
+        return False
+    if found.get(key) == mtime:
+        return True
+    for _, _, files in os.walk(entry):
+        if files:
+            found.pop(key, None)
+            return False
+    found[key] = mtime
+    return True
+
+
+def prune_old_runs(remove_leftovers=False):
     """The groups' old run folders (2026-11-21: 600 of them, 19 GB, filled the PC's disk mid-run). Kept: the
     newest KEEP_RUNS of each - their durations.json orders the next run's drills.
     Then a safety net by age (2026-12-01: the disk at 99%; all_tests - a package per run - and night/ were never
     cleaned, back to 2026-11-06): every entry of the folders the tests write into, older than MAX_AGE_DAYS, goes -
     whatever any other rule kept - except the newest KEEP_RUNS of each folder. Also cov's coverage runs. Never:
     sim/versions (releases' builds), dist (the packages, sources and build kits of releases), reference/ (can't be
-    made again), sim/work (it may hold captures of the real clock - moments.py - that can't be made again)."""
+    made again), sim/work (it may hold captures of the real clock - moments.py - that can't be made again).
+    Run folders of only empty folders (LEFTOVERS) are passed over - removed only with remove_leftovers."""
+    found = load_leftovers()
     for d in (Path("C:/pio3/jc_clean/sim/resilience"), Path("C:/pio3/jc_clean/sim/web_ui")):
         if not d.is_dir():
             continue
         for old in sorted((x for x in d.iterdir() if x.is_dir()), reverse=True)[KEEP_RUNS:]:
+            if is_leftover(d.name, old, found):
+                if remove_leftovers:
+                    remove_after_archive(old)
+                continue
             remove_after_archive(old)
     limit = time.time() - MAX_AGE_DAYS * 86400
 
@@ -196,9 +258,58 @@ def prune_old_runs():
             continue
         entries = sorted(d.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True)
         for old in entries[KEEP_RUNS:]:
+            if d.name in LEFTOVER_GROUPS and old.is_dir() and is_leftover(d.name, old, found):
+                if remove_leftovers:
+                    remove_after_archive(old)
+                continue   # (never walked again here either)
             if not touched_since(old):
                 remove_after_archive(old)
+    save_leftovers(found)
     prune_archive()
+
+
+DISPLAY_STREAMS = 4   # the screen tests' streams side by side (display_lane)
+SUMMARY_NAME = re.compile(r"^\d{8}_\d{6}_\d+\.txt$")   # a run's summary in OUT (its steps' logs and notes are other names)
+PACKAGE_VERSION = re.compile(r"JewishClock-update-(\S+?)\.jcupdate")   # the build a summary belongs to (its package line)
+DISPLAY_SECONDS_GUESS = 60   # a step never timed: this long (its build kind and every other have no record of it)
+
+
+def build_kind(version):
+    """What kind of build a version name is: "" (the plain one), "-quick", "-quick-both" (words + numbers), "-real"...
+    The words and numbers builds take some steps several times as long (status-slide 466 s against 120), so their
+    seconds are no guide for another kind."""
+    m = re.search(r"-(?:quick|real)", version)
+    return version[m.start():] if m else ""
+
+
+def display_seconds(version, names, newest=3):
+    """Seconds each display step takes: the middle of its last `newest` passes in the newest earlier runs of the same
+    kind of build (the summaries in OUT - PASS lines only, a failed step's time says nothing). A step with no record
+    of this kind: the middle of its seconds in any kind, else DISPLAY_SECONDS_GUESS."""
+    kind = build_kind(version)
+    same, anyone, runs = {}, {}, 0
+    try:
+        summaries = sorted((p for p in OUT.glob("2*_*.txt") if SUMMARY_NAME.match(p.name)), reverse=True)[:300]
+    except OSError:
+        summaries = []
+    for p in summaries:
+        try:
+            text = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        m = PACKAGE_VERSION.search(text)
+        same_kind = bool(m) and build_kind(m.group(1)) == kind
+        for name, s in re.findall(r"^PASS display\s+(\S+)\s+(\d+) s", text, re.M):
+            for found in ([same] if same_kind else []) + [anyone]:
+                if len(found.setdefault(name, [])) < newest:
+                    found[name].append(int(s))
+        runs += same_kind
+        if runs >= 12:
+            break
+
+    def middle(values):
+        return sorted(values)[len(values) // 2]
+    return {n: middle(same[n]) if same.get(n) else middle(anyone[n]) if anyone.get(n) else DISPLAY_SECONDS_GUESS for n in names}
 
 
 def firmware_failure_notes(run_name, out):
@@ -387,7 +498,9 @@ def main():
     os.environ["PLATFORMIO_BUILD_DIR"] = str(FIRMWARE_BUILD)
     fw_inputs = lambda: simbuild.fingerprint(PIO, [ROOT / "src", ROOT / "include", ROOT / "lib", *sorted((ROOT / "scripts").glob("*.py")),
                                                    ROOT / "pioarduino.ini", ROOT / "partitions_forClock.csv"],
-                                             extra=os.environ.get("JC_VERSION", ""))
+                                             extra=os.environ.get("JC_VERSION", ""), skip=(simbuild.VERSION_FILE,))
+    # (skip: src/Version.cpp is written from that JC_VERSION by the build itself - and a loop's copy of the project over
+    # this tree puts the last tree's file back, which made every loop's real-timer firmware "changed" and built again)
     if wanted("build-firmware") and simbuild.up_to_date(fw, fw_inputs()):
         record("build-firmware", True, time.time(), "unchanged since its last build - reused")
     else:
@@ -436,28 +549,47 @@ def main():
         sys.exit(1)
 
     def display_lane():   # the screen simulator (simulated time)
-        # Three streams side by side (2026-11-15: ~9.5 min one after another), balanced by the
-        # 2026-11-15 run's times; each test has its own work folder.
-        streams = [
-            [("show-combos", [PY, "sim/test_show_combos.py"], "ALL CORRECT"),                      # 160 s
-             ("brightness", [PY, "sim/test_brightness.py"], "ALL CORRECT"),                        # 5 s
-             ("own-calculations-vs-hebcal", [PY, "sim/test_own_calculations_vs_hebcal.py"], "ALL CORRECT"),                    # 7 s
-             ("retry", [PY, "sim/test_retry.py"], "== 0 failed =="),                              # 32 s
-             ("midnight", [PY, "sim/test_midnight.py"], "midnight test: ALL CORRECT")],             # 2026-11-21
-            [("dates", [PY, "sim/replay_moments.py", "--expect-changed", "#"], ", 0 MISMATCH"),   # 150 s
-             ("status-slide", [PY, "sim/test_status_slide.py"], "ALL CORRECT"),                   # 69 s
-             ("screen-edges", [PY, "sim/test_screen_edges.py"], "screen edges test: ALL CORRECT"),   # 40 s
-             ("moved-dates", [PY, "sim/test_moved_dates.py"], "moved dates test: ALL CORRECT"),   # 15 s - 29 Feb, 30 Adar... and their note (2026-12-12)
-             ("secret-guards", [PY, "sim/test_secret_guards.py"], "PASSED - 0 failed"),   # 2 s - sim-only passwords never in firmware/public (2026-11-28)
-             ("psram-stand-in", [PY, "sim/test_psram_stand_in.py"], "ALL CORRECT"),   # 3 s - the PSRAM stand-in keeps ESP-IDF's promises (2026-11-30)
-             ("fs-stand-in", [PY, "sim/test_fs_stand_in.py"], "ALL CORRECT")],   # 2 s - the flash stand-in keeps LittleFS's promises (2026-12-02)
-            [("show-windows", [PY, "sim/test_show_windows.py"], "ALL CORRECT"),                    # 83 s
-             ("prayer", [PY, "sim/test_prayer.py"], "ALL CORRECT"),                                # 72 s
-             ("random-moments", [PY, "sim/test_random_moments.py"], "random moments test: ALL CORRECT"),   # ~15 s, 3 random moments
-             ("local-customs", [PY, "sim/test_local_customs.py"], "local customs test: ALL CORRECT"),   # 7 s - candle minutes by city (2026-12-12)
-             ("usb-rescue", [PY, "sim/test_usb_rescue.py"], "usb rescue test: 0 failed")],   # the rescue tool, the family's version and this one (2026-12-03)
-        ]
-        ths = [threading.Thread(target=lambda s=s: [step(n, c, ok, low=True) for n, c, ok in s]) for s in streams]
+        # Four streams side by side (2026-11-15: ~9.5 min one after another). Each test has its own work folder (and
+        # its own ports where it starts a clock), so any of them may run beside any other. Each stream takes the next
+        # step of one list, ordered by the steps' seconds in the newest earlier runs of this kind of build
+        # (display_seconds - the way resilience.py orders its drills by the last run's durations.json), the longest
+        # first; before 2026-12-20 fixed lists, one stream of 700-1000 s beside three of 150-800 (and a fixed packing by
+        # the same seconds ended 150 s after the other lanes: the long steps run longer under the whole run's load).
+        flat = [("show-combos", [PY, "sim/test_show_combos.py"], "ALL CORRECT"),
+                ("brightness", [PY, "sim/test_brightness.py"], "ALL CORRECT"),
+                ("own-calculations-vs-hebcal", [PY, "sim/test_own_calculations_vs_hebcal.py"], "ALL CORRECT"),
+                ("retry", [PY, "sim/test_retry.py"], "== 0 failed =="),
+                ("midnight", [PY, "sim/test_midnight.py"], "midnight test: ALL CORRECT"),             # 2026-11-21
+                ("dates", [PY, "sim/replay_moments.py", "--expect-changed", "#"], ", 0 MISMATCH"),
+                ("status-slide", [PY, "sim/test_status_slide.py"], "ALL CORRECT"),
+                ("screen-edges", [PY, "sim/test_screen_edges.py"], "screen edges test: ALL CORRECT"),
+                ("moved-dates", [PY, "sim/test_moved_dates.py"], "moved dates test: ALL CORRECT"),   # 29 Feb, 30 Adar... and their note (2026-12-12)
+                ("secret-guards", [PY, "sim/test_secret_guards.py"], "PASSED - 0 failed"),   # sim-only passwords never in firmware/public (2026-11-28)
+                ("psram-stand-in", [PY, "sim/test_psram_stand_in.py"], "ALL CORRECT"),   # the PSRAM stand-in keeps ESP-IDF's promises (2026-11-30)
+                ("fs-stand-in", [PY, "sim/test_fs_stand_in.py"], "ALL CORRECT"),   # the flash stand-in keeps LittleFS's promises (2026-12-02)
+                ("http-client-stand-in", [PY, "sim/test_http_client_stand_in.py"], "ALL CORRECT"),   # the HTTPClient stand-in keeps the library's timeouts and codes (2026-12-19)
+                ("watchdog-freeze", [PY, "sim/test_watchdog_freeze.py", "--port-offset", str(off)], "watchdog freeze test: ALL CORRECT"),   # the simulated watchdog excuses the PC's held disk/console calls and nothing else (2026-12-19)
+                ("health-record", [PY, "sim/test_health_record.py"], "ALL CORRECT"),   # the hourly health record: statistics, one write per hour on a still screen, restarts, cap, unreadable file (2026-12-21)
+                ("show-windows", [PY, "sim/test_show_windows.py"], "ALL CORRECT"),
+                ("prayer", [PY, "sim/test_prayer.py"], "ALL CORRECT"),
+                ("random-moments", [PY, "sim/test_random_moments.py"], "random moments test: ALL CORRECT"),   # 3 random moments
+                ("local-customs", [PY, "sim/test_local_customs.py"], "local customs test: ALL CORRECT"),   # candle minutes by city (2026-12-12)
+                ("usb-rescue", [PY, "sim/test_usb_rescue.py"], "usb rescue test: 0 failed")]   # the rescue tool, the family's version and this one (2026-12-03)
+        assert sorted(s[0] for s in flat) == sorted(GROUPS["display"]), "GROUPS['display'] and display_lane() disagree"
+        todo = [s for s in flat if wanted(s[0])]
+        seconds = display_seconds(os.environ.get("JC_VERSION", ""), [s[0] for s in todo])
+        waiting = sorted(todo, key=lambda s: (-seconds[s[0]], s[0]))   # the longest first
+        print("display steps, the longest first (seconds last time): " + ", ".join("%s %d" % (n, seconds[n]) for n, _, _ in waiting), flush=True)
+        take = threading.Lock()
+
+        def stream():   # one of the four: the next step of the one list, until none is left (so a step that runs longer
+            while True:   # than last time - the load differs - delays nothing but its own stream)
+                with take:
+                    if not waiting:
+                        return
+                    n, c, ok = waiting.pop(0)
+                step(n, c, ok, low=True)
+        ths = [threading.Thread(target=stream) for _ in range(min(DISPLAY_STREAMS, len(waiting)))]
         for th in ths:
             th.start()
         for th in ths:

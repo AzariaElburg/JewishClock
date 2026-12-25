@@ -10,6 +10,8 @@ answer "wait" (`force`), or as down (`down`).
     stand.code_for("dad@example.com")                        the last code mailed there
     stand.force = {"error": "rate", "retryAfter": 120}       the next answers; None = as the script
     stand.http_wait = 90                                     the next answers: HTTP 429 + Retry-After
+    stand.delay_s = {"status": 5}                            that kind of question held 5 s before it is taken up
+                                                             (as a loaded PC); stand.held_now = how many wait now
     stand.stop_by_link(clock_id)                             the "Stop these emails" page's button pressed
     stand.block_by_link(email, on=True)                      a code email's "Never email this address again" (on=False: Undo)
     stand.whats_new["2.3.0"] = [lines]                       that release's whats-new.txt on the update feed
@@ -50,6 +52,8 @@ class MailStandIn:
         self.offset_s = 0      # days_pass(): the stand-in's clock moved on
         self.force = None
         self.http_wait = None
+        self.delay_s = {}      # action -> seconds a question of that kind is held before it is answered (off: {})
+        self.held_now = 0      # questions held by delay_s right now (the clock's request is out, unanswered)
         self.lock = threading.Lock()
         self.srv = None
         self.url = None
@@ -232,6 +236,21 @@ class MailStandIn:
 
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                try:
+                    asked = json.loads(body)
+                except ValueError:
+                    asked = {}
+                # As a loaded PC or a slow service: the question is out for this long before it is taken up - what
+                # `force` / `http_wait` set meanwhile then meets it (an instant stand-in hid that race, 2026-12-22)
+                late = stand.delay_s.get(asked.get("action") if isinstance(asked, dict) else None)
+                if late:
+                    with stand.lock:
+                        stand.held_now += 1
+                    try:
+                        time.sleep(late)   # the delay itself (the service's pace), not a test's wait
+                    finally:
+                        with stand.lock:
+                            stand.held_now -= 1
                 if stand.http_wait:
                     self.send_response(429)
                     self.send_header("Retry-After", str(stand.http_wait))
@@ -287,4 +306,5 @@ class MailStandIn:
 
     def stop(self):
         if self.srv:
-            self.srv.shutdown()
+            from sim_ports import stop_server   # sim/ is on the path where this is used (web_ui.py)
+            stop_server(self.srv)

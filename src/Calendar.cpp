@@ -101,6 +101,11 @@ static bool s_cacheUnsaved = false;
 static int s_lookupRetrySlot = -1;
 static uint32_t s_lookupRetrySets = 0;   // Location::userSets() when the failed lookup was asked for
 static int64_t s_lookupRetryAtMs = 0;
+// Calendar downloads finished since the start, for the hourly health record (HealthRecord.h): the main one and the prayer-times
+// gap-fill each count once, when their answer is taken (main loop only).
+static uint32_t s_downloadsOk = 0, s_downloadsFailed = 0;
+Calendar::DownloadCounts Calendar::downloadCounts() { return { s_downloadsOk, s_downloadsFailed }; }
+
 // Failing downloads, into the persistent log once per streak (DiagnosticLog::Streak).
 static DiagnosticLog::Streak s_hebcalStreak, s_zmanimStreak, s_geoStreak;
 
@@ -224,7 +229,8 @@ static int64_t retryWaitMs(unsigned fails) {
 //  - a main-calendar download is parsed here into a finished list
 //    (s_fetchManifest); the main loop only swaps it in;
 //  - the cache file is written here from a snapshot copy (saveCache()).
-static void parseManifestInto(const String& json, std::vector<DayInfo>& out, String& why);   // below: why = "" or why unusable
+// below: why = "" or why unusable; answers the family's words for a cause that is the clock's own (its memory), else nullptr
+static const char* parseManifestInto(const String& json, std::vector<DayInfo>& out, String& why);
 static void writeCacheFile(const CacheSnapshot& snap);                    // below
 namespace {
     // std::atomic, not plain volatile: this flag is the cross-core handoff
@@ -274,6 +280,7 @@ namespace {
     // result up to a second later (update() runs once a second, a busy pass on top) - not part of it.
     int64_t       s_fetchTookMs     = 0;
     bool          s_fetchParse = false;                      // parse it as the main calendar
+    NetHealth::Asker s_fetchAsker = NetHealth::Asker::CALENDAR_DOWNLOAD;   // who the download is for: named by the internet check it may cause
     std::vector<DayInfo>* s_fetchManifest = nullptr;         // ... into this (handed over with s_fetchDone)
     std::atomic<CacheSnapshot*> s_saveSnapshot{nullptr};   // a cache file to write
 
@@ -313,7 +320,7 @@ namespace {
                 http.collectHeaders(WAIT_HEADERS, 3);
                 code = http.GET();
             }
-            NetHealth::requestEnded(code);   // an answer: the internet is there; none: is it?
+            NetHealth::requestEnded(code, s_fetchAsker);   // an answer: the internet is there; none: is it?
             // Too many / not now (2026-11-21, the user: act on what a server answers, always): Hebcal
             // answers 429 past 90 requests in 10 s - its Retry-After obeyed, else the retry's longest wait.
             bool noneLeft = http.hasHeader("X-Rl") && http.header("X-Rl").toInt() <= 0;   // ip-api: the minute used up
@@ -334,15 +341,16 @@ namespace {
             String why;
             if (code != 200) why = NetHealth::describeFailure(code, hostOf(s_fetchUrl), tookMs, tlsWhy);
             else if (s_fetchParse && payload.length() < MINIMUM_CALENDAR_ANSWER_BYTES) why = NetHealth::describeAnswer(Texts::answerAnswerTooShort, payload);
+            const char* ownCause = nullptr;   // the clock's own part in a failure (its memory) - never the service's
             if (s_fetchParse && code == 200 && payload.length() >= MINIMUM_CALENDAR_ANSWER_BYTES) {
                 auto* days = new std::vector<DayInfo>();
-                parseManifestInto(payload, *days, why);
+                ownCause = parseManifestInto(payload, *days, why);
                 s_fetchManifest = days;
                 payload = String();   // parsed - don't hand ~25 KB of text to the main loop too
             }
             s_fetchPayload  = payload;
             s_fetchWhy      = why;
-            s_fetchCause    = why.length() ? failureCauseInTask(code) : nullptr;
+            s_fetchCause    = !why.length() ? nullptr : ownCause ? ownCause : failureCauseInTask(code);
             s_fetchHttpCode = code;
             s_fetchTookMs   = tookMs;
             s_fetchDone = true; // publish LAST - main thread only reads the above after seeing this
@@ -398,12 +406,13 @@ namespace {
     // s_fetchDone: the result was thrown away unseen. A failure then wasn't
     // counted (the next try 5 s later, no retry wait); a success was downloaded
     // again, and its parsed calendar leaked.)
-    bool startAsyncFetch(const String& url, bool parse = false) {
+    bool startAsyncFetch(const String& url, NetHealth::Asker asker, bool parse = false) {
         if (s_fetchBusy || s_fetchDone) return false;
         if (hostHeld(hostOf(url))) return false;   // that server asked us to wait: later
         ensureTask();
         s_fetchUrl  = url;
         s_fetchParse = parse;
+        s_fetchAsker = asker;
         s_fetchManifest = nullptr;
         s_fetchDone = false;
         s_fetchBusy = true;
@@ -618,7 +627,7 @@ static bool startZmanimFetch(const AppConfig& cfg, const char* startStr, const c
     char url[256];
     snprintf(url, sizeof(url), "https://www.hebcal.com/zmanim?cfg=json&latitude=%.4f&longitude=%.4f&tzid=%s&start=%s&end=%s",
              cfg.latitude, cfg.longitude, cfg.tzid, startStr, endStr);
-    if (!startAsyncFetch(url)) return false;
+    if (!startAsyncFetch(url, NetHealth::Asker::CALENDAR_DOWNLOAD)) return false;
     placeKey(cfg, s_zmanimPlace, sizeof s_zmanimPlace);
     CLOCK_LOGF("Calendar", Texts::logRequestingPrayerTimesAddress, url);
     return true;
@@ -820,7 +829,7 @@ void Calendar::update(AppConfig& cfg, const EventList& events) {
         DiagnosticLog::record("Calendar", Texts::logLocationLookupNotOnThatNetwork, lookupSlot + 1, onSlot + 1);
         lookupSlot = -1;
     }
-    if (lookupSlot >= 0 && onSlot == lookupSlot && !s_fetchBusy && !s_fetchDone && startAsyncFetch(GeolocationService::getSyncUrl())) {
+    if (lookupSlot >= 0 && onSlot == lookupSlot && !s_fetchBusy && !s_fetchDone && startAsyncFetch(GeolocationService::getSyncUrl(), NetHealth::Asker::PLACE_LOOKUP)) {
         s_lookupRequestSlot = -1;
         s_pendingLookupLink = WiFiManager::getDisconnectCount();
         s_pendingFetch = PendingFetch::GeoSync;
@@ -838,7 +847,7 @@ void Calendar::update(AppConfig& cfg, const EventList& events) {
             Location::searchStarted();
             String why = Texts::fill(Texts::answerServiceAsksToWaitTryAgainInMinutes, String((waitS + 59) / 60));
             Location::searchDone(-1, String(), &why);
-        } else if (startAsyncFetch(url)) {
+        } else if (startAsyncFetch(url, NetHealth::Asker::PLACE_LOOKUP)) {
             Location::searchStarted();
             s_pendingFetch = PendingFetch::PlaceSearch;
         }
@@ -873,13 +882,15 @@ void Calendar::update(AppConfig& cfg, const EventList& events) {
             if (httpCode == 200 && (!days || days->empty())) {
                 CLOCK_LOGF("Calendar", Texts::logHebcalAnswerUnusableKeepingOldCalendar);
                 s_hebcalStreak.fail("Calendar", Texts::logHebcalDownloadStreakName, why.length() ? why.c_str() : Texts::logHttp200WithUnusableAnswer);
-                s_lastFailCause = Texts::answerCalendarCauseHebcal;   // it answered
+                s_downloadsFailed++;
+                s_lastFailCause = cause;   // it answered: the service's answer, or the clock's memory (the task decided)
                 answerAsks(s_askInFlight, false, s_lastFailCause);   // the details: the log line above
                 s_mainFails++;
                 s_lastMainFailMs = Uptime::ms();
                 delete days;
             } else if (httpCode == 200) {
                 s_hebcalStreak.ok("Calendar", Texts::logHebcalDownloadStreakName);
+                s_downloadsOk++;
                 CLOCK_LOGF("Calendar", Texts::logCalendarFetchSuccessfulDays, (unsigned)days->size());
                 // The main feed carries no sunset/tzeit for ordinary days -
                 // those come from the separate zmanim gap-fill. Rebuilding the
@@ -923,6 +934,7 @@ void Calendar::update(AppConfig& cfg, const EventList& events) {
             } else {
                 CLOCK_LOGF("Calendar", Texts::logHebcalFetchFailed, why.c_str());
                 s_hebcalStreak.fail("Calendar", Texts::logHebcalDownloadStreakName, why.c_str());
+                s_downloadsFailed++;
                 s_lastFailCause = cause;
                 answerAsks(s_askInFlight, false, cause);   // the details: the log line above
                 s_mainFails++;
@@ -936,9 +948,10 @@ void Calendar::update(AppConfig& cfg, const EventList& events) {
         } else if (kind == PendingFetch::ZmanimGapFill) {
             s_zmanimOk = applyZmanimPayload(payload, httpCode, s_manifest, why);
             CLOCK_LOGF("Calendar", Texts::logPrayerTimesResult, s_zmanimOk ? "OK" : Texts::logFailedWillRetry);
-            if (s_zmanimOk) { s_zmanimStreak.ok("Calendar", Texts::logZmanimDownloadStreakName); s_zmanimFails = 0; }
+            if (s_zmanimOk) { s_zmanimStreak.ok("Calendar", Texts::logZmanimDownloadStreakName); s_zmanimFails = 0; s_downloadsOk++; }
             else {
                 s_zmanimStreak.fail("Calendar", Texts::logZmanimDownloadStreakName, why.c_str());
+                s_downloadsFailed++;
                 s_zmanimFails++;
                 s_lastZmanimFailMs = Uptime::ms();
             }
@@ -1066,7 +1079,7 @@ void Calendar::update(AppConfig& cfg, const EventList& events) {
             snprintf(url, sizeof(url), "https://www.hebcal.com/hebcal?v=1&cfg=json&start=%s&end=%s&geo=pos&latitude=%.4f&longitude=%.4f&tzid=UTC&c=on&M=on&h=on&o=on&ss=on&d=on&myomi=on&mf=on&mod=on&s=on&F=on&maj=on&min=on&nx=on&mvch=on&i=%s&lg=he%s%.0d",
                      startStr, endStr, cfg.latitude, cfg.longitude, diasporaFlag, candleMinutes ? "&b=" : "", candleMinutes);
             s_requestWalledCity = city && city->purimOn15;
-            if (startAsyncFetch(url, true)) {   // true: the task parses it
+            if (startAsyncFetch(url, NetHealth::Asker::CALENDAR_DOWNLOAD, true)) {   // true: the task parses it
                 s_pendingFetch = PendingFetch::MainManifest;
                 s_askInFlight = asks;
                 StringTools::utf8Copy(s_requestPlace, placeNow);
@@ -1262,7 +1275,7 @@ void Calendar::computeLocalHebrew(int y, int m, int d, bool pastRollover) {
 
 // Runs on the background fetch task (see the fetch helper above): fills `out`,
 // touches nothing shared - JewishDateEngine and the string helpers are pure.
-static void parseManifestInto(const String& json, std::vector<DayInfo>& out, String& why) {
+static const char* parseManifestInto(const String& json, std::vector<DayInfo>& out, String& why) {
     // PSRAM-backed, not the default allocator: this is the one JsonDocument
     // in the app whose size genuinely scales with external data (a full
     // month's Hebcal response) rather than a small fixed shape - see
@@ -1274,13 +1287,14 @@ static void parseManifestInto(const String& json, std::vector<DayInfo>& out, Str
     if (err) {   // (NoMemory: PSRAM full - its state said with it)
         why = NetHealth::describeAnswer((String(Texts::answerNotReadable) + err.c_str() + Texts::answerExtraMemoryFreeSeparator + ESP.getFreePsram()).c_str(), json);
         delete doc;
-        return;
+        // by the library's code, not its words (2026-12-18: a full PSRAM was told to the family as "the service is not answering")
+        return err == DeserializationError::NoMemory ? Texts::answerCalendarCauseNoMemory : nullptr;
     }
     JsonArray items = (*doc)["items"].as<JsonArray>();
     if (items.isNull()) {   // Hebcal's own error object ({"error": ...}) shows in its first bytes
         why = NetHealth::describeAnswer(Texts::answerNoItemsListInIt, json);
         delete doc;
-        return;
+        return nullptr;
     }
     CLOCK_LOGF("Calendar", Texts::logProcessingItemsFromJson, (unsigned)items.size());
     int hebdateProblems = 0;   // Hebcal's Hebrew dates unreadable or not ours: the first one logged
@@ -1477,6 +1491,7 @@ static void parseManifestInto(const String& json, std::vector<DayInfo>& out, Str
     }
     if (out.empty()) why = String(Texts::answerNoUsableDayInItsBeforeCount) + (unsigned)items.size() + Texts::answerItemsAfterCount;
     delete doc;
+    return nullptr;
 }
 
 // Hands a copy of the calendar to the background task, which writes the
